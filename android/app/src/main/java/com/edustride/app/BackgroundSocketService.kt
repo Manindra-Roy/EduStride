@@ -25,12 +25,98 @@ class BackgroundSocketService : Service() {
     companion object {
         private const val TAG = "BackgroundService"
         private const val PREFS_NAME = "edustride_prefs"
-        private const val CHANNEL_ID = "edustride_notifications"
+        private const val CHANNEL_CHATS = "edustride_chats"
+        private const val CHANNEL_NOTICES = "edustride_notices"
+        private const val CHANNEL_CALLS = "edustride_calls"
+        private const val CHANNEL_GATE = "edustride_gate"
         private const val SYNC_CHANNEL_ID = "edustride_sync_channel"
         private const val FOREGROUND_NOTIFICATION_ID = 1001
+
+        @Volatile
+        private var activeInstance: BackgroundSocketService? = null
+
+        fun isRunning(): Boolean = activeInstance != null
+
+        fun onAppForegroundChanged(inForeground: Boolean) {
+            val instance = activeInstance ?: return
+            if (inForeground) {
+                // Pause duplicate background socket while foreground RealtimeSocketManager owns the live stream
+                instance.teardownSocket()
+                instance.clearUnreadChatBuffers()
+            } else {
+                instance.connectSocket()
+            }
+        }
+
+        fun ensureChannels(context: Context) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val channels = listOf(
+                NotificationChannel(SYNC_CHANNEL_ID, "EduStride Live Sync", NotificationManager.IMPORTANCE_LOW).apply {
+                    description = "Keeps real-time alerts connected while the app is in the background"
+                    setShowBadge(false)
+                },
+                NotificationChannel(CHANNEL_CHATS, "Class & Batch Chats", NotificationManager.IMPORTANCE_HIGH).apply {
+                    description = "Direct class lounge and special batch chat messages"
+                    enableVibration(true)
+                    setShowBadge(true)
+                },
+                NotificationChannel(CHANNEL_NOTICES, "Notices & Study Materials", NotificationManager.IMPORTANCE_HIGH).apply {
+                    description = "Official campus notices, announcements, and new LMS handouts"
+                    enableVibration(true)
+                    setShowBadge(true)
+                },
+                NotificationChannel(CHANNEL_CALLS, "Incoming Voice Calls", NotificationManager.IMPORTANCE_HIGH).apply {
+                    description = "Live class audio call alerts"
+                    enableVibration(true)
+                    setShowBadge(true)
+                },
+                NotificationChannel(CHANNEL_GATE, "Biometric Gate Alerts", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                    description = "Real-time campus gate entry and exit scan telemetry"
+                    enableVibration(true)
+                    setShowBadge(false)
+                }
+            )
+            nm.createNotificationChannels(channels)
+        }
+
+        fun sendTestNotification(context: Context): Boolean {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ActivityCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) {
+                return false
+            }
+            ensureChannels(context)
+            val intent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                putExtra(MainActivity.EXTRA_TARGET_ROUTE, "/chats")
+            }
+            val pi = PendingIntent.getActivity(
+                context,
+                9901,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val notif = NotificationCompat.Builder(context, CHANNEL_NOTICES)
+                .setSmallIcon(R.drawable.ic_stat_edustride)
+                .setContentTitle("EduStride Notifications Active")
+                .setContentText("Live alerts for Chats, Notices, LMS & Biometric Gate are working properly. Tap to open.")
+                .setStyle(
+                    NotificationCompat.BigTextStyle()
+                        .bigText("Live alerts for Chats, Notices, LMS & Biometric Gate are working properly. Tap to test deep-link navigation.")
+                )
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setDefaults(NotificationCompat.DEFAULT_ALL)
+                .setContentIntent(pi)
+                .setAutoCancel(true)
+                .build()
+            NotificationManagerCompat.from(context).notify(9901, notif)
+            return true
+        }
     }
 
     private val socketLock = Any()
+    private val chatUnreadLines = mutableMapOf<String, ArrayDeque<String>>()
     @Volatile private var socket: Socket? = null
     @Volatile private var currentSocketUrl: String? = null
     @Volatile private var currentClassRooms: String? = null
@@ -40,11 +126,15 @@ class BackgroundSocketService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         Log.d(TAG, "Service started as Foreground")
+        activeInstance = this
 
         if (!startForegroundServiceNotification()) {
             return START_NOT_STICKY
         }
-        connectSocket()
+        // Only hold background socket open while the app is NOT actively open on screen
+        if (!MainActivity.isAppInForeground) {
+            connectSocket()
+        }
 
         return START_NOT_STICKY
     }
@@ -66,18 +156,7 @@ class BackgroundSocketService : Service() {
 
     private fun startForegroundServiceNotification(): Boolean {
         return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val name = "EduStride Sync Service"
-                val descriptionText = "Keeps real-time notifications active in the background"
-                val importance = NotificationManager.IMPORTANCE_LOW
-                val channel = NotificationChannel(SYNC_CHANNEL_ID, name, importance).apply {
-                    description = descriptionText
-                    setShowBadge(false)
-                }
-                val notificationManager =
-                    getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                notificationManager.createNotificationChannel(channel)
-            }
+            ensureChannels(this)
 
             val intent = Intent(this, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
@@ -115,10 +194,17 @@ class BackgroundSocketService : Service() {
 
     private fun connectSocket() {
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (!prefs.getBoolean("bg_push_enabled", true)) {
+            Log.d(TAG, "Background push disabled by user preference. Stopping service.")
+            teardownSocket()
+            stopSelf()
+            return
+        }
+        val savedUserId = prefs.getString("user_id", "").orEmpty().trim()
         val email = prefs.getString("user_email", "").orEmpty().trim()
         val classLevel = prefs.getString("user_class", "").orEmpty().trim()
         val name = prefs.getString("user_name", "").orEmpty().trim()
-        val authToken = prefs.getString("auth_token", "").orEmpty().trim()
+        val authToken = SecureTokenStore.readToken(this)
         val savedSocketUrl = prefs.getString("socket_url", "").orEmpty().trim()
         val webUrl = prefs.getString("web_url", "https://edustride.in").orEmpty().ifBlank { "https://edustride.in" }
 
@@ -148,14 +234,16 @@ class BackgroundSocketService : Service() {
 
         val roomList = classLevel.split(",").map { it.trim() }.filter { it.isNotEmpty() }
         val isStaffAll = roomList.any { it.equals("All", ignoreCase = true) }
-        val ownUserId = roomList
-            .firstOrNull { it.startsWith("USER_", ignoreCase = true) }
-            ?.substring(5)
-            .orEmpty()
+        val ownUserId = savedUserId.ifBlank {
+            roomList
+                .firstOrNull { it.startsWith("USER_", ignoreCase = true) }
+                ?.substring(5)
+                .orEmpty()
+        }
 
         try {
             val opts = IO.Options().apply {
-                transports = arrayOf("websocket", "polling")
+                transports = arrayOf("polling", "websocket")
                 reconnection = true
                 reconnectionDelay = 4000L
                 reconnectionDelayMax = 20000L
@@ -206,10 +294,7 @@ class BackgroundSocketService : Service() {
                         if (socket !== createdSocket) return@on
                         teardownSocketLocked()
                     }
-                    getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                        .edit()
-                        .putString("auth_token", "")
-                        .apply()
+                    SecureTokenStore.clearToken(this)
                     stopSelf()
                 }
             }
@@ -224,8 +309,11 @@ class BackgroundSocketService : Service() {
                     val senderId = data.optString("sender_id").trim()
                     val messageText = data.optString("message_text")
 
-                    val isSelf = (senderId.isNotEmpty() && ownUserId.isNotEmpty() && senderId == ownUserId) ||
-                        (!isStaffAll && name.isNotEmpty() && senderName.equals(name, ignoreCase = true))
+                    val isSelf = if (senderId.isNotEmpty() && ownUserId.isNotEmpty()) {
+                        senderId == ownUserId
+                    } else {
+                        name.isNotEmpty() && senderName.equals(name, ignoreCase = true)
+                    }
                     if (isSelf) return@on
 
                     val roomTitle = when {
@@ -237,12 +325,14 @@ class BackgroundSocketService : Service() {
                     }
                     val previewText = formatChatMessagePreview(messageText)
                     val displaySender = senderName.ifEmpty { "Someone" }
+                    val chatRoute = if (msgClass.isNotEmpty()) "/chats?room=$msgClass" else "/chats"
 
                     showNotification(
                         title = roomTitle,
                         message = "$displaySender: $previewText",
                         tag = "chat-$msgClass",
-                        targetRoute = "/chats"
+                        targetRoute = chatRoute,
+                        channelId = CHANNEL_CHATS
                     )
                 } catch (e: Exception) {
                     Log.e(TAG, "Error parsing new_message", e)
@@ -362,15 +452,43 @@ class BackgroundSocketService : Service() {
                         else -> "EduStride"
                     }
 
+                    val callRoute = if (callClass.isNotEmpty()) "/chats?room=$callClass" else "/chats"
                     showNotification(
                         title = "Incoming Voice Call",
                         message = "$callerName started a voice call in $roomLabel",
                         tag = "call-$callClass",
-                        targetRoute = "/chats",
-                        category = NotificationCompat.CATEGORY_CALL
+                        targetRoute = callRoute,
+                        category = NotificationCompat.CATEGORY_CALL,
+                        channelId = CHANNEL_CALLS
                     )
                 } catch (e: Exception) {
                     Log.e(TAG, "Error parsing incoming_call", e)
+                }
+            }
+
+            createdSocket.on("gate_scan_event") { args ->
+                if (socket !== createdSocket || args.isEmpty()) return@on
+                try {
+                    if (!isStaffAll || !prefs.getBoolean("gate_alerts_enabled", true)) return@on
+                    val data = args[0] as? JSONObject ?: return@on
+                    val studentObj = data.optJSONObject("student")
+                    val studentName = studentObj?.optString("name").orEmpty().trim()
+                        .ifEmpty { data.optString("student_name").trim() }
+                        .ifEmpty { "Student" }
+                    val cls = studentObj?.optString("class_level").orEmpty().trim()
+                        .ifEmpty { data.optString("class_level").trim() }
+                    val eventType = data.optString("event_type").trim().ifEmpty { "ENTRY" }
+                    val verb = if (eventType.equals("EXIT", ignoreCase = true)) "exited campus" else "entered campus"
+                    val clsSuffix = if (cls.isNotEmpty()) " (Class $cls)" else ""
+                    showNotification(
+                        title = "Gate Scan: $eventType",
+                        message = "$studentName$clsSuffix $verb",
+                        tag = "gate-${data.optString("_id").ifEmpty { System.currentTimeMillis().toString() }}",
+                        targetRoute = "/biometric-gate",
+                        channelId = CHANNEL_GATE
+                    )
+                } catch (e: Exception) {
+                    Log.e(TAG, "Error parsing gate_scan_event", e)
                 }
             }
 
@@ -425,27 +543,13 @@ class BackgroundSocketService : Service() {
         return if (trimmed.length > 300) "${trimmed.take(297)}..." else trimmed
     }
 
-    private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val name = "EduStride Notifications"
-            val descriptionText = "Class updates, study materials, and chat notifications"
-            val importance = NotificationManager.IMPORTANCE_HIGH
-            val channel = NotificationChannel(CHANNEL_ID, name, importance).apply {
-                description = descriptionText
-                enableVibration(true)
-            }
-            val notificationManager =
-                getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            notificationManager.createNotificationChannel(channel)
-        }
-    }
-
     private fun showNotification(
         title: String,
         message: String,
         tag: String,
         targetRoute: String = "/",
-        category: String? = null
+        category: String? = null,
+        channelId: String = CHANNEL_NOTICES
     ) {
         // If the mobile app is open on screen, suppress status bar notification panel alerts
         if (MainActivity.isAppInForeground) {
@@ -453,7 +557,7 @@ class BackgroundSocketService : Service() {
             return
         }
 
-        createNotificationChannel()
+        ensureChannels(this)
         val intent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
             putExtra(MainActivity.EXTRA_TARGET_ROUTE, targetRoute)
@@ -466,15 +570,34 @@ class BackgroundSocketService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, channelId)
             .setSmallIcon(R.drawable.ic_stat_edustride)
             .setContentTitle(title)
             .setContentText(message)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(message))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setDefaults(NotificationCompat.DEFAULT_ALL)
             .setContentIntent(pendingIntent)
             .setAutoCancel(true)
+
+        if (tag.startsWith("chat-")) {
+            val inboxStyle = NotificationCompat.InboxStyle().setBigContentTitle(title)
+            val linesSnapshot: List<String>
+            synchronized(chatUnreadLines) {
+                val deque = chatUnreadLines.getOrPut(tag) { ArrayDeque() }
+                deque.addLast(message)
+                while (deque.size > 6) deque.removeFirst()
+                linesSnapshot = deque.toList()
+            }
+            for (line in linesSnapshot) {
+                inboxStyle.addLine(line)
+            }
+            if (linesSnapshot.size > 1) {
+                inboxStyle.setSummaryText("${linesSnapshot.size} unread messages")
+            }
+            builder.setStyle(inboxStyle)
+        } else {
+            builder.setStyle(NotificationCompat.BigTextStyle().bigText(message))
+        }
 
         if (!category.isNullOrEmpty()) {
             builder.setCategory(category)
@@ -506,8 +629,18 @@ class BackgroundSocketService : Service() {
         }
     }
 
+    private fun clearUnreadChatBuffers() {
+        synchronized(chatUnreadLines) {
+            chatUnreadLines.clear()
+        }
+    }
+
     override fun onDestroy() {
         super.onDestroy()
+        if (activeInstance === this) {
+            activeInstance = null
+        }
+        clearUnreadChatBuffers()
         teardownSocket()
         Log.d(TAG, "Service destroyed")
     }

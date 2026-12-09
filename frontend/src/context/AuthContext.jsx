@@ -1,4 +1,4 @@
-import React, { createContext, useState, useEffect, useContext, useRef, useCallback } from 'react';
+import React, { createContext, useState, useEffect, useContext, useRef, useCallback, useMemo } from 'react';
 import axios from 'axios';
 
 const AuthContext = createContext(null);
@@ -15,13 +15,21 @@ export const AuthProvider = ({ children }) => {
   const [loading, setLoading] = useState(true);
   const skipNextLoadRef = useRef(false);
 
-  const logout = useCallback(() => {
+  const clearLocalSession = useCallback(() => {
     delete axios.defaults.headers.common['Authorization'];
     localStorage.removeItem('token');
     localStorage.removeItem('edustride_chat_stealth');
     setToken(null);
     setUser(null);
   }, []);
+
+  const logout = useCallback(({ revokeServer = true } = {}) => {
+    const currentAuth = axios.defaults.headers.common['Authorization'];
+    clearLocalSession();
+    if (revokeServer && currentAuth) {
+      axios.post('/api/auth/logout', {}, { headers: { Authorization: currentAuth } }).catch(() => {});
+    }
+  }, [clearLocalSession]);
 
   const refreshToken = useCallback((newToken) => {
     if (!newToken || typeof newToken !== 'string') return;
@@ -41,7 +49,7 @@ export const AuthProvider = ({ children }) => {
           reqUrl.includes('/api/auth/change-password') ||
           reqUrl.includes('/api/auth/login');
         if (error.response && error.response.status === 401 && !isAuthCredentialCheck) {
-          logout();
+          logout({ revokeServer: false });
         }
         return Promise.reject(error);
       }
@@ -49,7 +57,7 @@ export const AuthProvider = ({ children }) => {
     return () => {
       axios.interceptors.response.eject(interceptor);
     };
-  }, []);
+  }, [logout]);
 
   useEffect(() => {
     const loadUser = async () => {
@@ -67,22 +75,20 @@ export const AuthProvider = ({ children }) => {
         if (response.data.success) {
           setUser(response.data.user);
         } else {
-          logout();
+          logout({ revokeServer: false });
         }
       } catch (err) {
         console.error('Failed to load user profile', err);
-        const status = err.response?.status;
-        if (status === 401 || status === 403) {
-          logout();
-        }
+        // Clear half-authenticated local state so ProtectedRoute/Register never stay inconsistent
+        logout({ revokeServer: false });
       } finally {
         setLoading(false);
       }
     };
     loadUser();
-  }, [token]);
+  }, [token, logout]);
 
-  const login = async (email, password) => {
+  const login = useCallback(async (email, password) => {
     try {
       const response = await axios.post('/api/auth/login', { email, password });
       if (response.data.success) {
@@ -105,9 +111,9 @@ export const AuthProvider = ({ children }) => {
         message: err.response?.data?.message || 'Login failed. Please check credentials.'
       };
     }
-  };
+  }, []);
 
-  const register = async (email, password, role, class_level, roll_number) => {
+  const register = useCallback(async (email, password, role, class_level, roll_number) => {
     try {
       const payload = { email, password, role };
       if (role === 'Student') {
@@ -135,18 +141,30 @@ export const AuthProvider = ({ children }) => {
         message: err.response?.data?.message || 'Registration failed.'
       };
     }
-  };
+  }, []);
 
-  const updateUserProfilePic = (profile_pic) => {
+  const updateUserProfilePic = useCallback((profile_pic) => {
     setUser(prev => prev ? { ...prev, profile_pic } : null);
-  };
+  }, []);
 
-  const updateUserThemeColor = (theme_color) => {
+  const updateUserThemeColor = useCallback((theme_color) => {
     setUser(prev => prev ? { ...prev, theme_color } : null);
-  };
+  }, []);
+
+  const contextValue = useMemo(() => ({
+    user,
+    token,
+    loading,
+    login,
+    register,
+    logout,
+    refreshToken,
+    updateUserProfilePic,
+    updateUserThemeColor
+  }), [user, token, loading, login, register, logout, refreshToken, updateUserProfilePic, updateUserThemeColor]);
 
   return (
-    <AuthContext.Provider value={{ user, token, loading, login, register, logout, refreshToken, updateUserProfilePic, updateUserThemeColor }}>
+    <AuthContext.Provider value={contextValue}>
       {children}
     </AuthContext.Provider>
   );

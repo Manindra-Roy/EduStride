@@ -20,8 +20,10 @@
 #include <ESPmDNS.h>
 #include <ArduinoOTA.h>
 #include <Preferences.h>
+#include <LittleFS.h>
 #include <Wire.h>
 #include <time.h>
+#include <new>
 #include "esp_timer.h"
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
@@ -43,6 +45,9 @@
 #endif
 #ifndef BUZZER_ACTIVE_LOW
 #define BUZZER_ACTIVE_LOW false
+#endif
+#ifndef ALLOW_PLAINTEXT_HTTP_DEV
+#define ALLOW_PLAINTEXT_HTTP_DEV false
 #endif
 #ifndef SERVO_ENABLED
 #define SERVO_ENABLED true
@@ -282,18 +287,67 @@ uint32_t bootCounter = 0;
 uint32_t bootNonce = 0;
 uint32_t nextScanSeq = 0;
 
-// Offline scan ring buffer (preserves scans during brief Wi-Fi drops, 5xx errors, or cloud cold-starts)
+// Offline scan ring buffer (persisted to LittleFS so power cuts/reboots never lose student gate scans)
 struct OfflineScanItem {
   uint32_t seq;
   int slotId;
   int confidence;
-  time_t scannedAt; // UTC epoch seconds (0 if NTP not yet synced)
+  time_t scannedAt;        // UTC epoch seconds (0 if NTP not yet synced)
+  uint32_t capturedMillis; // Monotonic uptime ms when scanned (for NTP reconstruction)
+  uint8_t retryCount;      // Prevents non-retryable 4xx Head-of-Line blocking
   char scanId[40];
 };
 const int OFFLINE_QUEUE_CAPACITY = 32;
 OfflineScanItem offlineQueue[OFFLINE_QUEUE_CAPACITY];
 int offlineQueueHead = 0;
 int offlineQueueCount = 0;
+bool littleFsReady = false;
+
+static const char* OFFLINE_QUEUE_FILE = "/offline_q.bin";
+static const uint32_t OFFLINE_QUEUE_MAGIC = 0x45535132; // "ESQ2"
+
+struct OfflineQueueDiskHeader {
+  uint32_t magic;
+  uint16_t count;
+  uint16_t reserved;
+};
+
+void saveOfflineQueueToFlashLocked() {
+  if (!littleFsReady) return;
+  File f = LittleFS.open(OFFLINE_QUEUE_FILE, FILE_WRITE);
+  if (!f) return;
+  OfflineQueueDiskHeader hdr = { OFFLINE_QUEUE_MAGIC, (uint16_t)offlineQueueCount, 0 };
+  f.write((const uint8_t*)&hdr, sizeof(hdr));
+  for (int i = 0; i < offlineQueueCount; i++) {
+    int idx = (offlineQueueHead + i) % OFFLINE_QUEUE_CAPACITY;
+    f.write((const uint8_t*)&offlineQueue[idx], sizeof(OfflineScanItem));
+  }
+  f.close();
+}
+
+void loadOfflineQueueFromFlash() {
+  if (!littleFsReady || !LittleFS.exists(OFFLINE_QUEUE_FILE)) return;
+  File f = LittleFS.open(OFFLINE_QUEUE_FILE, FILE_READ);
+  if (!f) return;
+  OfflineQueueDiskHeader hdr;
+  if (f.read((uint8_t*)&hdr, sizeof(hdr)) == sizeof(hdr) &&
+      hdr.magic == OFFLINE_QUEUE_MAGIC &&
+      hdr.count <= OFFLINE_QUEUE_CAPACITY) {
+    offlineQueueHead = 0;
+    offlineQueueCount = 0;
+    for (int i = 0; i < hdr.count; i++) {
+      OfflineScanItem item;
+      if (f.read((uint8_t*)&item, sizeof(item)) == sizeof(item)) {
+        item.scanId[sizeof(item.scanId) - 1] = '\0';
+        offlineQueue[offlineQueueCount++] = item;
+      }
+    }
+    if (offlineQueueCount > 0) {
+      Serial.printf("[OFFLINE] Restored %d persisted scan(s) from LittleFS\n", offlineQueueCount);
+    }
+  }
+  f.close();
+}
 
 // ============================================================================
 // VECTOR / EMO DESK-ROBOT EYE ENGINE v2.4 (30 FPS, Squash-Stretch, Dirty-Only)
@@ -988,6 +1042,12 @@ int executeSingleServerRequest(
 ) {
   String fullUrl = baseUrl + path;
   bool isHttps = (fullUrl.startsWith("https://") || fullUrl.startsWith("HTTPS://"));
+#if !ALLOW_PLAINTEXT_HTTP_DEV
+  if (!isHttps) {
+    Serial.printf("[HTTP] SECURITY BLOCK: Refusing plaintext HTTP request to %s (set ALLOW_PLAINTEXT_HTTP_DEV true for local dev)\n", baseUrl.c_str());
+    return -5;
+  }
+#endif
   unsigned long connectTimeoutMs = (connectTimeoutOverrideMs > 0)
     ? min(effectiveTimeoutMs, connectTimeoutOverrideMs)
     : min(effectiveTimeoutMs, 5000UL);
@@ -1039,17 +1099,55 @@ int executeSingleServerRequest(
       http.addHeader("x-device-key", DEVICE_API_KEY);
       httpCode = (method == "POST") ? http.POST(jsonBody) : http.GET();
       if (httpCode > 0) {
+        const size_t MAX_HTTP_BODY_BYTES = 16384;
         int contentLen = http.getSize();
-        if (contentLen > 16384) {
+        if (contentLen > (int)MAX_HTTP_BODY_BYTES) {
           Serial.printf("[HTTP] Response too large (%d bytes) — aborting to protect heap!\n", contentLen);
           responseOut = "";
           httpCode = -4;
         } else {
-          responseOut = http.getString();
+          // Bounded stream read enforces 16 KB cap even for chunked Transfer-Encoding (contentLen == -1)
+          responseOut = "";
+          if (contentLen > 0) responseOut.reserve((size_t)contentLen + 1);
+          WiFiClient* stream = http.getStreamPtr();
+          uint8_t chunkBuf[512];
+          size_t totalRead = 0;
+          bool overflowed = false;
+          unsigned long readStart = millis();
+          while (http.connected() || (stream && stream->available() > 0)) {
+            size_t avail = stream ? (size_t)stream->available() : 0;
+            if (avail > 0) {
+              size_t toRead = min(avail, sizeof(chunkBuf));
+              int n = stream->readBytes(chunkBuf, toRead);
+              if (n > 0) {
+                if (totalRead + (size_t)n > MAX_HTTP_BODY_BYTES) {
+                  Serial.printf("[HTTP] Chunked response exceeded %u bytes — aborting!\n", (unsigned)MAX_HTTP_BODY_BYTES);
+                  overflowed = true;
+                  break;
+                }
+                responseOut.concat((const char*)chunkBuf, (unsigned int)n);
+                totalRead += (size_t)n;
+                if (contentLen >= 0 && (int)totalRead >= contentLen) break;
+              }
+            } else {
+              if (contentLen >= 0 && (int)totalRead >= contentLen) break;
+              if (millis() - readStart > effectiveTimeoutMs) break;
+              delay(2);
+            }
+          }
+          if (overflowed) {
+            responseOut = "";
+            httpCode = -4;
+          }
         }
         http.end();
         break;
       } else {
+        time_t nowCheck = 0;
+        time(&nowCheck);
+        if (isHttps && nowCheck < 1700000000) {
+          Serial.println("[HTTP] TLS Warning: System clock unsynced (NTP blocked?) — HTTPS certificate verification may fail!");
+        }
         Serial.printf("[HTTP] %s %s%s failed (code=%d, attempt=%d)\n", method.c_str(), baseUrl.c_str(), path.c_str(), httpCode, netAttempt + 1);
         http.end();
         if (isHttps) {
@@ -1179,11 +1277,9 @@ int sendCommandAck(const String& action, const String& status, int slotId, const
 
 uint32_t generateScanId(char* outBuf, size_t outSize) {
   uint32_t seq = 0;
-  if (stateMutex && xSemaphoreTake(stateMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+  if (stateMutex && xSemaphoreTake(stateMutex, portMAX_DELAY) == pdTRUE) {
     seq = ++nextScanSeq;
     xSemaphoreGive(stateMutex);
-  } else {
-    seq = ++nextScanSeq;
   }
   snprintf(outBuf, outSize, "%.12s-b%lu-%04x-%lu",
            DEVICE_ID, (unsigned long)bootCounter, (unsigned int)(bootNonce & 0xFFFFU), (unsigned long)seq);
@@ -1196,7 +1292,7 @@ bool enqueueOfflineScan(int slotId, int confidence, uint32_t seq, const char* sc
     if (scannedAt < 1700000000) scannedAt = 0;
   }
 
-  if (!stateMutex || xSemaphoreTake(stateMutex, pdMS_TO_TICKS(150)) != pdTRUE) return false;
+  if (!stateMutex || xSemaphoreTake(stateMutex, pdMS_TO_TICKS(250)) != pdTRUE) return false;
   if (offlineQueueCount >= OFFLINE_QUEUE_CAPACITY) {
     // Drop oldest entry to keep ring buffer moving
     offlineQueueHead = (offlineQueueHead + 1) % OFFLINE_QUEUE_CAPACITY;
@@ -1207,10 +1303,13 @@ bool enqueueOfflineScan(int slotId, int confidence, uint32_t seq, const char* sc
   offlineQueue[tail].slotId = slotId;
   offlineQueue[tail].confidence = confidence;
   offlineQueue[tail].scannedAt = scannedAt;
+  offlineQueue[tail].capturedMillis = millis();
+  offlineQueue[tail].retryCount = 0;
   strncpy(offlineQueue[tail].scanId, scanId, sizeof(offlineQueue[tail].scanId) - 1);
   offlineQueue[tail].scanId[sizeof(offlineQueue[tail].scanId) - 1] = '\0';
   offlineQueueCount++;
   int countSnapshot = offlineQueueCount;
+  saveOfflineQueueToFlashLocked();
   xSemaphoreGive(stateMutex);
   Serial.printf("[OFFLINE] Queued Slot #%d id=%s (pending=%d)\n", slotId, scanId, countSnapshot);
   return true;
@@ -1222,7 +1321,7 @@ void flushOfflineScans() {
   for (int i = 0; i < 4; i++) { // Flush up to 4 per heartbeat cycle to avoid starving heartbeats
     OfflineScanItem item;
     bool hasItem = false;
-    if (stateMutex && xSemaphoreTake(stateMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    if (stateMutex && xSemaphoreTake(stateMutex, pdMS_TO_TICKS(150)) == pdTRUE) {
       if (offlineQueueCount > 0) {
         item = offlineQueue[offlineQueueHead];
         hasItem = true;
@@ -1231,41 +1330,70 @@ void flushOfflineScans() {
     }
     if (!hasItem) return;
 
+    // Reconstruct original scan timestamp if NTP synced after the offline scan occurred
+    time_t effectiveScannedAt = item.scannedAt;
+    if (effectiveScannedAt < 1700000000 && item.capturedMillis > 0) {
+      time_t nowUtc = 0;
+      time(&nowUtc);
+      if (nowUtc >= 1700000000) {
+        unsigned long ageSec = (millis() - item.capturedMillis) / 1000UL;
+        if (ageSec < 86400UL) {
+          effectiveScannedAt = nowUtc - (time_t)ageSec;
+        }
+      }
+    }
+
     JsonDocument reqDoc;
     reqDoc["slot_id"] = item.slotId;
     reqDoc["confidence"] = item.confidence;
     reqDoc["scan_id"] = item.scanId;
     reqDoc["offline_replay"] = true;
-    if (item.scannedAt > 1700000000) {
-      reqDoc["scanned_at"] = (long)item.scannedAt;
+    if (effectiveScannedAt > 1700000000) {
+      reqDoc["scanned_at"] = (long)effectiveScannedAt;
     }
     String payload, resp;
     serializeJson(reqDoc, payload);
     int code = performHttpRequest("POST", "/api/biometric/device/scan", payload, resp);
 
-    // Only pop on truly terminal outcomes — NEVER discard valid scans on 403 PAUSED or transient errors!
-    bool shouldPop = (code == 200 || code == 201 || code == 400 || code == 404);
+    // Pop terminal outcomes & non-retryable 4xx (prevents permanent Head-of-Line blocking of the queue)
+    bool isPaused403 = false;
+    bool shouldPop = (code == 200 || code == 201 || code == 400 || code == 404 || code == 409 || code == 422);
     if (code == 403) {
       JsonDocument errDoc;
       if (!deserializeJson(errDoc, resp)) {
         const char* st = errDoc["status"] | "";
-        if (strcmp(st, "INACTIVE_STUDENT") == 0) {
-          shouldPop = true;
+        if (strcmp(st, "PAUSED") == 0) {
+          isPaused403 = true;
+        } else {
+          shouldPop = true; // INACTIVE_STUDENT or other permanent 403
         }
+      }
+    } else if (code >= 400 && code < 500 && code != 408 && code != 429 && !isPaused403) {
+      if (item.retryCount >= 3) {
+        shouldPop = true;
+        Serial.printf("[OFFLINE] Dropping Slot #%d id=%s after %u non-retryable 4xx failures (HTTP %d)\n",
+                      item.slotId, item.scanId, item.retryCount, code);
       }
     }
 
     if (shouldPop) {
-      if (stateMutex && xSemaphoreTake(stateMutex, pdMS_TO_TICKS(150)) == pdTRUE) {
-        // Verify head sequence matches so a concurrent full-queue enqueue never double-pops!
+      if (stateMutex && xSemaphoreTake(stateMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
         if (offlineQueueCount > 0 && offlineQueue[offlineQueueHead].seq == item.seq) {
           offlineQueueHead = (offlineQueueHead + 1) % OFFLINE_QUEUE_CAPACITY;
           offlineQueueCount--;
+          saveOfflineQueueToFlashLocked();
         }
         xSemaphoreGive(stateMutex);
       }
       Serial.printf("[OFFLINE] Flushed Slot #%d id=%s -> HTTP %d\n", item.slotId, item.scanId, code);
     } else {
+      if (code >= 400 && code < 500 && !isPaused403 && stateMutex && xSemaphoreTake(stateMutex, pdMS_TO_TICKS(150)) == pdTRUE) {
+        if (offlineQueueCount > 0 && offlineQueue[offlineQueueHead].seq == item.seq && offlineQueue[offlineQueueHead].retryCount < 255) {
+          offlineQueue[offlineQueueHead].retryCount++;
+          saveOfflineQueueToFlashLocked();
+        }
+        xSemaphoreGive(stateMutex);
+      }
       Serial.printf("[OFFLINE] Keeping Slot #%d id=%s for retry (HTTP %d)\n", item.slotId, item.scanId, code);
       return;
     }
@@ -1695,7 +1823,8 @@ int readOccupiedHardwareSlots(uint16_t* outSlots, int maxSlots, const String& cm
       uint8_t cmdData[2] = { 0x1F, page };
       Adafruit_Fingerprint_Packet pkt(FINGERPRINT_COMMANDPACKET, 2, cmdData);
       finger.writeStructuredPacket(pkt);
-      if (finger.getStructuredPacket(&pkt) == FINGERPRINT_OK &&
+      uint8_t pktErr = finger.getStructuredPacket(&pkt);
+      if (pktErr == FINGERPRINT_OK &&
           pkt.type == FINGERPRINT_ACKPACKET &&
           pkt.length >= 35 &&
           pkt.data[0] == FINGERPRINT_OK) {
@@ -1703,8 +1832,8 @@ int readOccupiedHardwareSlots(uint16_t* outSlots, int maxSlots, const String& cm
         pageOk = true;
         break;
       }
-      Serial.printf("[SYNC] ReadIndexTable page %d retry %d/3 failed (type=0x%02X len=%u status=0x%02X)\n",
-                    page, retry + 1, pkt.type, pkt.length, pkt.data[0]);
+      Serial.printf("[SYNC] ReadIndexTable page %d retry %d/3 failed (pktErr=0x%02X type=0x%02X len=%u)\n",
+                    page, retry + 1, pktErr, pkt.type, pkt.length);
     }
 
     if (!pageOk) {
@@ -1740,7 +1869,7 @@ int readOccupiedHardwareSlots(uint16_t* outSlots, int maxSlots, const String& cm
         expectedCountOut = expectedCount;
       }
     }
-    if (expectedCount > count) {
+    if (expectedCount != count) {
       errReasonOut = "R307S count mismatch (sensor=" + String(expectedCount) + ", index=" + String(count) + ") — sync aborted safely.";
       Serial.println("[SYNC] ABORT: " + errReasonOut);
       return -1;
@@ -1800,7 +1929,7 @@ int readOccupiedHardwareSlots(uint16_t* outSlots, int maxSlots, const String& cm
     }
   }
 
-  if (expectedCount > count) {
+  if (expectedCount != count) {
     errReasonOut = "R307S count mismatch (sensor=" + String(expectedCount) + ", scanned=" + String(count) + ") — sync aborted safely.";
     Serial.println("[SYNC] ABORT: " + errReasonOut);
     return -1;
@@ -1814,11 +1943,17 @@ void executeRemoteSyncSlots(const String& cmdId) {
   drawEnrollScreen("SENSOR SYNC", "Auditing R307S", "Reading 1000", "flash slots...", 25, ENROLL_ICON_SCAN);
   sendCommandAck("SYNC_SLOTS", "IN_PROGRESS", 0, "Reading R307S hardware index table...", cmdId, "READING_SENSOR", 30);
 
-  static uint16_t hwSlots[1000];
+  uint16_t* hwSlots = new (std::nothrow) uint16_t[1000];
+  if (!hwSlots) {
+    sendCommandAck("SYNC_SLOTS", "FAILED", 0, "Insufficient ESP32 heap for slot audit.", cmdId, "FAILED", 0);
+    commandInProgress = false;
+    return;
+  }
   int expectedCount = -1;
   String readErr = "";
   int hwCount = readOccupiedHardwareSlots(hwSlots, 1000, cmdId, expectedCount, readErr);
   if (hwCount < 0) {
+    delete[] hwSlots;
     drawEnrollScreen("SYNC ABORTED", "Sensor Error", "DB Protected!", "Check R307S", 0, ENROLL_ICON_WARN);
     beepError();
     sendCommandAck("SYNC_SLOTS", "FAILED", 0, readErr.length() ? readErr : "R307S read failed during slot sync.", cmdId, "FAILED", 0);
@@ -1830,21 +1965,22 @@ void executeRemoteSyncSlots(const String& cmdId) {
 
   drawEnrollScreen("SENSOR SYNC", "Comparing DB", "Found " + String(hwCount), "sensor prints", 55, ENROLL_ICON_SCAN);
 
-  // Pre-allocate JSON payload to avoid heap fragmentation across up to 1,000 slots
-  String payload;
-  payload.reserve(140 + hwCount * 5);
-  payload += "{\"command_id\":\"";
-  payload += cmdId;
-  payload += "\",\"sensor_verified\":true,\"sensor_template_count\":";
-  payload += String(expectedCount);
-  payload += ",\"confirm_empty\":";
-  payload += (hwCount == 0 && expectedCount == 0) ? "true" : "false";
-  payload += ",\"hardware_slots\":[";
+  // Build safely escaped JSON via ArduinoJson (prevents raw string injection from cmdId)
+  JsonDocument syncDoc;
+  syncDoc["command_id"] = cmdId;
+  syncDoc["sensor_verified"] = true;
+  syncDoc["sensor_template_count"] = expectedCount;
+  syncDoc["confirm_empty"] = (hwCount == 0 && expectedCount == 0);
+  JsonArray slotsArr = syncDoc["hardware_slots"].to<JsonArray>();
   for (int i = 0; i < hwCount; i++) {
-    if (i > 0) payload += ",";
-    payload += String(hwSlots[i]);
+    slotsArr.add(hwSlots[i]);
   }
-  payload += "]}";
+  delete[] hwSlots;
+
+  String payload;
+  payload.reserve(160 + hwCount * 5);
+  serializeJson(syncDoc, payload);
+  syncDoc.clear();
 
   String respStr;
   int httpCode = performHttpRequest("POST", "/api/biometric/device/sync-slots", payload, respStr);
@@ -2244,7 +2380,10 @@ void scanAndSubmitFingerprint() {
     beepNotice();
     setMessageHold(2200);
   } else if (status == "PAUSED") {
-    sensingEnabled = false;
+    if (stateMutex && xSemaphoreTake(stateMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+      sensingEnabled = false;
+      xSemaphoreGive(stateMutex);
+    }
     showIdleScreen();
   } else {
     String msg = respDoc["message"] | "Unassigned Slot";
@@ -2341,13 +2480,10 @@ bool isTrayMoving() {
 }
 
 void setTrayFaultReason(const char* reason) {
-  if (stateMutex && xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+  if (stateMutex && xSemaphoreTake(stateMutex, pdMS_TO_TICKS(150)) == pdTRUE) {
     strncpy(trayFaultMsg, reason ? reason : "", sizeof(trayFaultMsg) - 1);
     trayFaultMsg[sizeof(trayFaultMsg) - 1] = '\0';
     xSemaphoreGive(stateMutex);
-  } else {
-    strncpy(trayFaultMsg, reason ? reason : "", sizeof(trayFaultMsg) - 1);
-    trayFaultMsg[sizeof(trayFaultMsg) - 1] = '\0';
   }
 }
 
@@ -2528,11 +2664,13 @@ void applyIncomingTrayConfigIfNeeded() {
     nextCfg.stopUs != trayCfg.stopUs
   );
 
-  if (stateMutex && xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+  if (stateMutex && xSemaphoreTake(stateMutex, pdMS_TO_TICKS(150)) == pdTRUE) {
     trayCfg = nextCfg;
     xSemaphoreGive(stateMutex);
   } else {
-    trayCfg = nextCfg;
+    // Re-flag so next loop applies under lock rather than mutating unlocked
+    hasIncomingTrayCfg = true;
+    return;
   }
   saveTrayConfigToNvs(trayCfg);
   if (speedOrInvertChanged) {
@@ -2908,10 +3046,16 @@ bool startTrayNudge(bool outward, int durationMs) {
 #else
   if (trayCfg.mode == TRAY_MODE_ANGLE_180) {
     float step = outward ? 10.0f : -10.0f;
+    float prevAngle = trayAngleCur;
     trayAngleCur = constrain(trayAngleCur + step, 0.0f, 180.0f);
+    if (fabsf(trayAngleCur - prevAngle) < 0.1f) return false;
     servoWritePulseUs(angleToPulseUs(trayAngleCur));
     delay(220);
     servoIdleLow();
+    float span = (float)(trayCfg.openAngle - trayCfg.closedAngle);
+    if (fabsf(span) > 1.0f) {
+      trayPosNorm = constrain((trayAngleCur - (float)trayCfg.closedAngle) / span, 0.0f, 1.0f);
+    }
     return false;
   }
   if (outward && swOpenPressed) return false;
@@ -3262,10 +3406,18 @@ void processSerialCommand(String cmd) {
     rest.trim();
     int sp = rest.indexOf(' ');
     int us = constrain((sp > 0) ? rest.substring(0, sp).toInt() : rest.toInt(), 500, 2500);
-    int ms = constrain((sp > 0) ? rest.substring(sp + 1).toInt() : 1000, 50, 5000);
-    Serial.printf("[SERVO] Raw pulse %dus for %dms...\n", us, ms);
+    int ms = constrain((sp > 0) ? rest.substring(sp + 1).toInt() : 1000, 50, 2500);
+    Serial.printf("[SERVO] Guarded raw pulse %dus for up to %dms...\n", us, ms);
     servoWritePulseUs(us);
-    delay(ms);
+    unsigned long startP = millis();
+    while (millis() - startP < (unsigned long)ms) {
+      pollTraySwitches();
+      if (trayCfg.mode == TRAY_MODE_LIMIT_360 && (swOpenPressed || swClosedPressed)) {
+        Serial.println("[SERVO] Limit switch triggered during raw pulse — stopping immediately.");
+        break;
+      }
+      delay(10);
+    }
     servoIdleLow();
     Serial.println("[SERVO] Raw pulse done.");
   } else {
@@ -3291,24 +3443,44 @@ void handleSerialCommands() {
 // ============================================================================
 int otaLastPct = -1;
 
+bool otaWeakPasswordWarned = false;
+
 void initOtaIfReady() {
-  if (otaInitialized || WiFi.status() != WL_CONNECTED) return;
+  if (otaInitialized || otaWeakPasswordWarned || WiFi.status() != WL_CONNECTED) return;
+
+  String otaPass = String(OTA_PASSWORD);
+  otaPass.trim();
+  if (
+    otaPass.length() < 12 ||
+    otaPass == "CHANGE_ME_STRONG_OTA_PASSWORD" ||
+    otaPass == "edustride-ota-2026"
+  ) {
+    Serial.println("[OTA] DISABLED: Configure a strong OTA_PASSWORD (>= 12 chars, non-default) in config.h to enable Wi-Fi OTA.");
+    otaWeakPasswordWarned = true;
+    return;
+  }
 
   ArduinoOTA.setHostname(OTA_HOSTNAME);
   ArduinoOTA.setPort(OTA_PORT);
-  if (String(OTA_PASSWORD).length() > 0) ArduinoOTA.setPassword(OTA_PASSWORD);
+  ArduinoOTA.setPassword(otaPass.c_str());
 
   ArduinoOTA.onStart([]() {
     otaInProgress = true;
     otaLastPct = -1;
     servoEmergencyStop();
     buzzerOff();
-    // Wait for any in-flight Core 0 mbedTLS/HTTP request to finish and close sockets before flashing SPI flash
-    if (netMutex && xSemaphoreTake(netMutex, pdMS_TO_TICKS(4000)) == pdTRUE) {
-      sharedSecureClient.stop();
-      tlsConfigured = false;
-      sharedPlainClient.stop();
-      xSemaphoreGive(netMutex);
+    // Strictly wait for Core 0 network tasks to release netMutex before touching SPI flash
+    if (netMutex) {
+      if (xSemaphoreTake(netMutex, pdMS_TO_TICKS(10000)) == pdTRUE) {
+        sharedSecureClient.stop();
+        tlsConfigured = false;
+        sharedPlainClient.stop();
+        xSemaphoreGive(netMutex);
+      } else {
+        Serial.println("[OTA] ABORT: Core 0 network busy; refusing unsafe flash write!");
+        otaInProgress = false;
+        ESP.restart();
+      }
     }
     if (oledReady) display.ssd1306_command(SSD1306_DISPLAYON);
     showOledStatus("WI-FI OTA UPDATE", "Receiving firmware", "Do NOT unplug power!", "Progress: 0%");
@@ -3543,6 +3715,13 @@ void setup() {
 
   netMutex = xSemaphoreCreateMutex();
   stateMutex = xSemaphoreCreateMutex();
+
+  littleFsReady = LittleFS.begin(true);
+  if (littleFsReady) {
+    loadOfflineQueueFromFlash();
+  } else {
+    Serial.println("[OFFLINE] LittleFS mount failed — offline queue will be RAM-only.");
+  }
 
   // Configure UART2 with explicit custom pins and verify sensor directly (never call finger.begin() afterward!)
   fpSerial.begin(FP_BAUD_RATE, SERIAL_8N1, FP_RX_PIN, FP_TX_PIN);
@@ -3793,7 +3972,13 @@ void loop() {
         startTrayExtend("Remote Enrollment", false, false);
         waitTrayMotionComplete((unsigned long)trayCfg.maxRunMs + 1000UL);
         if (trayState == TRAY_ST_FAULT) {
-          sendCommandAck("ENROLL", "FAILED", runSlot, String("Cannot enroll: tray fault (") + trayFaultMsg + ")", runCmdId, "FAILED", 0);
+          char faultSnapshot[64] = "";
+          if (stateMutex && xSemaphoreTake(stateMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+            strncpy(faultSnapshot, trayFaultMsg, sizeof(faultSnapshot) - 1);
+            faultSnapshot[sizeof(faultSnapshot) - 1] = '\0';
+            xSemaphoreGive(stateMutex);
+          }
+          sendCommandAck("ENROLL", "FAILED", runSlot, String("Cannot enroll: tray fault (") + faultSnapshot + ")", runCmdId, "FAILED", 0);
           beepError();
           return;
         }

@@ -1,8 +1,11 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
+import { useTheme } from '../context/ThemeContext';
 import { useNavigate } from 'react-router-dom';
 import { getTodayIST } from '../utils/istDate';
+import { resolveAssetUrl } from '../utils/url';
+import { useEscapeKey } from '../utils/useEscapeKey';
 import {
   ResponsiveContainer,
   BarChart,
@@ -55,6 +58,7 @@ import {
 
 const SpecialBatchesPanel = () => {
   const { user } = useAuth();
+  const { isLight } = useTheme();
   const navigate = useNavigate();
 
   const [batches, setBatches] = useState([]);
@@ -89,7 +93,7 @@ const SpecialBatchesPanel = () => {
   // Selected Batch Detail Workbench
   const [selectedBatchId, setSelectedBatchId] = useState(null);
   const [selectedBatchDetails, setSelectedBatchDetails] = useState(null);
-  const [loadingBatchDetails, setLoadingBatchDetails] = useState(false);
+  const [, setLoadingBatchDetails] = useState(false);
   const [batchTab, setBatchTab] = useState('performance'); // 'performance', 'roster', 'attendance', 'tests', 'timetable', 'lms'
 
   const handleSelectBatch = (id) => {
@@ -104,7 +108,6 @@ const SpecialBatchesPanel = () => {
   // Filters & Search
   const [activeFilterTab, setActiveFilterTab] = useState('All'); // 'All', 'My', 'Active', 'Archived'
   const [searchQuery, setSearchQuery] = useState('');
-  const [selectedSubjectFilter, setSelectedSubjectFilter] = useState('All');
 
   // Modals state
   const [showCreateModal, setShowCreateModal] = useState(false);
@@ -114,7 +117,18 @@ const SpecialBatchesPanel = () => {
   const [showAddLessonModal, setShowAddLessonModal] = useState(false);
   const [showAddTestModal, setShowAddTestModal] = useState(false);
   const [showAddScheduleModal, setShowAddScheduleModal] = useState(false);
-  const [selectedStudentForProfile, setSelectedStudentForProfile] = useState(null);
+
+  useEscapeKey(
+    Boolean(showCreateModal || showManageStudentsModal || showAddLessonModal || showAddTestModal || showAddScheduleModal),
+    () => {
+      if (showCreateModal) setShowCreateModal(false);
+      if (showManageStudentsModal) setShowManageStudentsModal(false);
+      if (showAddLessonModal) setShowAddLessonModal(false);
+      if (showAddTestModal) setShowAddTestModal(false);
+      if (showAddScheduleModal) setShowAddScheduleModal(false);
+    }
+  );
+  const togglingEnrollmentRef = useRef(new Set());
 
   // Form states for Create/Edit Batch
   const [batchForm, setBatchForm] = useState({
@@ -123,7 +137,7 @@ const SpecialBatchesPanel = () => {
     description: '',
     batch_fee: 0,
     status: 'Active',
-    schedule: [{ day: 'Monday', period_name: 'Period 1', start_time: '16:00', end_time: '17:30', room: 'Extra Room 1', subject: '', instructor_name: '' }],
+    schedule: [],
     students: []
   });
 
@@ -265,10 +279,11 @@ const SpecialBatchesPanel = () => {
   // Helper to initialize attendance map for date/session
   const initAttendanceMap = (batchData, dateStr, sessionStr) => {
     if (!batchData || !batchData.students) return;
-    const existingSheet = batchData.attendance_records?.find(att => 
-      new Date(att.date).toISOString().substring(0, 10) === dateStr &&
-      (att.session_name || 'Session 1') === sessionStr
-    );
+    const existingSheet = batchData.attendance_records?.find(att => {
+      const utcDate = new Date(att.date).toISOString().substring(0, 10);
+      const istDate = new Date(new Date(att.date).getTime() + 5.5 * 60 * 60 * 1000).toISOString().substring(0, 10);
+      return (utcDate === dateStr || istDate === dateStr) && (att.session_name || 'Session 1') === sessionStr;
+    });
 
     const initialMap = {};
     const initialRemarks = {};
@@ -294,7 +309,7 @@ const SpecialBatchesPanel = () => {
     if (selectedBatchDetails) {
       initAttendanceMap(selectedBatchDetails, attendanceDate, attendanceSession);
     }
-  }, [attendanceDate, attendanceSession]);
+  }, [selectedBatchDetails, attendanceDate, attendanceSession]);
 
   // Derived Overall Stats
   const globalStats = useMemo(() => {
@@ -319,13 +334,14 @@ const SpecialBatchesPanel = () => {
     };
   }, [batches]);
 
-  const availableSubjects = useMemo(() => {
-    const subjects = new Set();
-    batches.forEach(b => {
-      if (b.subject) subjects.add(b.subject);
-    });
-    return Array.from(subjects);
-  }, [batches]);
+  // Grade badge calculator helper
+  function getGradeBadge(pct) {
+    if (pct >= 90) return { label: 'A+', color: 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30' };
+    if (pct >= 80) return { label: 'A', color: 'bg-indigo-500/20 text-indigo-400 border-indigo-500/30' };
+    if (pct >= 70) return { label: 'B', color: 'bg-primary-500/20 text-primary-400 border-primary-500/30' };
+    if (pct >= 60) return { label: 'C', color: 'bg-amber-500/20 text-amber-400 border-amber-500/30' };
+    return { label: 'F', color: 'bg-rose-500/20 text-rose-400 border-rose-500/30' };
+  }
 
   // Student specific derived performance metrics for selected batch
   const myStudentPerformance = useMemo(() => {
@@ -352,42 +368,6 @@ const SpecialBatchesPanel = () => {
     return history.sort((a, b) => new Date(b.date) - new Date(a.date));
   }, [selectedBatchDetails, currentStudentId]);
 
-  // Grade badge calculator helper (defined before memos that reference it)
-  function getGradeBadge(pct) {
-    if (pct >= 90) return { label: 'A+', color: 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30' };
-    if (pct >= 80) return { label: 'A', color: 'bg-indigo-500/20 text-indigo-400 border-indigo-500/30' };
-    if (pct >= 70) return { label: 'B', color: 'bg-primary-500/20 text-primary-400 border-primary-500/30' };
-    if (pct >= 60) return { label: 'C', color: 'bg-amber-500/20 text-amber-400 border-amber-500/30' };
-    return { label: 'F', color: 'bg-rose-500/20 text-rose-400 border-rose-500/30' };
-  }
-
-  const myExamScores = useMemo(() => {
-    if (!selectedBatchDetails || !selectedBatchDetails.test_scores || !currentStudentId) return [];
-    const scores = [];
-    selectedBatchDetails.test_scores.forEach(ts => {
-      const sc = ts.scores?.find(s => s.student && ((s.student._id || s.student).toString() === currentStudentId.toString()));
-      if (sc) {
-        const pct = ts.total_marks > 0 ? ((sc.marks_obtained / ts.total_marks) * 100).toFixed(1) : '0.0';
-        let sumPct = 0;
-        ts.scores?.forEach(s => { sumPct += ts.total_marks > 0 ? (s.marks_obtained / ts.total_marks) * 100 : 0; });
-        const classAvg = ts.scores?.length > 0 ? (sumPct / ts.scores.length).toFixed(1) : 0;
-        scores.push({
-          test_id: ts._id,
-          test_name: ts.test_name,
-          subject: ts.subject || selectedBatchDetails.subject,
-          date: ts.date,
-          marks_obtained: sc.marks_obtained,
-          total_marks: ts.total_marks,
-          passing_marks: ts.passing_marks || 40,
-          pct: Number(pct),
-          class_avg: Number(classAvg),
-          badge: getGradeBadge(Number(pct))
-        });
-      }
-    });
-    return scores;
-  }, [selectedBatchDetails, currentStudentId]);
-
   const filteredBatches = useMemo(() => {
     return batches.filter(batch => {
       if (activeFilterTab === 'My' && user?.role === 'Teacher') {
@@ -395,7 +375,6 @@ const SpecialBatchesPanel = () => {
       }
       if (activeFilterTab === 'Active' && batch.status !== 'Active') return false;
       if (activeFilterTab === 'Archived' && batch.status !== 'Archived') return false;
-      if (selectedSubjectFilter !== 'All' && batch.subject !== selectedSubjectFilter) return false;
 
       if (searchQuery.trim()) {
         const query = searchQuery.toLowerCase();
@@ -407,7 +386,7 @@ const SpecialBatchesPanel = () => {
       }
       return true;
     });
-  }, [batches, activeFilterTab, searchQuery, selectedSubjectFilter, user]);
+  }, [batches, activeFilterTab, searchQuery, user]);
 
   // Open Create/Edit Batch Modal
   const handleOpenCreateModal = (batchToEdit = null) => {
@@ -419,9 +398,7 @@ const SpecialBatchesPanel = () => {
         description: batchToEdit.description || '',
         batch_fee: batchToEdit.batch_fee || 0,
         status: batchToEdit.status || 'Active',
-        schedule: batchToEdit.schedule && batchToEdit.schedule.length > 0 
-          ? batchToEdit.schedule 
-          : [{ day: 'Monday', period_name: 'Period 1', start_time: '16:00', end_time: '17:30', room: 'Extra Room 1', subject: '', instructor_name: '' }],
+        schedule: Array.isArray(batchToEdit.schedule) ? batchToEdit.schedule : [],
         students: batchToEdit.students ? batchToEdit.students.map(s => (typeof s === 'string' ? s : s?._id)).filter(Boolean) : []
       });
     } else {
@@ -432,7 +409,7 @@ const SpecialBatchesPanel = () => {
         description: '',
         batch_fee: 0,
         status: 'Active',
-        schedule: [{ day: 'Monday', period_name: 'Period 1', start_time: '16:00', end_time: '17:30', room: 'Extra Room 1', subject: '', instructor_name: '' }],
+        schedule: [],
         students: []
       });
     }
@@ -485,21 +462,22 @@ const SpecialBatchesPanel = () => {
     try {
       const res = await axios.delete(`/api/special-batches/${batchId}`);
       if (res.data.success) {
-        setSuccessMsg('Special batch deleted.');
-        fetchBatches();
         if (selectedBatchId === batchId) {
           setSelectedBatchId(null);
           setSelectedBatchDetails(null);
         }
+        setSuccessMsg('Special batch deleted.');
+        fetchBatches();
       }
     } catch (err) {
       setError(err.response?.data?.message || 'Failed to delete special batch');
     }
   };
 
-  // Toggle student enrollment
+  // Toggle student enrollment (guarded against double-click races)
   const handleToggleStudentEnrollment = async (studentId) => {
-    if (!selectedBatchDetails) return;
+    if (!selectedBatchDetails || !studentId || togglingEnrollmentRef.current.has(studentId)) return;
+    togglingEnrollmentRef.current.add(studentId);
     const isEnrolled = selectedBatchDetails.students?.some(s => s._id === studentId);
     try {
       if (isEnrolled) {
@@ -516,7 +494,9 @@ const SpecialBatchesPanel = () => {
         }
       }
     } catch (err) {
-      console.error('Failed to update student enrollment:', err);
+      setError(err.response?.data?.message || 'Failed to update student enrollment');
+    } finally {
+      togglingEnrollmentRef.current.delete(studentId);
     }
   };
 
@@ -524,6 +504,17 @@ const SpecialBatchesPanel = () => {
   const handleAddLesson = async (e) => {
     e.preventDefault();
     if (!selectedBatchDetails || !lessonForm.title) return;
+    if (lessonForm.file) {
+      if (lessonForm.file.size > 15 * 1024 * 1024) {
+        setError('Attachment file exceeds the 15 MB upload limit.');
+        return;
+      }
+      const allowedExts = /\.(pdf|doc|docx|txt|png|jpg|jpeg|webp)$/i;
+      if (!allowedExts.test(lessonForm.file.name || '')) {
+        setError('Only PDF, DOC, DOCX, TXT, PNG, JPG, JPEG, and WEBP files are allowed.');
+        return;
+      }
+    }
     try {
       setSubmitting(true);
       const formData = new FormData();
@@ -602,20 +593,37 @@ const SpecialBatchesPanel = () => {
   const handleCommitTestScore = async (e) => {
     e.preventDefault();
     if (!selectedBatchDetails || !selectedBatchDetails.students || !testForm.test_name) return;
+    const totalMarksNum = Number(testForm.total_marks);
+    const passingMarksNum = Number(testForm.passing_marks);
+    if (!Number.isFinite(totalMarksNum) || totalMarksNum <= 0) {
+      setError('Total marks must be a positive number.');
+      return;
+    }
+    if (!Number.isFinite(passingMarksNum) || passingMarksNum < 0 || passingMarksNum > totalMarksNum) {
+      setError(`Passing marks must be between 0 and ${totalMarksNum}.`);
+      return;
+    }
     try {
       setSubmitting(true);
-      const scoresPayload = selectedBatchDetails.students
-        .filter(std => std && std._id)
-        .map(std => ({
-          student: std._id,
-          marks_obtained: Number(testForm.scores?.[std._id]) || 0
-        }));
+      setError('');
+      const scoresPayload = [];
+      for (const std of selectedBatchDetails.students) {
+        if (!std || !std._id) continue;
+        const rawVal = testForm.scores?.[std._id];
+        const obtained = rawVal === '' || rawVal === undefined ? 0 : Number(rawVal);
+        if (!Number.isFinite(obtained) || obtained < 0 || obtained > totalMarksNum) {
+          setError(`Invalid marks for ${std.name}: must be between 0 and ${totalMarksNum}.`);
+          setSubmitting(false);
+          return;
+        }
+        scoresPayload.push({ student: std._id, marks_obtained: obtained });
+      }
 
       const res = await axios.post(`/api/special-batches/${selectedBatchDetails._id}/test-scores`, {
-        test_name: testForm.test_name,
+        test_name: testForm.test_name.trim(),
         subject: testForm.subject || selectedBatchDetails.subject,
-        total_marks: Number(testForm.total_marks) || 100,
-        passing_marks: Number(testForm.passing_marks) || 40,
+        total_marks: totalMarksNum,
+        passing_marks: passingMarksNum,
         date: testForm.date,
         scores: scoresPayload
       });
@@ -624,6 +632,14 @@ const SpecialBatchesPanel = () => {
         setSuccessMsg('Exam test marks committed successfully!');
         fetchBatchDetails(selectedBatchDetails._id);
         setShowAddTestModal(false);
+        setTestForm({
+          test_name: '',
+          subject: '',
+          total_marks: 100,
+          passing_marks: 40,
+          date: getTodayIST(),
+          scores: {}
+        });
       }
     } catch (err) {
       setError(err.response?.data?.message || 'Failed to save exam test scores');
@@ -665,7 +681,7 @@ const SpecialBatchesPanel = () => {
         fetchBatches();
         setShowAddScheduleModal(false);
       }
-    } catch (err) {
+    } catch {
       setError('Failed to update timetable schedule');
     } finally {
       setSubmitting(false);
@@ -1239,11 +1255,13 @@ const SpecialBatchesPanel = () => {
                         <div className="h-64 w-full">
                           <ResponsiveContainer width="100%" height="100%">
                             <BarChart data={batchTestChartData}>
-                              <CartesianGrid strokeDasharray="3 3" stroke="#1f293d" />
-                              <XAxis dataKey="name" stroke="#64748b" tick={{ fontSize: 10 }} />
-                              <YAxis stroke="#64748b" tick={{ fontSize: 10 }} domain={[0, 100]} />
+                              <CartesianGrid strokeDasharray="3 3" stroke={isLight ? '#cbd5e1' : '#1f293d'} />
+                              <XAxis dataKey="name" stroke={isLight ? '#475569' : '#64748b'} tick={{ fontSize: 10 }} />
+                              <YAxis stroke={isLight ? '#475569' : '#64748b'} tick={{ fontSize: 10 }} domain={[0, 100]} />
                               <Tooltip
-                                contentStyle={{ backgroundColor: '#0f172a', borderColor: '#334155', borderRadius: '12px', fontSize: '11px' }}
+                                contentStyle={isLight
+                                  ? { backgroundColor: '#ffffff', borderColor: '#cbd5e1', color: '#0f172a', borderRadius: '12px', fontSize: '11px', boxShadow: '0 10px 24px rgba(15,23,42,0.1)' }
+                                  : { backgroundColor: '#0f172a', borderColor: '#334155', borderRadius: '12px', fontSize: '11px' }}
                               />
                               <Bar dataKey="avgPct" name="Class Avg %" fill="#6366f1" radius={[6, 6, 0, 0]} />
                             </BarChart>
@@ -1751,9 +1769,9 @@ const SpecialBatchesPanel = () => {
                             </div>
 
                             <div className="flex items-center gap-2 shrink-0">
-                              {les.file_url && (
+                              {resolveAssetUrl(les.file_url) && (
                                 <a
-                                  href={les.file_url}
+                                  href={resolveAssetUrl(les.file_url)}
                                   target="_blank"
                                   rel="noopener noreferrer"
                                   className="px-3 py-1.5 rounded-xl bg-dark-950 border border-dark-800 text-xs font-bold text-primary-400 hover:text-white transition flex items-center gap-1.5"
@@ -2013,7 +2031,8 @@ const SpecialBatchesPanel = () => {
                   <label className="text-xs font-bold text-slate-300 block mb-1">File Attachment (PDF, DOCX, Images)</label>
                   <input
                     type="file"
-                    onChange={(e) => setLessonForm(prev => ({ ...prev, file: e.target.files[0] }))}
+                    accept=".pdf,.doc,.docx,.txt,.png,.jpg,.jpeg,.webp"
+                    onChange={(e) => setLessonForm(prev => ({ ...prev, file: e.target.files[0] || null }))}
                     className="w-full bg-dark-950 border border-dark-800 rounded-xl px-3 py-2 text-xs text-slate-300 outline-none"
                   />
                 </div>

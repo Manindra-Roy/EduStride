@@ -194,9 +194,13 @@ router.post('/webhook', async (req, res, next) => {
       return res.status(401).json({ success: false, message: 'Invalid webhook signature' });
     }
 
-    // Optional replay-window check if caller sends x-webhook-timestamp (seconds or ms epoch)
+    // Replay-window check (mandatory in production, validated whenever provided)
     const rawTs = req.headers['x-webhook-timestamp'] || req.body?.timestamp;
-    if (rawTs !== undefined && rawTs !== null && String(rawTs).trim() !== '') {
+    const hasTs = rawTs !== undefined && rawTs !== null && String(rawTs).trim() !== '';
+    if (!hasTs && process.env.NODE_ENV === 'production') {
+      return res.status(400).json({ success: false, message: 'Missing required x-webhook-timestamp header' });
+    }
+    if (hasTs) {
       const numericTs = Number(rawTs);
       const tsMs = numericTs > 1e12 ? numericTs : numericTs * 1000;
       if (!Number.isFinite(tsMs) || Math.abs(Date.now() - tsMs) > WEBHOOK_REPLAY_WINDOW_MS) {
@@ -229,7 +233,11 @@ router.post('/webhook', async (req, res, next) => {
       return res.status(404).json({ success: false, message: 'Student ledger not found' });
     }
 
-    const existingReceipt = (ledger.months || []).find(m => m.receipt_id === cleanReceiptId);
+    const hasReceipt = (m) =>
+      m.receipt_id === cleanReceiptId ||
+      (Array.isArray(m.transactions) && m.transactions.some(t => t.receipt_id === cleanReceiptId));
+
+    const existingReceipt = (ledger.months || []).find(hasReceipt);
     if (existingReceipt) {
       return res.status(200).json({
         success: true,
@@ -244,31 +252,31 @@ router.post('/webhook', async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'Invalid month in webhook payload' });
     }
 
-    const expectedMonthlyFee = student.is_free_tier ? 0 : (Number(student.monthly_fee) || 0);
-    const cumulativePaid = (Number(monthObj.amount_paid) || 0) + parsedAmount;
-    const computedStatus = (expectedMonthlyFee <= 0 || cumulativePaid >= expectedMonthlyFee)
-      ? 'Paid'
-      : 'Partial/Pending';
+    const now = new Date();
+    const methodLabel = payment_method ? String(payment_method).trim() : 'Online Gateway';
 
-    // Atomic conditional update prevents concurrent duplicate webhook retries from double-crediting
+    // Atomic $inc + $push prevents concurrent partial-payment lost updates AND duplicate retry double-credits
     const updatedLedger = await FeeLedger.findOneAndUpdate(
       {
         student_id,
-        months: {
-          $elemMatch: {
-            month_name,
-            receipt_id: { $ne: cleanReceiptId }
-          }
-        },
-        'months.receipt_id': { $ne: cleanReceiptId }
+        'months.month_name': month_name,
+        'months.receipt_id': { $ne: cleanReceiptId },
+        'months.transactions.receipt_id': { $ne: cleanReceiptId }
       },
       {
+        $inc: { 'months.$.amount_paid': parsedAmount },
         $set: {
-          'months.$.status': computedStatus,
-          'months.$.amount_paid': cumulativePaid,
-          'months.$.payment_date': new Date(),
+          'months.$.payment_date': now,
           'months.$.receipt_id': cleanReceiptId,
-          'months.$.transaction_method': payment_method ? String(payment_method).trim() : 'Online Gateway'
+          'months.$.transaction_method': methodLabel
+        },
+        $push: {
+          'months.$.transactions': {
+            receipt_id: cleanReceiptId,
+            amount: parsedAmount,
+            payment_date: now,
+            transaction_method: methodLabel
+          }
         }
       },
       { new: true }
@@ -276,7 +284,7 @@ router.post('/webhook', async (req, res, next) => {
 
     if (!updatedLedger) {
       const latest = await FeeLedger.findOne({ student_id }).lean();
-      const dup = (latest?.months || []).find(m => m.receipt_id === cleanReceiptId);
+      const dup = (latest?.months || []).find(hasReceipt);
       return res.status(200).json({
         success: true,
         duplicate: true,
@@ -285,7 +293,21 @@ router.post('/webhook', async (req, res, next) => {
       });
     }
 
-    const updatedMonth = (updatedLedger.months || []).find(m => m.month_name === month_name);
+    let updatedMonth = (updatedLedger.months || []).find(m => m.month_name === month_name);
+    const expectedMonthlyFee = student.is_free_tier ? 0 : (Number(student.monthly_fee) || 0);
+    const computedStatus = (expectedMonthlyFee <= 0 || (Number(updatedMonth?.amount_paid) || 0) >= expectedMonthlyFee)
+      ? 'Paid'
+      : 'Partial/Pending';
+
+    if (updatedMonth && updatedMonth.status !== computedStatus) {
+      const statusUpdated = await FeeLedger.findOneAndUpdate(
+        { student_id, 'months.month_name': month_name },
+        { $set: { 'months.$.status': computedStatus } },
+        { new: true }
+      ).lean();
+      updatedMonth = (statusUpdated?.months || []).find(m => m.month_name === month_name) || updatedMonth;
+    }
+
     res.status(200).json({
       success: true,
       message: `Webhook transaction processed successfully for student ID ${student_id}, Month: ${month_name}`,

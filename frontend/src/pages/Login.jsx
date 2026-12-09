@@ -3,6 +3,7 @@ import { useNavigate, Link, Navigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { Mail, Lock, ArrowRight, BookOpen, Eye, EyeOff, Smartphone } from 'lucide-react';
 import Logo from '../components/Logo';
+import ThemeToggle from '../components/ThemeToggle';
 import { APP_VERSION, APK_FILENAME, APK_DOWNLOAD_URL } from '../config/appVersion';
 
 const Login = () => {
@@ -36,7 +37,11 @@ const Login = () => {
   };
 
   return (
-    <div className="min-h-[100dvh] py-8 flex flex-col justify-center items-center bg-[#07080a] text-slate-100 relative px-4 overflow-x-hidden bg-grid-pattern">
+    <div className="min-h-[100dvh] py-8 flex flex-col justify-center items-center bg-dark-950 text-slate-100 relative px-4 overflow-x-hidden bg-grid-pattern transition-colors duration-200">
+      {/* Floating Light/Dark Theme Switcher */}
+      <div className="fixed top-4 right-4 z-30">
+        <ThemeToggle variant="corner" />
+      </div>
       {/* Background Ambient Glow Nodes */}
       <div className="absolute -top-48 -left-48 w-[500px] h-[500px] rounded-full bg-primary-600/10 blur-[150px] pointer-events-none z-0 animate-pulse-slow" />
       <div className="absolute -bottom-48 -right-48 w-[500px] h-[500px] rounded-full bg-indigo-600/10 blur-[150px] pointer-events-none z-0 animate-pulse-slow" />

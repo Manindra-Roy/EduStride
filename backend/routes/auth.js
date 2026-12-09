@@ -1,4 +1,5 @@
 import express from 'express';
+import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import multer from 'multer';
@@ -11,6 +12,7 @@ import SpecialBatch from '../models/SpecialBatch.js';
 import { protect, authorize } from '../middleware/auth.js';
 import { uploadToCloud, deleteFromCloud } from '../services/cloudStorage.js';
 import { disconnectUserSockets } from '../config/socket.js';
+import { verifyFileMagicBytes } from '../utils/fileValidation.js';
 
 const router = express.Router();
 
@@ -36,8 +38,8 @@ const storage = multer.diskStorage({
     cb(null, uploadDir);
   },
   filename: (req, file, cb) => {
-    const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1e9);
-    cb(null, 'avatar-' + uniqueSuffix + path.extname(file.originalname));
+    const ext = path.extname(file.originalname).toLowerCase();
+    cb(null, `avatar-${crypto.randomUUID()}${ext}`);
   }
 });
 
@@ -78,9 +80,9 @@ router.post('/register', async (req, res, next) => {
       res.status(400);
       throw new Error('A valid email/login ID is required');
     }
-    if (typeof password !== 'string' || password.length < 6) {
+    if (typeof password !== 'string' || password.length < 6 || password.trim().length < 6) {
       res.status(400);
-      throw new Error('Password must be a string of at least 6 characters');
+      throw new Error('Password must be a string of at least 6 non-whitespace characters');
     }
     if (typeof role !== 'string' || !ALLOWED_ROLES.includes(role)) {
       res.status(400);
@@ -235,6 +237,11 @@ router.post('/login', async (req, res, next) => {
       throw new Error('Invalid email or password');
     }
 
+    if (user.role === 'Student' && user.studentProfile && user.studentProfile.status !== 'Active') {
+      res.status(403);
+      throw new Error('This student account is inactive or graduated. Please contact administration.');
+    }
+
     res.json({
       success: true,
       token: generateToken(user._id, user.tokenVersion || 0),
@@ -247,6 +254,19 @@ router.post('/login', async (req, res, next) => {
         theme_color: user.theme_color
       }
     });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// @desc    Logout current user and revoke active tokens/sockets
+// @route   POST /api/auth/logout
+// @access  Private
+router.post('/logout', protect, async (req, res, next) => {
+  try {
+    await User.findByIdAndUpdate(req.user.id, { $inc: { tokenVersion: 1 } });
+    disconnectUserSockets(req.user.id);
+    res.json({ success: true, message: 'Logged out and session revoked successfully' });
   } catch (error) {
     next(error);
   }
@@ -302,6 +322,11 @@ router.put('/profile-pic', protect, uploadAvatar.single('avatar'), async (req, r
     if (!req.file) {
       res.status(400);
       throw new Error('Please upload an image file');
+    }
+
+    if (!verifyFileMagicBytes(req.file.path, req.file.originalname)) {
+      res.status(400);
+      throw new Error('Uploaded file content does not match a valid image signature');
     }
 
     const user = await User.findById(req.user.id);
@@ -388,9 +413,9 @@ router.put('/change-password', protect, async (req, res, next) => {
       throw new Error('Please provide both current and new passwords');
     }
 
-    if (newPassword.length < 6) {
+    if (newPassword.length < 6 || newPassword.trim().length < 6) {
       res.status(400);
-      throw new Error('New password must be at least 6 characters long');
+      throw new Error('New password must be at least 6 non-whitespace characters long');
     }
 
     const user = await User.findById(req.user.id);
@@ -579,9 +604,9 @@ const handleAdminResetPassword = async (req, res, next) => {
   try {
     const { newPassword } = req.body || {};
 
-    if (typeof newPassword !== 'string' || newPassword.trim().length < 6) {
+    if (typeof newPassword !== 'string' || newPassword.length < 6 || newPassword.trim().length < 6) {
       res.status(400);
-      throw new Error('New password must be at least 6 characters long');
+      throw new Error('New password must be at least 6 non-whitespace characters long');
     }
 
     const targetUser = await User.findById(req.params.id);
@@ -602,7 +627,7 @@ const handleAdminResetPassword = async (req, res, next) => {
 
     // Hash the new password and immediately invalidate existing tokens & live sockets
     const salt = await bcrypt.genSalt(10);
-    targetUser.password = await bcrypt.hash(newPassword.trim(), salt);
+    targetUser.password = await bcrypt.hash(newPassword, salt);
     targetUser.tokenVersion = (targetUser.tokenVersion || 0) + 1;
     await targetUser.save();
     disconnectUserSockets(targetUser._id);

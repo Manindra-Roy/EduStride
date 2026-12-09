@@ -7,6 +7,10 @@ import Student from '../models/Student.js';
 import { protect, authorize } from '../middleware/auth.js';
 import { getIO } from '../config/socket.js';
 import {
+  recordDeviceBroadcast,
+  recordCommandBroadcast
+} from '../services/biometricRealtimeSync.js';
+import {
   getISTParts,
   markBiometricAttendancePresent,
   appendBiometricExitRemark
@@ -409,6 +413,24 @@ router.get('/device/status', authenticateDevice, async (req, res, next) => {
         if (commandMutated) {
           Object.assign(fresh, updatePatch);
           await fresh.save();
+          const io = getIO();
+          if (io && fresh.pending_command) {
+            const cmdPayload = {
+              device_id: fresh.device_id,
+              command_id: fresh.pending_command.command_id || '',
+              action: fresh.pending_command.action || 'NONE',
+              slot_id: fresh.pending_command.slot_id ?? null,
+              status: fresh.pending_command.status || 'IDLE',
+              step: fresh.pending_command.step || '',
+              progress: fresh.pending_command.progress || 0,
+              message: fresh.pending_command.message || '',
+              student_id: fresh.pending_command.student ? String(fresh.pending_command.student) : null,
+              student_name: fresh.pending_command.student_name || '',
+              queue_length: Array.isArray(fresh.command_queue) ? fresh.command_queue.length : 0
+            };
+            recordCommandBroadcast(fresh.device_id, cmdPayload);
+            io.to('GATE_MONITOR').emit('gate_command_update', cmdPayload);
+          }
         } else {
           await BiometricDevice.updateOne({ _id: fresh._id }, { $set: updatePatch });
         }
@@ -423,7 +445,9 @@ router.get('/device/status', authenticateDevice, async (req, res, next) => {
       const io = getIO();
       if (io) {
         const merged = { ...(typeof device.toObject === 'function' ? device.toObject() : device), ...updatePatch };
-        io.to('GATE_MONITOR').emit('gate_device_updated', formatDevice(merged, null, { includeApiKey: false }));
+        const formatted = formatDevice(merged, null, { includeApiKey: false });
+        recordDeviceBroadcast(formatted);
+        io.to('GATE_MONITOR').emit('gate_device_updated', formatted);
       }
     }
 
@@ -854,7 +878,22 @@ router.post('/device/command-ack', authenticateDevice, async (req, res, next) =>
       let promotedNext = false;
 
       if (status === 'COMPLETED') {
-        if (effectiveAction === 'ENROLL' && currentCmd.student && effectiveSlot) {
+        if (effectiveAction === 'ENROLL' && currentCmd.student) {
+          const expectedSlot = Number(currentCmd.slot_id);
+          if (
+            !Number.isInteger(effectiveSlot) ||
+            effectiveSlot < 1 ||
+            effectiveSlot > 1000 ||
+            (Number.isInteger(expectedSlot) && expectedSlot >= 1 && effectiveSlot !== expectedSlot)
+          ) {
+            return {
+              httpStatus: 400,
+              body: {
+                success: false,
+                message: `Invalid or mismatched enrollment slot_id (${effectiveSlot}); expected Slot #${expectedSlot}`
+              }
+            };
+          }
           const fingerIdx = Number(currentCmd.finger_index) || 1;
           const fingerLabel = currentCmd.finger_label || (fingerIdx === 2 ? 'Backup Finger' : 'Primary Finger');
           // Clear any stale/orphan mapping occupying the same hardware slot before upsert
@@ -918,9 +957,11 @@ router.post('/device/command-ack', authenticateDevice, async (req, res, next) =>
       if (io) {
         const enrolledCount = await FingerprintTemplate.countDocuments({ device_id: device.device_id });
         if (String(effectiveAction).startsWith('TRAY_')) {
-          io.to('GATE_MONITOR').emit('gate_device_updated', formatDevice(device, enrolledCount, { includeApiKey: false }));
+          const formatted = formatDevice(device, enrolledCount, { includeApiKey: false });
+          recordDeviceBroadcast(formatted);
+          io.to('GATE_MONITOR').emit('gate_device_updated', formatted);
         }
-        io.to('GATE_MONITOR').emit('gate_command_update', {
+        const ackPayload = {
           device_id: device.device_id,
           command_id: command_id || currentCmd.command_id || '',
           action: effectiveAction,
@@ -936,10 +977,12 @@ router.post('/device/command-ack', authenticateDevice, async (req, res, next) =>
           duplicate_student_name: duplicateStudentName,
           enrolled_count: enrolledCount,
           queue_length: Array.isArray(device.command_queue) ? device.command_queue.length : 0
-        });
+        };
+        recordCommandBroadcast(device.device_id, ackPayload);
+        io.to('GATE_MONITOR').emit('gate_command_update', ackPayload);
 
         if (promotedNext) {
-          io.to('GATE_MONITOR').emit('gate_command_update', {
+          const promotedPayload = {
             device_id: device.device_id,
             command_id: device.pending_command.command_id,
             action: device.pending_command.action,
@@ -954,7 +997,9 @@ router.post('/device/command-ack', authenticateDevice, async (req, res, next) =>
             finger_label: device.pending_command.finger_label || 'Primary Finger',
             enrolled_count: enrolledCount,
             queue_length: device.command_queue.length
-          });
+          };
+          recordCommandBroadcast(device.device_id, promotedPayload);
+          io.to('GATE_MONITOR').emit('gate_command_update', promotedPayload);
         }
       }
 
@@ -1470,12 +1515,25 @@ router.post('/devices/:deviceId/sync-slots', protect, authorize('SuperAdmin', 'T
         return { httpStatus: 404, body: { success: false, message: 'Biometric device not found' } };
       }
 
-      if (isActiveCommand(device.pending_command) && device.pending_command.action === 'ENROLL') {
+      if (device.device_power_on === false) {
         return {
           httpStatus: 409,
           body: {
             success: false,
-            message: `Finish or cancel the active enrollment for ${device.pending_command.student_name || 'student'} before running Sensor Sync.`
+            message: 'Scanner is currently in Standby Mode. Power it ON before running Sensor Sync.'
+          }
+        };
+      }
+
+      const hasQueuedEnrollOrSync = Array.isArray(device.command_queue) &&
+        device.command_queue.some(c => c.action === 'ENROLL' || c.action === 'SYNC_SLOTS');
+
+      if ((isActiveCommand(device.pending_command) && ['ENROLL', 'SYNC_SLOTS'].includes(device.pending_command.action)) || hasQueuedEnrollOrSync) {
+        return {
+          httpStatus: 409,
+          body: {
+            success: false,
+            message: `Finish or cancel the active/queued enrollment or sync before running Sensor Sync.`
           }
         };
       }
@@ -1797,6 +1855,20 @@ router.post('/devices/:deviceId/cancel-command', protect, authorize('SuperAdmin'
         return { httpStatus: 404, body: { success: false, message: 'Biometric device not found' } };
       }
 
+      const isClearAllActive = device.pending_command?.action === 'CLEAR_ALL';
+      const hasClearAllQueued = Array.isArray(device.command_queue) &&
+        device.command_queue.some(c => c.action === 'CLEAR_ALL');
+
+      if (req.user.role !== 'SuperAdmin' && (isClearAllActive || (req.body?.clear_queue === true && hasClearAllQueued))) {
+        return {
+          httpStatus: 403,
+          body: {
+            success: false,
+            message: 'Only SuperAdmin can cancel a CLEAR_ALL sensor wipe command'
+          }
+        };
+      }
+
       if (req.body?.clear_queue === true) {
         device.command_queue = [];
       }
@@ -1904,7 +1976,7 @@ router.get('/logs', protect, async (req, res, next) => {
     // Push class & search filters into MongoDB before .limit() for accurate pagination & speed
     if (req.user.role !== 'Student') {
       const studentFilter = {};
-      if (typeof class_level === 'string' && class_level.trim() && class_level !== 'All') {
+      if (typeof class_level === 'string' && class_level.trim() && class_level.trim().toUpperCase() !== 'ALL') {
         studentFilter.class_level = class_level.trim().toUpperCase();
       }
       if (typeof search === 'string' && search.trim()) {

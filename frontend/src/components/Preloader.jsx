@@ -73,7 +73,7 @@ const Preloader = ({ loading, onFinished }) => {
 
   return (
     <div 
-      className={`fixed inset-0 z-[9999] flex flex-col items-center justify-center bg-[#050507] text-slate-100 overflow-hidden transition-all duration-500 ease-[cubic-bezier(0.16,1,0.3,1)] select-none ${
+      className={`fixed inset-0 z-[9999] flex flex-col items-center justify-center bg-dark-955 text-slate-100 overflow-hidden transition-all duration-500 ease-[cubic-bezier(0.16,1,0.3,1)] select-none ${
         fadeOut ? 'opacity-0 scale-[1.02] filter blur-md pointer-events-none' : 'opacity-100 scale-100'
       }`}
     >
@@ -100,7 +100,7 @@ const Preloader = ({ loading, onFinished }) => {
         </p>
 
         {/* Razor-Thin 2px Glowing Progress Track */}
-        <div className="w-52 h-[2px] bg-slate-800/60 rounded-full overflow-hidden relative mb-4">
+        <div className="w-52 h-[2px] bg-dark-800/70 rounded-full overflow-hidden relative mb-4">
           <div 
             className="h-full bg-gradient-to-r from-indigo-500 via-purple-500 to-emerald-400 rounded-full transition-all duration-200 ease-out shadow-[0_0_12px_rgba(99,102,241,0.6)]"
             style={{ width: `${progress}%` }}

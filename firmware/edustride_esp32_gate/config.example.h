@@ -82,5 +82,7 @@
 // Set to true ONLY for local self-signed HTTPS development servers.
 // Production (https://api.edustride.in) uses built-in Root CA verification (ISRG / GTS / DigiCert).
 #define ALLOW_INSECURE_TLS       false
+// Set to true ONLY when using a local plaintext http:// LAN fallback server during development.
+#define ALLOW_PLAINTEXT_HTTP_DEV false
 
 #endif

@@ -3,9 +3,13 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
 import { socket } from '../config/socket';
-import { useCall } from '../context/CallContext';
+import { useCall, useCallDuration } from '../context/CallContext';
 import { getDisplayName } from '../utils/istDate';
+import { resolveAssetUrl } from '../utils/url';
+import { nativeBridge } from '../utils/nativeBridge';
+import { useEscapeKey } from '../utils/useEscapeKey';
 import Logo from '../components/Logo';
+import ThemeToggle from '../components/ThemeToggle';
 import { 
   MessageSquare, 
   Send, 
@@ -132,6 +136,16 @@ const ALLOWED_ATTACHMENT_MIMES = new Set([
 const ATTACHMENT_ACCEPT_ATTR =
   'image/png,image/jpeg,image/webp,image/gif,audio/webm,audio/mpeg,audio/ogg,audio/mp4,application/pdf,text/plain,.doc,.docx,.xls,.xlsx,.ppt,.pptx';
 
+// Isolated clock badge so 1-second timer updates do NOT re-render the entire ClassChat tree
+const CallDurationBadge = ({ formatCallDuration }) => {
+  const duration = useCallDuration();
+  return (
+    <div className="flex items-center gap-2 bg-dark-900/80 border border-dark-800 px-3.5 py-1.5 rounded-xl text-xs font-mono font-bold text-slate-350">
+      ⏱  {formatCallDuration(duration)}
+    </div>
+  );
+};
+
 const ClassChat = ({ setAppSidebarOpen }) => {
   const { user } = useAuth();
   const myDisplayName = getDisplayName(user);
@@ -139,7 +153,6 @@ const ClassChat = ({ setAppSidebarOpen }) => {
   const {
     activeCall,
     isMuted,
-    callDuration,
     incomingCall,
     setIncomingCall,
     activeRoomCall,
@@ -159,7 +172,7 @@ const ClassChat = ({ setAppSidebarOpen }) => {
   const navigate = useNavigate();
   const targetRoomState = location.state?.targetRoom;
   const autoJoinCallState = Boolean(location.state?.autoJoinCall);
-  const [currentRoom, setCurrentRoom] = useState(targetRoomState || callContextRoom || user.studentProfile?.class_level || '');
+  const [currentRoom, setCurrentRoom] = useState(targetRoomState || callContextRoom || user?.studentProfile?.class_level || '');
   const [roomMetadataMap, setRoomMetadataMap] = useState({});
 
   // Sync current room level with global CallContext
@@ -219,6 +232,18 @@ const ClassChat = ({ setAppSidebarOpen }) => {
 
   // Emoji Tray states
   const [showEmojiTray, setShowEmojiTray] = useState(false);
+
+  useEscapeKey(
+    Boolean(showAttachmentPreview || activeLightboxImg || deleteConfirmMsgId),
+    () => {
+      if (activeLightboxImg) setActiveLightboxImg(null);
+      else if (deleteConfirmMsgId) setDeleteConfirmMsgId(null);
+      else if (showAttachmentPreview) {
+        setShowAttachmentPreview(false);
+        setSelectedAttachment(null);
+      }
+    }
+  );
   const emojis = ['😀', '😂', '😍', '👍', '🙏', '🔥', '🎉', '👏', '💔', '😢', '💯', '🤔', '😎', '💡', '✅', '❌', '👀', '📌', '🚀', '⭐'];
   
   const socketRef = useRef(socket);
@@ -398,6 +423,7 @@ const ClassChat = ({ setAppSidebarOpen }) => {
   const isSafeAttachmentUri = (uri) => {
     if (typeof uri !== 'string') return false;
     const trimmed = uri.trim();
+    if (trimmed.startsWith('/uploads/') && !trimmed.includes('..')) return true;
     if (/^https?:\/\//i.test(trimmed)) return true;
     const dataMatch = trimmed.match(/^data:([a-z0-9.+-]+\/[a-z0-9.+-]+)(?:;[^,]*)?,/i);
     if (dataMatch) {
@@ -406,19 +432,20 @@ const ClassChat = ({ setAppSidebarOpen }) => {
     return false;
   };
 
+  const resolveAttachmentSrc = (uri) => {
+    if (!uri || typeof uri !== 'string') return '';
+    if (/^data:/i.test(uri.trim())) return uri.trim();
+    return resolveAssetUrl(uri);
+  };
+
   const handleDownloadAttachment = (uri, filename = 'attachment') => {
     if (!isSafeAttachmentUri(uri)) return;
     if (/^data:/i.test(uri)) {
       const mimeMatch = uri.match(/^data:([^;]+)/i);
       const mime = mimeMatch ? mimeMatch[1] : 'application/octet-stream';
       // Android WebView does not support blob: downloads — route directly to the trusted native saver
-      if (window.AndroidNotificationBridge && typeof window.AndroidNotificationBridge.saveBase64Attachment === 'function') {
-        try {
-          window.AndroidNotificationBridge.saveBase64Attachment(uri, filename, mime);
-          return;
-        } catch (err) {
-          console.error('Native attachment save failed, falling back to browser download:', err);
-        }
+      if (nativeBridge.saveBase64Attachment(uri, filename, mime)) {
+        return;
       }
       try {
         const [header, dataPart] = uri.split(',');
@@ -448,7 +475,7 @@ const ClassChat = ({ setAppSidebarOpen }) => {
       return;
     }
     const link = document.createElement('a');
-    link.href = uri;
+    link.href = resolveAttachmentSrc(uri);
     link.download = filename;
     link.target = '_blank';
     link.rel = 'noopener noreferrer';
@@ -465,7 +492,7 @@ const ClassChat = ({ setAppSidebarOpen }) => {
           return { isAttachment: false, text: '[Blocked unsafe attachment]' };
         }
         return parsed;
-      } catch (e) {
+      } catch {
         return { isAttachment: false, text };
       }
     }
@@ -604,19 +631,20 @@ const ClassChat = ({ setAppSidebarOpen }) => {
       sock.emit('join_room_chat', {
         class_level: currentRoom,
         sender_name: myDisplayName,
-        sender_role: user.role,
-        is_hidden: (user.role === 'SuperAdmin' || user.role === 'Teacher') && isStealthModeRef.current
+        sender_role: user?.role,
+        is_hidden: (user?.role === 'SuperAdmin' || user?.role === 'Teacher') && isStealthModeRef.current
       });
     };
 
     emitJoinPresence();
 
-    // Clear unread counts when entering the active room
-    setUnreadCounts((prev) => ({ ...prev, [currentRoom]: 0 }));
+    // Clear unread counts when entering the active room (both raw and normalized key)
+    setUnreadCounts((prev) => ({ ...prev, [currentRoom]: 0, [activeRoomKey]: 0 }));
 
     // Global message listener (handles active stream and unread badges)
     const handleNewMessageGlobal = (msg) => {
-      if (normalizeRoomKey(msg.class_level) === activeRoomKey) {
+      const msgRoomKey = normalizeRoomKey(msg.class_level);
+      if (msgRoomKey === activeRoomKey) {
         setMessages((prev) => {
           if (prev.some((m) => m._id === msg._id)) return prev;
           const next = [...prev, msg];
@@ -625,7 +653,7 @@ const ClassChat = ({ setAppSidebarOpen }) => {
       } else {
         setUnreadCounts((prev) => ({
           ...prev,
-          [msg.class_level]: (prev[msg.class_level] || 0) + 1
+          [msgRoomKey]: (prev[msgRoomKey] || 0) + 1
         }));
       }
     };
@@ -879,7 +907,7 @@ const ClassChat = ({ setAppSidebarOpen }) => {
     const messageData = {
       class_level: currentRoom,
       sender_name: myDisplayName,
-      sender_role: user.role,
+      sender_role: user?.role,
       message_text: typedMessage,
       reply_to: replyToMessage ? replyToMessage._id : null
     };
@@ -889,6 +917,9 @@ const ClassChat = ({ setAppSidebarOpen }) => {
       stopTypingStatus(currentRoom);
     }
     setTypedMessage('');
+    if (textareaRef.current) {
+      textareaRef.current.style.height = 'auto';
+    }
     setReplyToMessage(null);
     setShowEmojiTray(false);
   };
@@ -927,42 +958,58 @@ const ClassChat = ({ setAppSidebarOpen }) => {
           alert('Voice note exceeded the 4.5 MB size limit. Please keep recordings under 2 minutes.');
           return;
         }
-        const reader = new FileReader();
-        reader.readAsDataURL(audioBlob);
-        reader.onloadend = () => {
-          const base64Audio = reader.result;
+        const voiceFilename = `VoiceNote-${Date.now()}.${fileExt}`;
+        let contentRef = null;
+        try {
+          const formData = new FormData();
+          formData.append('file', audioBlob, voiceFilename);
+          const uploadRes = await axios.post('/api/chats/upload', formData, {
+            headers: { 'Content-Type': 'multipart/form-data' }
+          });
+          if (uploadRes.data?.success && uploadRes.data?.url) {
+            contentRef = uploadRes.data.url;
+          }
+        } catch (uploadErr) {
+          console.warn('Voice note multipart upload failed, falling back to inline data URI:', uploadErr?.message);
+        }
+
+        const emitVoiceMsg = (contentValue) => {
           const msgPayload = JSON.stringify({
             isAttachment: true,
             type: 'audio',
-            name: `VoiceNote-${Date.now()}.${fileExt}`,
-            content: base64Audio
+            name: voiceFilename,
+            content: contentValue
           });
-          
-          const messageData = {
-            class_level: targetRoomAtStart,
-            sender_name: myDisplayName,
-            sender_role: user.role,
-            message_text: msgPayload
-          };
-
           if (socketRef.current) {
-            socketRef.current.emit('send_message', messageData);
+            socketRef.current.emit('send_message', {
+              class_level: targetRoomAtStart,
+              sender_name: myDisplayName,
+              sender_role: user?.role,
+              message_text: msgPayload
+            });
           }
         };
+
+        if (contentRef) {
+          emitVoiceMsg(contentRef);
+        } else {
+          const reader = new FileReader();
+          reader.readAsDataURL(audioBlob);
+          reader.onloadend = () => emitVoiceMsg(reader.result);
+        }
       };
 
       mediaRecorder.start();
       setIsRecording(true);
       setRecordingDuration(0);
+      let elapsedSeconds = 0;
       if (recordingTimerRef.current) clearInterval(recordingTimerRef.current);
       recordingTimerRef.current = setInterval(() => {
-        setRecordingDuration(prev => {
-          if (prev >= 119) {
-            stopRecording(true);
-            return 120;
-          }
-          return prev + 1;
-        });
+        elapsedSeconds += 1;
+        setRecordingDuration(elapsedSeconds);
+        if (elapsedSeconds >= 120) {
+          stopRecording(true);
+        }
       }, 1000);
     } catch (err) {
       console.error('Microphone access denied:', err);
@@ -1029,6 +1076,7 @@ const ClassChat = ({ setAppSidebarOpen }) => {
     reader.readAsDataURL(file);
     reader.onloadend = () => {
       setSelectedAttachment({
+        file,
         name: file.name,
         type: file.type.startsWith('image/') ? 'image' : (file.type.startsWith('audio/') ? 'audio' : 'document'),
         rawType: file.type,
@@ -1042,32 +1090,53 @@ const ClassChat = ({ setAppSidebarOpen }) => {
     e.target.value = '';
   };
 
-  const sendAttachment = () => {
+  const sendAttachment = async () => {
     if (!selectedAttachment) return;
+
+    const attachmentToSend = selectedAttachment;
+    const captionToSend = attachmentCaption.trim();
+    const replyIdToSend = replyToMessage ? replyToMessage._id : null;
+    const targetRoom = currentRoom;
+
+    setReplyToMessage(null);
+    setSelectedAttachment(null);
+    setShowAttachmentPreview(false);
+
+    let contentRef = attachmentToSend.base64;
+    if (attachmentToSend.file) {
+      try {
+        const formData = new FormData();
+        formData.append('file', attachmentToSend.file);
+        const uploadRes = await axios.post('/api/chats/upload', formData, {
+          headers: { 'Content-Type': 'multipart/form-data' }
+        });
+        if (uploadRes.data?.success && uploadRes.data?.url) {
+          contentRef = uploadRes.data.url;
+        }
+      } catch (uploadErr) {
+        console.warn('Chat multipart upload failed, falling back to inline attachment:', uploadErr?.message);
+      }
+    }
 
     const payload = JSON.stringify({
       isAttachment: true,
-      type: selectedAttachment.type,
-      name: selectedAttachment.name,
-      content: selectedAttachment.base64,
-      caption: attachmentCaption.trim()
+      type: attachmentToSend.type,
+      name: attachmentToSend.name,
+      content: contentRef,
+      caption: captionToSend
     });
 
     const messageData = {
-      class_level: currentRoom,
+      class_level: targetRoom,
       sender_name: myDisplayName,
-      sender_role: user.role,
+      sender_role: user?.role,
       message_text: payload,
-      reply_to: replyToMessage ? replyToMessage._id : null
+      reply_to: replyIdToSend
     };
 
     if (socketRef.current) {
       socketRef.current.emit('send_message', messageData);
     }
-
-    setReplyToMessage(null);
-    setSelectedAttachment(null);
-    setShowAttachmentPreview(false);
   };
 
   const handleEmojiClick = (emoji) => {
@@ -1075,19 +1144,20 @@ const ClassChat = ({ setAppSidebarOpen }) => {
   };
 
   const getNameColor = (name) => {
+    const safeName = typeof name === 'string' && name.length > 0 ? name : 'User';
     const colors = [
-      'text-[#818cf8]', // Indigo
-      'text-[#a78bfa]', // Violet
-      'text-[#60a5fa]', // Blue
-      'text-[#f472b6]', // Pink
-      'text-[#34d399]', // Emerald
-      'text-[#fbbf24]', // Amber
-      'text-[#22d3ee]', // Cyan
-      'text-[#fb7185]'  // Rose
+      'text-indigo-400',
+      'text-violet-400',
+      'text-sky-400',
+      'text-rose-400',
+      'text-emerald-400',
+      'text-amber-400',
+      'text-cyan-400',
+      'text-purple-400'
     ];
     let hash = 0;
-    for (let i = 0; i < name.length; i++) {
-      hash += name.charCodeAt(i);
+    for (let i = 0; i < safeName.length; i++) {
+      hash += safeName.charCodeAt(i);
     }
     return colors[hash % colors.length];
   };
@@ -1134,7 +1204,7 @@ const ClassChat = ({ setAppSidebarOpen }) => {
             </button>
             {user?.profile_pic ? (
               <img 
-                src={user.profile_pic} 
+                src={resolveAssetUrl(user.profile_pic)} 
                 alt="Avatar" 
                 className="w-10 h-10 rounded-xl object-cover border border-primary-500/20 shadow-sm"
               />
@@ -1149,6 +1219,7 @@ const ClassChat = ({ setAppSidebarOpen }) => {
             </div>
           </div>
           <div className="flex items-center gap-1.5 text-slate-400">
+            <ThemeToggle variant="icon" className="!p-1.5 !bg-transparent !border-transparent hover:!bg-dark-900/60" />
             <button 
               onClick={toggleOnScreenToasts}
               className={`p-1.5 rounded-xl transition cursor-pointer relative ${
@@ -1558,7 +1629,7 @@ const ClassChat = ({ setAppSidebarOpen }) => {
             >
               <div className="self-center bg-dark-900/80 backdrop-blur border border-dark-800 text-slate-400 text-[10px] font-medium px-3.5 py-1 rounded-full shadow-sm mb-3 select-none flex items-center gap-1.5 font-outfit">
                 <Lock size={10} className="text-primary-400" />
-                <span>End-to-end institutional encrypted</span>
+                <span>TLS-encrypted institutional channel</span>
               </div>
 
               {searchedMessages.length === 0 ? (
@@ -1653,16 +1724,16 @@ const ClassChat = ({ setAppSidebarOpen }) => {
                             {parsed.type === 'image' && (
                               <div className="relative group cursor-zoom-in rounded-lg overflow-hidden border border-dark-800 max-w-full">
                                 <img 
-                                  src={parsed.content} 
+                                  src={resolveAttachmentSrc(parsed.content)} 
                                   alt={parsed.name} 
-                                  onClick={() => setActiveLightboxImg(parsed.content)}
+                                  onClick={() => setActiveLightboxImg(resolveAttachmentSrc(parsed.content))}
                                   className="max-h-60 max-w-full object-cover hover:scale-[1.02] transition-transform duration-250"
                                 />
                               </div>
                             )}
 
                             {parsed.type === 'audio' && (
-                              <VoicePlayer src={parsed.content} />
+                              <VoicePlayer src={resolveAttachmentSrc(parsed.content)} />
                             )}
 
                             {parsed.type === 'document' && (
@@ -2056,7 +2127,7 @@ const ClassChat = ({ setAppSidebarOpen }) => {
               <div className="w-full mt-6 pt-4 border-t border-dark-800/60 space-y-2.5 text-[10px] text-left">
                 <div className="flex items-center gap-2 text-slate-350">
                   <span className="w-1.5 h-1.5 rounded bg-primary-500 shrink-0" />
-                  <span>Secure E2E Encrypted Lounge Channels</span>
+                  <span>Secure TLS-Encrypted Lounge Channels</span>
                 </div>
                 <div className="flex items-center gap-2 text-slate-350">
                   <span className="w-1.5 h-1.5 rounded bg-primary-500 shrink-0" />
@@ -2283,9 +2354,7 @@ const ClassChat = ({ setAppSidebarOpen }) => {
               🔒 SECURE INSTITUTIONAL AUDIO STREAM
             </div>
             
-            <div className="flex items-center gap-2 bg-dark-900/80 border border-dark-800 px-3.5 py-1.5 rounded-xl text-xs font-mono font-bold text-slate-350">
-              ⏱  {formatCallDuration(callDuration)}
-            </div>
+            <CallDurationBadge formatCallDuration={formatCallDuration} />
           </div>
 
           {/* Call Central Window */}

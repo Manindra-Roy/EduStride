@@ -1,0 +1,599 @@
+package com.edustride.app.ui
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.edustride.app.BackgroundSocketService
+import com.edustride.app.EduStrideApp
+import com.edustride.app.SecureTokenStore
+import com.edustride.app.data.model.SpecialBatchDto
+import com.edustride.app.data.model.UserDto
+import com.edustride.app.data.realtime.RealtimeEvent
+import com.edustride.app.data.remote.safeApiCall
+import com.edustride.app.data.repository.CacheRepository
+import com.edustride.app.util.AppUpdateInfo
+import com.edustride.app.util.AppUpdateManager
+import com.edustride.app.util.FileUtils
+import com.edustride.app.util.UpdateDownloadProgress
+import java.io.File
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+data class InAppBanner(
+    val id: Long = System.currentTimeMillis(),
+    val title: String,
+    val message: String,
+    val targetRoute: String = "/"
+)
+
+data class AppSessionState(
+    val isBootstrapping: Boolean = true,
+    val user: UserDto? = null,
+    val systemInitialized: Boolean = true,
+    val classes: List<String> = emptyList(),
+    val enrolledBatchIds: List<String> = emptyList(),
+    val isDarkMode: Boolean = true,
+    val systemAccent: String = "indigo",
+    val userAccent: String? = null,
+    val serverUrl: String = "",
+    val socketConnected: Boolean = false,
+    val inAppToastsEnabled: Boolean = true,
+    val backgroundPushEnabled: Boolean = true,
+    val gateAlertsEnabled: Boolean = true,
+    val availableUpdate: AppUpdateInfo? = null,
+    val showUpdateSheet: Boolean = false,
+    val isCheckingUpdate: Boolean = false,
+    val isDownloadingUpdate: Boolean = false,
+    val updateProgress: UpdateDownloadProgress = UpdateDownloadProgress(),
+    val downloadedUpdateFile: File? = null,
+    val updateError: String? = null,
+    val updateStatusMessage: String? = null,
+    val activeBanner: InAppBanner? = null,
+    val pendingDeepLinkRoute: String? = null
+) {
+    val effectiveAccent: String get() = userAccent ?: systemAccent
+}
+
+class AppViewModel : ViewModel() {
+    private val app = EduStrideApp.instance
+    private val prefs = app.prefs
+    private val api = app.apiClient.api
+    private val cache = app.cache
+    val socket = app.socketManager
+
+    private val _state = MutableStateFlow(
+        AppSessionState(
+            isDarkMode = prefs.isDarkMode(),
+            systemAccent = prefs.getSystemAccent(),
+            userAccent = prefs.getUserAccent(),
+            serverUrl = prefs.getApiBaseUrl(),
+            inAppToastsEnabled = prefs.areInAppToastsEnabled(),
+            backgroundPushEnabled = prefs.isBackgroundPushEnabled(),
+            gateAlertsEnabled = prefs.areGateAlertsEnabled()
+        )
+    )
+    val state: StateFlow<AppSessionState> = _state.asStateFlow()
+
+    init {
+        observeAuthEvents()
+        observeSocket()
+        bootstrap()
+    }
+
+    private fun observeAuthEvents() {
+        viewModelScope.launch {
+            app.apiClient.unauthorizedEvents.collect {
+                clearLocalSession()
+            }
+        }
+    }
+
+    private fun observeSocket() {
+        viewModelScope.launch {
+            socket.isConnected.collect { connected ->
+                _state.update { it.copy(socketConnected = connected) }
+            }
+        }
+        viewModelScope.launch {
+            socket.events.collect { ev ->
+                if (!prefs.areInAppToastsEnabled()) return@collect
+                val me = _state.value.user ?: return@collect
+                when (ev) {
+                    is RealtimeEvent.NewMessage -> {
+                        val isSelf = ev.message.senderId == me.id
+                        if (!isSelf && !socket.isViewingChatRoom(ev.message.classLevel)) {
+                            val roomLabel = if (ev.message.classLevel.startsWith("BATCH_", true)) "Batch Chat" else "Class ${ev.message.classLevel}"
+                            val preview = ev.message.parsedAttachment()?.let {
+                                when (it.type) {
+                                    "audio" -> "Sent a voice note"
+                                    "image" -> "Sent an image"
+                                    else -> "Sent ${it.displayName}"
+                                }
+                            } ?: ev.message.messageText.take(80)
+                            val target = if (ev.message.classLevel.isNotBlank()) "chats?room=${ev.message.classLevel}" else "chats"
+                            showBanner(roomLabel, "${ev.message.senderName}: $preview", target)
+                        }
+                    }
+                    is RealtimeEvent.NewStudyMaterial -> {
+                        showBanner(ev.title, ev.body, if (ev.isSpecialBatch && me.isStaff) "special-batches" else "lms")
+                    }
+                    is RealtimeEvent.NewNotice -> {
+                        showBanner("Notice: ${ev.subject}", ev.body, "dashboard")
+                    }
+                    is RealtimeEvent.GateScan -> {
+                        if (me.isStaff && prefs.areGateAlertsEnabled()) {
+                            val evType = ev.log.eventType.ifBlank { "ENTRY" }
+                            val verb = if (evType.equals("EXIT", true)) "exited campus" else "entered campus"
+                            val stObj = ev.log.studentObj()
+                            val stName = stObj?.name?.ifBlank { null } ?: "Student"
+                            val clsSuffix = stObj?.classLevel?.takeIf { it.isNotBlank() }?.let { " (Class $it)" } ?: ""
+                            showBanner("Gate $evType", "$stName$clsSuffix $verb", "biometric-gate")
+                        }
+                    }
+                    is RealtimeEvent.IncomingCall -> {
+                        if (!ev.hostEmail.equals(me.email, ignoreCase = true)) {
+                            val target = if (ev.room.isNotBlank()) "chats?room=${ev.room}" else "chats"
+                            showBanner("Incoming Call", "${ev.callerName} started a voice call in ${ev.room}", target)
+                        }
+                    }
+                    else -> Unit
+                }
+            }
+        }
+    }
+
+    private fun showBanner(title: String, message: String, targetRoute: String) {
+        val banner = InAppBanner(title = title, message = message, targetRoute = targetRoute)
+        _state.update { it.copy(activeBanner = banner) }
+        viewModelScope.launch {
+            delay(4500L)
+            _state.update { cur -> if (cur.activeBanner?.id == banner.id) cur.copy(activeBanner = null) else cur }
+        }
+    }
+
+    fun dismissBanner() {
+        _state.update { it.copy(activeBanner = null) }
+    }
+
+    fun consumeDeepLink(route: String?) {
+        _state.update { it.copy(pendingDeepLinkRoute = route) }
+    }
+
+    fun bootstrap() {
+        viewModelScope.launch {
+            // 1. Instant cold-start hydration from Room cache
+            val cachedUser = cache.readObject("current_user", UserDto::class.java)
+            val cachedClasses = cache.readList<String>("classes_list", CacheRepository.listType<String>()) ?: emptyList()
+            val token = SecureTokenStore.readToken(app)
+
+            if (token.isNotEmpty() && cachedUser != null) {
+                _state.update {
+                    it.copy(
+                        user = cachedUser,
+                        classes = cachedClasses,
+                        userAccent = cachedUser.themeColor ?: prefs.getUserAccent(),
+                        isBootstrapping = false
+                    )
+                }
+                connectRealtimeForUser(cachedUser, cachedClasses, emptyList())
+            }
+
+            // 2. Fetch system theme + init status + classes in background
+            launch {
+                safeApiCall { api.getSystemTheme() }.onSuccess { resp ->
+                    resp.themeColor?.let { accent ->
+                        prefs.setSystemAccent(accent)
+                        _state.update { it.copy(systemAccent = accent) }
+                    }
+                }
+            }
+            launch {
+                safeApiCall { api.getInitStatus() }.onSuccess { resp ->
+                    _state.update { it.copy(systemInitialized = resp.initialized) }
+                }
+            }
+            launch { refreshClasses() }
+            launch { checkForAppUpdate(silent = true) }
+
+            // 3. Validate session with /api/auth/me
+            if (token.isNotEmpty()) {
+                val res = safeApiCall { api.getMe() }
+                res.onSuccess { auth ->
+                    val freshUser = auth.user
+                    if (freshUser != null) {
+                        onAuthenticated(freshUser, token)
+                    } else {
+                        clearLocalSession()
+                    }
+                }.onFailure { err ->
+                    // If offline and we had a cached user, keep offline session alive!
+                    if (cachedUser == null || err.message?.contains("401") == true) {
+                        clearLocalSession()
+                    }
+                }
+            }
+            _state.update { it.copy(isBootstrapping = false) }
+        }
+    }
+
+    suspend fun login(email: String, password: String): Result<UserDto> {
+        val res = safeApiCall("Sign in failed") {
+            api.login(mapOf("email" to email.trim(), "password" to password.trim()))
+        }
+        return res.fold(
+            onSuccess = { auth ->
+                val token = auth.token
+                val user = auth.user
+                if (!token.isNullOrBlank() && user != null) {
+                    onAuthenticated(user, token)
+                    Result.success(user)
+                } else {
+                    Result.failure(Exception(auth.message ?: "Invalid server response"))
+                }
+            },
+            onFailure = { Result.failure(it) }
+        )
+    }
+
+    suspend fun register(
+        email: String,
+        password: String,
+        role: String,
+        classLevel: String? = null,
+        rollNumber: String? = null,
+        autoLoginIfRoot: Boolean = false
+    ): Result<UserDto> {
+        val body = mutableMapOf<String, Any?>(
+            "email" to email.trim(),
+            "password" to password.trim(),
+            "role" to role
+        )
+        if (role == "Student") {
+            body["class_level"] = classLevel?.trim().orEmpty()
+            body["roll_number"] = rollNumber?.trim().orEmpty()
+        }
+        val res = safeApiCall("Account creation failed") { api.register(body) }
+        return res.fold(
+            onSuccess = { auth ->
+                val user = auth.user
+                if (user != null) {
+                    _state.update { it.copy(systemInitialized = true) }
+                    if (autoLoginIfRoot && !auth.token.isNullOrBlank()) {
+                        onAuthenticated(user, auth.token)
+                    }
+                    Result.success(user)
+                } else {
+                    Result.failure(Exception(auth.message ?: "Registration failed"))
+                }
+            },
+            onFailure = { Result.failure(it) }
+        )
+    }
+
+    private suspend fun onAuthenticated(user: UserDto, token: String) {
+        SecureTokenStore.saveToken(app, token)
+        cache.saveObject("current_user", user)
+        prefs.setUserAccent(user.themeColor)
+        val initialClasses = _state.value.classes
+        connectRealtimeForUser(user, initialClasses, emptyList())
+        _state.update {
+            it.copy(
+                user = user,
+                userAccent = user.themeColor,
+                systemInitialized = true,
+                isBootstrapping = false
+            )
+        }
+        // Hydrate fresh classes + special batches in viewModelScope so LoginScreen unmount never cancels it
+        viewModelScope.launch {
+            val classes = refreshClasses()
+            val batches = safeApiCall { api.getSpecialBatches() }.getOrNull()?.data ?: emptyList()
+            cache.saveObject("special_batches_list", batches)
+            val batchIds = batches.map { it.id }.filter { it.isNotBlank() }
+            _state.update { it.copy(enrolledBatchIds = batchIds) }
+            connectRealtimeForUser(user, classes, batchIds)
+        }
+    }
+
+    private fun connectRealtimeForUser(user: UserDto, classes: List<String>, batchIds: List<String>) {
+        val rooms = linkedSetOf<String>()
+        if (user.isStaff) {
+            rooms.add("All")
+            rooms.add("GATE_MONITOR")
+            classes.forEach { rooms.add(it.uppercase()) }
+        } else {
+            val studentClass = user.studentProfileObj()?.classLevel?.uppercase()
+            if (!studentClass.isNullOrBlank()) rooms.add(studentClass)
+            val studentId = user.studentProfileId()
+            if (studentId.isNotBlank()) rooms.add("USER_$studentId")
+        }
+        batchIds.forEach { rooms.add("BATCH_$it") }
+
+        socket.connect(rooms)
+
+        // Keep BackgroundSocketService aligned for notifications when app is backgrounded
+        prefs.saveBackgroundSession(
+            userId = user.id,
+            email = user.email,
+            name = user.displayName(),
+            roomsCsv = rooms.joinToString(",")
+        )
+        if (prefs.isBackgroundPushEnabled()) {
+            startBackgroundServiceSafely(app)
+        }
+    }
+
+    fun ensureBackgroundServiceIfLoggedIn() {
+        if (_state.value.user != null && prefs.isBackgroundPushEnabled() && !BackgroundSocketService.isRunning()) {
+            startBackgroundServiceSafely(app)
+        }
+    }
+
+    fun setInAppToastsEnabled(enabled: Boolean) {
+        prefs.setInAppToastsEnabled(enabled)
+        _state.update { it.copy(inAppToastsEnabled = enabled) }
+    }
+
+    fun setBackgroundPushEnabled(enabled: Boolean) {
+        prefs.setBackgroundPushEnabled(enabled)
+        _state.update { it.copy(backgroundPushEnabled = enabled) }
+        if (enabled && _state.value.user != null) {
+            startBackgroundServiceSafely(app)
+        } else if (!enabled) {
+            try {
+                app.stopService(Intent(app, BackgroundSocketService::class.java))
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun setGateAlertsEnabled(enabled: Boolean) {
+        prefs.setGateAlertsEnabled(enabled)
+        _state.update { it.copy(gateAlertsEnabled = enabled) }
+    }
+
+    fun checkForAppUpdate(silent: Boolean = false) {
+        if (!com.edustride.app.BuildConfig.ENABLE_SELF_UPDATE) {
+            if (!silent) {
+                _state.update { it.copy(updateStatusMessage = "Managed by Google Play Store") }
+            }
+            return
+        }
+        if (_state.value.isCheckingUpdate || _state.value.isDownloadingUpdate) return
+        viewModelScope.launch {
+            _state.update {
+                it.copy(
+                    isCheckingUpdate = true,
+                    updateError = null,
+                    updateStatusMessage = if (silent) it.updateStatusMessage else null
+                )
+            }
+            val result = AppUpdateManager.fetchLatestUpdateInfo(prefs.getApiBaseUrl())
+            result.onSuccess { info ->
+                if (AppUpdateManager.isNewerThanInstalled(info)) {
+                    _state.update {
+                        it.copy(
+                            isCheckingUpdate = false,
+                            availableUpdate = info,
+                            showUpdateSheet = true,
+                            updateStatusMessage = "Update v${info.versionName} available"
+                        )
+                    }
+                } else {
+                    _state.update {
+                        it.copy(
+                            isCheckingUpdate = false,
+                            availableUpdate = null,
+                            showUpdateSheet = false,
+                            updateStatusMessage = if (silent) null else "You're on the latest version (v${com.edustride.app.BuildConfig.VERSION_NAME})"
+                        )
+                    }
+                }
+            }.onFailure { err ->
+                _state.update {
+                    it.copy(
+                        isCheckingUpdate = false,
+                        updateStatusMessage = if (silent) null else (err.message ?: "Unable to check for updates")
+                    )
+                }
+            }
+        }
+    }
+
+    fun openUpdateSheet() {
+        if (_state.value.availableUpdate != null) {
+            _state.update { it.copy(showUpdateSheet = true, updateError = null) }
+        } else {
+            checkForAppUpdate(silent = false)
+        }
+    }
+
+    fun dismissUpdateSheet() {
+        val upd = _state.value.availableUpdate
+        if (upd?.isMandatory == true || _state.value.isDownloadingUpdate) return
+        _state.update { it.copy(showUpdateSheet = false) }
+    }
+
+    fun startUpdateDownload() {
+        val info = _state.value.availableUpdate ?: return
+        if (_state.value.isDownloadingUpdate) return
+        viewModelScope.launch {
+            _state.update {
+                it.copy(
+                    isDownloadingUpdate = true,
+                    updateError = null,
+                    downloadedUpdateFile = null,
+                    updateProgress = UpdateDownloadProgress()
+                )
+            }
+            val res = AppUpdateManager.downloadApk(app, info) { prog ->
+                _state.update { it.copy(updateProgress = prog) }
+            }
+            res.onSuccess { apkFile ->
+                _state.update {
+                    it.copy(
+                        isDownloadingUpdate = false,
+                        downloadedUpdateFile = apkFile,
+                        updateError = null
+                    )
+                }
+                if (AppUpdateManager.canRequestPackageInstalls(app)) {
+                    AppUpdateManager.launchApkInstaller(app, apkFile).onFailure { err ->
+                        _state.update { it.copy(updateError = err.message ?: "Could not open installer") }
+                    }
+                }
+            }.onFailure { err ->
+                _state.update {
+                    it.copy(
+                        isDownloadingUpdate = false,
+                        updateError = err.message ?: "Download failed. Please check your connection."
+                    )
+                }
+            }
+        }
+    }
+
+    fun installDownloadedApk(file: File) {
+        AppUpdateManager.launchApkInstaller(app, file).onFailure { err ->
+            _state.update { it.copy(updateError = err.message ?: "Installer launch failed") }
+        }
+    }
+
+    private fun startBackgroundServiceSafely(context: Context) {
+        try {
+            val intent = Intent(context, BackgroundSocketService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    suspend fun refreshClasses(): List<String> {
+        val res = safeApiCall { api.getClasses() }
+        val list = res.getOrNull()?.data
+        if (list != null) {
+            cache.saveObject("classes_list", list)
+            _state.update { it.copy(classes = list) }
+            return list
+        }
+        return _state.value.classes
+    }
+
+    suspend fun refreshCurrentUser() {
+        safeApiCall { api.getMe() }.onSuccess { resp ->
+            resp.user?.let { fresh ->
+                cache.saveObject("current_user", fresh)
+                _state.update { it.copy(user = fresh, userAccent = fresh.themeColor) }
+            }
+        }
+    }
+
+    fun logout() {
+        viewModelScope.launch {
+            safeApiCall { api.logout() }
+            clearLocalSession()
+        }
+    }
+
+    private suspend fun clearLocalSession() {
+        socket.disconnect()
+        SecureTokenStore.clearToken(app)
+        prefs.clearBackgroundSession()
+        cache.clearAll()
+        try {
+            app.stopService(Intent(app, BackgroundSocketService::class.java))
+        } catch (_: Exception) {
+        }
+        _state.update {
+            it.copy(
+                user = null,
+                enrolledBatchIds = emptyList(),
+                socketConnected = false,
+                activeBanner = null
+            )
+        }
+    }
+
+    fun setDarkMode(dark: Boolean) {
+        prefs.setDarkMode(dark)
+        _state.update { it.copy(isDarkMode = dark) }
+    }
+
+    fun updateServerUrl(url: String): Boolean {
+        val ok = prefs.setApiBaseUrl(url)
+        if (ok) {
+            _state.update { it.copy(serverUrl = prefs.getApiBaseUrl()) }
+            bootstrap()
+        }
+        return ok
+    }
+
+    suspend fun updateUserAccent(accent: String?): Result<Unit> {
+        val res = safeApiCall("Failed to update theme") {
+            api.updateUserTheme(mapOf("theme_color" to accent))
+        }
+        return res.map {
+            prefs.setUserAccent(accent)
+            _state.update { st ->
+                st.copy(
+                    userAccent = accent,
+                    user = st.user?.copy(themeColor = accent)
+                )
+            }
+            _state.value.user?.let { cache.saveObject("current_user", it) }
+        }
+    }
+
+    suspend fun updateSystemAccent(accent: String): Result<Unit> {
+        val res = safeApiCall("Failed to update default accent") {
+            api.updateSystemTheme(mapOf("theme_color" to accent))
+        }
+        return res.map {
+            prefs.setSystemAccent(accent)
+            _state.update { it.copy(systemAccent = accent) }
+        }
+    }
+
+    suspend fun uploadAvatar(uri: Uri): Result<String> {
+        val partRes = FileUtils.uriToMultipart(app, uri, "avatar", 10L * 1024 * 1024)
+        val part = partRes.getOrElse { return Result.failure(it) }
+        val res = safeApiCall("Avatar upload failed") { api.uploadProfilePic(part) }
+        return res.fold(
+            onSuccess = { resp ->
+                val url = resp.profilePic.orEmpty()
+                _state.update { st -> st.copy(user = st.user?.copy(profilePic = url)) }
+                _state.value.user?.let { cache.saveObject("current_user", it) }
+                Result.success(url)
+            },
+            onFailure = { Result.failure(it) }
+        )
+    }
+
+    suspend fun changePassword(currentPassword: String, newPassword: String): Result<String> {
+        val res = safeApiCall("Password change failed") {
+            api.changePassword(mapOf("currentPassword" to currentPassword, "newPassword" to newPassword))
+        }
+        return res.fold(
+            onSuccess = { resp ->
+                if (!resp.token.isNullOrBlank()) {
+                    SecureTokenStore.saveToken(app, resp.token)
+                    _state.value.user?.let { u ->
+                        connectRealtimeForUser(u, _state.value.classes, _state.value.enrolledBatchIds)
+                    }
+                }
+                Result.success(resp.message ?: "Password updated")
+            },
+            onFailure = { Result.failure(it) }
+        )
+    }
+}

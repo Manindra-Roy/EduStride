@@ -82,7 +82,9 @@ export const deleteFromCloud = async (fileUrl) => {
     }
   }
 
-  if (parsedUrl && parsedUrl.hostname.toLowerCase().endsWith('cloudinary.com')) {
+  const parsedHost = parsedUrl ? parsedUrl.hostname.toLowerCase() : '';
+  const isCloudinaryHost = parsedHost === 'res.cloudinary.com' || parsedHost.endsWith('.cloudinary.com');
+  if (parsedUrl && isCloudinaryHost) {
     if (!isConfigured) return;
     try {
       // Parse public_id from pathname after /<resource_type>/upload/(v<digits>/)?

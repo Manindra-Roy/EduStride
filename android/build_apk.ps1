@@ -1,14 +1,16 @@
 # EduStride Android APK Build Automation Script (with automatic versioned releases)
 # Usage:
 #   .\build_apk.ps1                    -> builds current version in app/build.gradle (auto-uses release if keystore env vars are set)
-#   .\build_apk.ps1 -Release           -> requests a signed release APK (falls back to debug with warning if no keystore is configured)
+#   .\build_apk.ps1 -Release           -> builds signed Direct APK for GitHub Releases & Website
+#   .\build_apk.ps1 -PlayStore         -> builds signed Play Store .aab App Bundle (no REQUEST_INSTALL_PACKAGES)
 #   .\build_apk.ps1 -Bump patch        -> increments versionCode + patch (e.g. 1.1.0 -> 1.1.1)
 #   .\build_apk.ps1 -Bump minor        -> increments versionCode + minor (e.g. 1.1.0 -> 1.2.0)
 #   .\build_apk.ps1 -Bump major        -> increments versionCode + major (e.g. 1.1.0 -> 2.0.0)
 param(
     [ValidateSet("none", "patch", "minor", "major")]
     [string]$Bump = "none",
-    [switch]$Release
+    [switch]$Release,
+    [switch]$PlayStore
 )
 
 $ErrorActionPreference = "Stop"
@@ -166,13 +168,19 @@ if ($hasKeystore) {
     $useReleaseBuild = $true
     Write-Host "Release keystore detected. Building signed release APK (assembleRelease)..." -ForegroundColor Green
 } else {
-    if ($Release) {
-        throw "Release build (-Release) requested, but signing keystore is missing or incomplete. Configure android/keystore.properties or set EDUSTRIDE_KEYSTORE_PATH, EDUSTRIDE_KEYSTORE_PASSWORD, EDUSTRIDE_KEY_ALIAS, and EDUSTRIDE_KEY_PASSWORD. Aborting to prevent publishing a debug-signed APK!"
+    if ($Release -or $PlayStore) {
+        throw "Release/PlayStore build requested, but signing keystore is missing or incomplete. Configure android/keystore.properties or set EDUSTRIDE_KEYSTORE_PATH, EDUSTRIDE_KEYSTORE_PASSWORD, EDUSTRIDE_KEY_ALIAS, and EDUSTRIDE_KEY_PASSWORD. Aborting to prevent publishing a debug-signed package!"
     }
     Write-Warning "No release keystore configured. Building local debug APK only (will NOT publish to frontend/public or android/releases)."
 }
 
-$gradleTask = if ($useReleaseBuild) { "assembleRelease" } else { "assembleDebug" }
+$gradleTask = if ($PlayStore) {
+    "bundlePlayStoreRelease"
+} elseif ($useReleaseBuild) {
+    "assembleDirectRelease"
+} else {
+    "assembleDirectDebug"
+}
 
 Push-Location $androidDir
 try {
@@ -184,11 +192,26 @@ try {
     Pop-Location
 }
 
-Write-Host "=== Step 5: Saving Versioned APK & Syncing Frontend ===" -ForegroundColor Cyan
+Write-Host "=== Step 5: Saving Versioned Release Artifacts & Syncing Frontend ===" -ForegroundColor Cyan
+if ($PlayStore) {
+    $aabSource = Join-Path $androidDir "app\build\outputs\bundle\playStoreRelease\app-playStore-release.aab"
+    $mappingSource = Join-Path $androidDir "app\build\outputs\mapping\playStoreRelease\mapping.txt"
+    $releasesDir = Join-Path $androidDir "releases"
+    New-Item -ItemType Directory -Force -Path $releasesDir | Out-Null
+    $aabDest = Join-Path $releasesDir "EduStride-v$versionName-playstore.aab"
+    Copy-Item -Path $aabSource -Destination $aabDest -Force
+    if (Test-Path $mappingSource) {
+        Copy-Item -Path $mappingSource -Destination (Join-Path $releasesDir "EduStride-v$versionName-mapping.txt") -Force
+    }
+    Write-Host "Success! Saved Google Play Store App Bundle (.aab):" -ForegroundColor Green
+    Write-Host "  Bundle  : $aabDest" -ForegroundColor Green
+    exit 0
+}
+
 $apkSource = if ($useReleaseBuild) {
-    Join-Path $androidDir "app\build\outputs\apk\release\app-release.apk"
+    Join-Path $androidDir "app\build\outputs\apk\direct\release\app-direct-release.apk"
 } else {
-    Join-Path $androidDir "app\build\outputs\apk\debug\app-debug.apk"
+    Join-Path $androidDir "app\build\outputs\apk\direct\debug\app-direct-debug.apk"
 }
 $versionedName = "EduStride-v$versionName.apk"
 $releasesDir = Join-Path $androidDir "releases"
@@ -215,6 +238,22 @@ if (Test-Path $apkSource) {
             # Replace any older public APK so Vercel always serves the single latest signed release APK
             Get-ChildItem -Path $publicDir -Filter "EduStride*.apk" -ErrorAction SilentlyContinue | Remove-Item -Force
             Copy-Item -Path $apkSource -Destination $publicApkDest -Force
+
+            # Keep public app-version.json synced for Native Android In-App Auto-Updater
+            $manifestDest = Join-Path $publicDir "app-version.json"
+            $manifestJson = @"
+{
+  "versionName": "$versionName",
+  "versionCode": $versionCode,
+  "apkFilename": "$versionedName",
+  "downloadUrl": "https://edustride.in/$versionedName",
+  "fallbackDownloadUrl": "https://api.edustride.in/api/system/download-apk",
+  "releaseNotes": "EduStride v$versionName update with performance improvements, UI refinements, and bug fixes.",
+  "forceUpdate": false,
+  "minSupportedVersionCode": 1
+}
+"@
+            Set-Content -Path $manifestDest -Value $manifestJson -Encoding UTF8
         }
 
         if (Test-Path (Split-Path -Parent $appVersionJs)) {

@@ -28,6 +28,23 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Outfit:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+    <!-- Prevent dark/light theme flash before React hydrates -->
+    <script>
+      (function () {
+        try {
+          var mode = localStorage.getItem('edustride_theme_mode');
+          if (mode === 'light') {
+            document.documentElement.classList.add('light');
+            document.documentElement.classList.remove('dark');
+            document.documentElement.dataset.theme = 'light';
+          } else {
+            document.documentElement.classList.add('dark');
+            document.documentElement.classList.remove('light');
+            document.documentElement.dataset.theme = 'dark';
+          }
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body class="bg-dark-950 text-slate-100 antialiased font-sans min-h-screen">
     <div id="root">
@@ -162,6 +179,28 @@
         @keyframes initial-bar-anim {
           0% { width: 15%; }
           100% { width: 45%; }
+        }
+        html.light .initial-preloader-container {
+          background: #f4f7fc;
+          color: #0f172a;
+        }
+        html.light .initial-logo-box {
+          background: rgba(255, 255, 255, 0.95);
+          border: 1px solid rgba(15, 23, 42, 0.08);
+          box-shadow: 0 20px 40px rgba(15, 23, 42, 0.1);
+        }
+        html.light .initial-title {
+          color: #0f172a;
+        }
+        html.light .initial-subtitle,
+        html.light .initial-status-text {
+          color: #475569;
+        }
+        html.light .initial-bar-track {
+          background: rgba(148, 163, 184, 0.35);
+        }
+        html.light .initial-footer {
+          color: #64748b;
         }
       </style>
       <div class="initial-preloader-container">

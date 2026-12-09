@@ -135,17 +135,15 @@ export const parseSlotStartMinutes = (timeStr) => {
   const mins = parseInt(match[2], 10);
   let meridiem = match[3] ? match[3].toUpperCase() : null;
 
-  // Handle ranges like "04:00 - 05:00 PM" where meridiem is written only at the end
+  // Handle ranges like "04:00 - 05:00 PM", "12:00 - 01:00 PM", "11:00 - 12:00 PM"
   if (!meridiem && hours >= 1 && hours <= 12) {
     const endMatch = trimmed.match(/-\s*(\d{1,2}):(\d{2})\s*(AM|PM)\b/i);
     if (endMatch) {
       const endHour = parseInt(endMatch[1], 10);
       const endMeridiem = endMatch[3].toUpperCase();
-      if (hours <= endHour || endHour === 12) {
-        meridiem = endMeridiem;
-      } else {
-        meridiem = endMeridiem === 'PM' ? 'AM' : 'PM';
-      }
+      const startMod = hours % 12;
+      const endMod = endHour % 12;
+      meridiem = startMod <= endMod ? endMeridiem : (endMeridiem === 'PM' ? 'AM' : 'PM');
     }
   }
 
@@ -304,10 +302,11 @@ export const recalculateRollNumbers = async (class_level) => {
     try {
       do {
         rollRecalcDirty.delete(key);
-        await runRecalculateRollNumbers(class_level);
+        await runRecalculateRollNumbers(key);
       } while (rollRecalcDirty.has(key));
     } catch (error) {
-      console.error(`Error recalculating roll numbers for class ${class_level}:`, error);
+      console.error(`Error recalculating roll numbers for class ${key}:`, error);
+      throw error;
     } finally {
       rollRecalcActive.delete(key);
     }
@@ -444,6 +443,38 @@ export const recalculateMonthlyAttendance = async (class_level, trackingMonth) =
 // and burst arrivals coalesce into a single DB recalculation while notifying ALL scanned students.
 const biometricRecalcState = new Map(); // key -> { timer, studentIds: Set<string>, lastMeta }
 
+const runBiometricPostSync = async (current) => {
+  if (!current || !current.lastMeta) return;
+  const meta = current.lastMeta;
+  const allStudentIds = Array.from(current.studentIds);
+  try {
+    await recalculateMonthlyAttendance(meta.class_level, meta.trackingMonth);
+    emitAttendanceUpdated({
+      class_level: meta.class_level,
+      date: meta.dateStr,
+      session_name: meta.session_name,
+      student_id: meta.student_id,
+      student_ids: allStudentIds,
+      student_name: meta.student_name,
+      source: 'biometric'
+    });
+  } catch (err) {
+    console.error('[Biometric Post-Sync Error]:', err.message);
+  }
+};
+
+export const flushPendingBiometricSyncs = async () => {
+  const pending = [];
+  for (const [key, entry] of biometricRecalcState.entries()) {
+    if (entry.timer) clearTimeout(entry.timer);
+    biometricRecalcState.delete(key);
+    pending.push(runBiometricPostSync(entry));
+  }
+  if (pending.length > 0) {
+    await Promise.allSettled(pending);
+  }
+};
+
 const scheduleBiometricPostSync = ({ class_level, trackingMonth, dateStr, session_name, student_id, student_name }) => {
   const key = `${String(class_level).trim().toUpperCase()}::${trackingMonth}`;
   let entry = biometricRecalcState.get(key);
@@ -463,23 +494,7 @@ const scheduleBiometricPostSync = ({ class_level, trackingMonth, dateStr, sessio
   entry.timer = setTimeout(async () => {
     const current = biometricRecalcState.get(key);
     biometricRecalcState.delete(key);
-    if (!current || !current.lastMeta) return;
-    const meta = current.lastMeta;
-    const allStudentIds = Array.from(current.studentIds);
-    try {
-      await recalculateMonthlyAttendance(meta.class_level, meta.trackingMonth);
-      emitAttendanceUpdated({
-        class_level: meta.class_level,
-        date: meta.dateStr,
-        session_name: meta.session_name,
-        student_id: meta.student_id,
-        student_ids: allStudentIds,
-        student_name: meta.student_name,
-        source: 'biometric'
-      });
-    } catch (err) {
-      console.error('[Biometric Post-Sync Error]:', err.message);
-    }
+    await runBiometricPostSync(current);
   }, 450);
 };
 
@@ -502,7 +517,7 @@ export const resolveActiveSessionForClass = async (class_level, dateStr, istMinu
       const dayData = timetableData.find(d => d.day && d.day.toLowerCase() === dayOfWeekName.toLowerCase());
       if (dayData && Array.isArray(dayData.slots)) {
         const classSlots = dayData.slots.filter(
-          s => s.grade && s.grade.trim().toUpperCase() === class_level.trim().toUpperCase()
+          s => s && typeof s === 'object' && s.grade && s.grade.trim().toUpperCase() === class_level.trim().toUpperCase()
         );
 
         if (classSlots.length === 1) {

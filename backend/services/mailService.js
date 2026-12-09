@@ -106,10 +106,19 @@ export const sendEmail = async ({ from, to, subject, text, html }) => {
   }
 };
 
+let cachedMailVerifyStatus = null;
+let cachedMailVerifyExpiresAt = 0;
+const MAIL_VERIFY_CACHE_TTL_MS = 60 * 1000;
+
 /**
- * Verify current mail configurations
+ * Verify current mail configurations (cached 60s to keep /api/automations/status fast)
  */
 export const verifyMailConfig = async () => {
+  const now = Date.now();
+  if (cachedMailVerifyStatus && now < cachedMailVerifyExpiresAt) {
+    return cachedMailVerifyStatus;
+  }
+
   const isProduction = process.env.NODE_ENV === 'production';
 
   try {
@@ -128,14 +137,20 @@ export const verifyMailConfig = async () => {
         throw new Error(`HTTP status ${response.status}`);
       }
 
-      return 'Operational (Brevo API)';
+      cachedMailVerifyStatus = 'Operational (Brevo API)';
+      cachedMailVerifyExpiresAt = Date.now() + MAIL_VERIFY_CACHE_TTL_MS;
+      return cachedMailVerifyStatus;
     }
 
     // Localhost SMTP configuration
     const transporter = getSmtpTransporter();
     await transporter.verify();
-    return 'Operational (Nodemailer SMTP)';
+    cachedMailVerifyStatus = 'Operational (Nodemailer SMTP)';
+    cachedMailVerifyExpiresAt = Date.now() + MAIL_VERIFY_CACHE_TTL_MS;
+    return cachedMailVerifyStatus;
   } catch (err) {
-    return `Mail Service Offline: ${err.message}`;
+    cachedMailVerifyStatus = `Mail Service Offline: ${err.message}`;
+    cachedMailVerifyExpiresAt = Date.now() + 15 * 1000;
+    return cachedMailVerifyStatus;
   }
 };

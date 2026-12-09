@@ -6,8 +6,10 @@ import Attendance from '../models/Attendance.js';
 import Timetable from '../models/Timetable.js';
 import ClassLevel from '../models/ClassLevel.js';
 import SpecialBatch from '../models/SpecialBatch.js';
+import GateEntryLog from '../models/GateEntryLog.js';
 import { protect, authorize } from '../middleware/auth.js';
 import { deleteFromCloud } from '../services/cloudStorage.js';
+import { disconnectUserSockets } from '../config/socket.js';
 import {
   getISTParts,
   makeSheetLockKey,
@@ -37,8 +39,8 @@ const parseValidDateString = (rawDate) => {
   return { cleanDateStr, normalizedDate };
 };
 
-// Helper to initialize 12-month ledger for a student (queries unique student_id)
-const initializeFeeLedger = async (studentId, year = new Date().getFullYear()) => {
+// Helper to initialize 12-month ledger for a student (queries unique student_id, uses IST year)
+const initializeFeeLedger = async (studentId, year = Number(getISTParts().dateStr.slice(0, 4))) => {
   const months = MONTH_NAMES.map(m => ({
     month_name: m,
     status: 'Unpaid',
@@ -182,9 +184,11 @@ router.get('/', protect, async (req, res, next) => {
       let ledger = null;
       let currentFeeStatus = 'Hidden';
 
-      if (student.is_free_tier) {
+      if (isStudent && !isSelf) {
+        currentFeeStatus = 'Hidden';
+      } else if (student.is_free_tier) {
         currentFeeStatus = 'Exempt';
-      } else if (!isStudent || isSelf) {
+      } else {
         ledger = ledgerMap.get(student._id.toString()) || null;
         const monthEntry = ledger?.months?.find(m => m.month_name === currentMonthName);
         currentFeeStatus = monthEntry?.status || 'Unpaid';
@@ -193,12 +197,13 @@ router.get('/', protect, async (req, res, next) => {
       const studentObj = { ...student };
 
       if (isStudent && !isSelf) {
-        // Redact classmate sensitive data
+        // Redact classmate sensitive data (including scholarship/free-tier status)
         studentObj.primary_contact = 'Private';
         studentObj.secondary_contact = 'Private';
         studentObj.parent_name = 'Private';
         studentObj.parent_email = 'Private';
         studentObj.monthly_fee = 0;
+        studentObj.is_free_tier = false;
         studentObj.test_scores = [];
         studentObj.tuition_test_scores = [];
         studentObj.attendance_history = [];
@@ -278,12 +283,32 @@ router.post('/', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, n
     }
 
     const cleanClassLevel = class_level.trim().toUpperCase();
+    const classExists = await ClassLevel.exists({ name: cleanClassLevel });
+    if (!classExists) {
+      res.status(400);
+      throw new Error(`Class level '${cleanClassLevel}' does not exist`);
+    }
 
     // Generate a temporary unique roll number since it will be auto-recalculated
     const uniqueTempRoll = `NEW_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
 
     const freeTier = Boolean(is_free_tier);
-    const feeVal = freeTier ? 0 : (monthly_fee !== undefined ? Number(monthly_fee) : 0);
+    const parsedFee = monthly_fee !== undefined ? Number(monthly_fee) : 0;
+    if (!freeTier && (!Number.isFinite(parsedFee) || parsedFee < 0)) {
+      res.status(400);
+      throw new Error('monthly_fee must be a non-negative finite number');
+    }
+    const feeVal = freeTier ? 0 : parsedFee;
+
+    let parsedJoiningDate = new Date();
+    if (joining_date !== undefined && joining_date !== null && joining_date !== '') {
+      const candidateDate = new Date(joining_date);
+      if (isNaN(candidateDate.getTime())) {
+        res.status(400);
+        throw new Error('Invalid joining_date provided');
+      }
+      parsedJoiningDate = candidateDate;
+    }
 
     const student = await Student.create({
       name,
@@ -292,9 +317,9 @@ router.post('/', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, n
       parent_name,
       parent_email: parent_email ? String(parent_email).trim().toLowerCase() : '',
       primary_contact,
-      secondary_contact,
+      secondary_contact: secondary_contact || primary_contact,
       status: status || 'Active',
-      joining_date: joining_date || new Date(),
+      joining_date: parsedJoiningDate,
       monthly_fee: feeVal,
       is_free_tier: freeTier
     });
@@ -372,10 +397,15 @@ router.put('/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, res,
     let cleanClassLevel = null;
     if (typeof class_level === 'string' && class_level.trim()) {
       cleanClassLevel = class_level.trim().toUpperCase();
-      updateFields.class_level = cleanClassLevel;
       if (cleanClassLevel !== oldClassLevel) {
+        const classExists = await ClassLevel.exists({ name: cleanClassLevel });
+        if (!classExists) {
+          res.status(400);
+          throw new Error(`Class level '${cleanClassLevel}' does not exist`);
+        }
         updateFields.roll_number = `TEMP_${Date.now()}_${student._id}_MOVE`;
       }
+      updateFields.class_level = cleanClassLevel;
     }
 
     if (is_free_tier !== undefined) {
@@ -415,6 +445,17 @@ router.put('/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, res,
     }
     for (const cls of classesToRecalc) {
       await recalculateRollNumbers(cls);
+    }
+
+    // Disconnect active sockets if student changed class or was deactivated so Socket.IO room authorization refreshes
+    if (
+      (cleanClassLevel && cleanClassLevel !== oldClassLevel) ||
+      (updateFields.status && updateFields.status !== oldStatus && updateFields.status !== 'Active')
+    ) {
+      const linkedUsers = await User.find({ studentProfile: student._id }).select('_id').lean();
+      for (const u of linkedUsers) {
+        disconnectUserSockets(u._id);
+      }
     }
 
     const finalStudent = await Student.findById(req.params.id);
@@ -461,12 +502,14 @@ router.delete('/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, r
       Attendance.updateMany(
         { 'records.student': studentObjectId },
         { $pull: { records: { student: studentObjectId } } }
-      )
+      ),
+      GateEntryLog.deleteMany({ student: studentObjectId })
     ]);
 
-    // Delete associated User accounts if any
+    // Delete associated User accounts if any and kick active Socket.IO sessions
     const associatedUsers = await User.find({ studentProfile: studentObjectId });
     for (const user of associatedUsers) {
+      disconnectUserSockets(user._id);
       if (user.profile_pic) {
         await deleteFromCloud(user.profile_pic);
       }
@@ -513,7 +556,7 @@ router.get('/attendance/bulk', protect, authorize('SuperAdmin', 'Teacher'), asyn
       if (timetableDoc && Array.isArray(timetableDoc.data)) {
         const dayData = timetableDoc.data.find(d => d.day.toLowerCase() === dayOfWeekName.toLowerCase());
         if (dayData && Array.isArray(dayData.slots)) {
-          const classSlots = dayData.slots.filter(s => s.grade?.trim().toUpperCase() === cleanClassLevel);
+          const classSlots = dayData.slots.filter(s => s && s.grade?.trim().toUpperCase() === cleanClassLevel);
           scheduledSessions = classSlots.map(slot => ({
             session_name: `${slot.time} - ${slot.subject}`,
             time: slot.time,
@@ -775,12 +818,22 @@ router.post('/:id/test-scores', protect, authorize('SuperAdmin', 'Teacher'), asy
       throw new Error('Student not found');
     }
 
+    let parsedScoreDate = new Date();
+    if (date !== undefined && date !== null && date !== '') {
+      const candidate = new Date(date);
+      if (isNaN(candidate.getTime())) {
+        res.status(400);
+        throw new Error('Invalid test date provided');
+      }
+      parsedScoreDate = candidate;
+    }
+
     student.test_scores.push({
       subject,
       test_name,
       marks_obtained: marksNum,
       total_marks: totalNum,
-      date: date || new Date()
+      date: parsedScoreDate
     });
 
     await student.save();
@@ -840,12 +893,22 @@ router.post('/:id/tuition-test-scores', protect, authorize('SuperAdmin', 'Teache
       throw new Error('Student not found');
     }
 
+    let parsedTuitionDate = new Date();
+    if (date !== undefined && date !== null && date !== '') {
+      const candidate = new Date(date);
+      if (isNaN(candidate.getTime())) {
+        res.status(400);
+        throw new Error('Invalid test date provided');
+      }
+      parsedTuitionDate = candidate;
+    }
+
     student.tuition_test_scores.push({
       subject,
       test_name,
       marks_obtained: marksNum,
       total_marks: totalNum,
-      date: date || new Date()
+      date: parsedTuitionDate
     });
 
     await student.save();
@@ -931,10 +994,14 @@ router.post('/promote', protect, authorize('SuperAdmin'), async (req, res, next)
         const ledgerMonths = currentLedger ? currentLedger.months : [];
         const archivedYear = currentLedger?.year ?? (parsedYear - 1);
 
-        // Idempotency guard: skip if this student was already promoted/archived for this academic year
-        const alreadyArchivedForYear = Array.isArray(student.academic_history) &&
-          student.academic_history.some(h => h.academic_year === archivedYear && Number(currentLedger?.year) === parsedYear);
-        if (alreadyArchivedForYear) {
+        // Idempotency guard: if ledger is already on target year and an archive exists for previous/target year, skip
+        const alreadyPromotedForYear =
+          Number(currentLedger?.year) === parsedYear &&
+          Array.isArray(student.academic_history) &&
+          student.academic_history.some(
+            h => Number(h.academic_year) === parsedYear - 1 || Number(h.academic_year) === parsedYear
+          );
+        if (alreadyPromotedForYear) {
           skippedAlreadyPromoted.push(String(student._id));
           continue;
         }
@@ -977,6 +1044,12 @@ router.post('/promote', protect, authorize('SuperAdmin'), async (req, res, next)
         // 5. Update/Reset Fee Ledger for the new academic year
         await resetOrCreateFeeLedger(student._id, parsedYear);
 
+        // Disconnect live sockets so moved/graduated student re-authenticates into new class
+        const linkedUsers = await User.find({ studentProfile: student._id }).select('_id').lean();
+        for (const u of linkedUsers) {
+          disconnectUserSockets(u._id);
+        }
+
         processedStudents.push({
           _id: student._id,
           name: student.name,
@@ -995,6 +1068,7 @@ router.post('/promote', protect, authorize('SuperAdmin'), async (req, res, next)
     res.json({
       success: true,
       message: `Successfully processed promotion for ${processedStudents.length} student(s) to Class ${cleanTargetClass}`,
+      skippedCount: skippedAlreadyPromoted.length,
       data: processedStudents
     });
   } catch (error) {

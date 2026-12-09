@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
 import ClassTimetable from '../components/ClassTimetable';
+import { useEscapeKey } from '../utils/useEscapeKey';
 import { 
   Calendar, 
   X, 
@@ -29,10 +30,10 @@ const TimetablePage = () => {
   const [timetable, setTimetable] = useState([]);
   const [classes, setClasses] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [studentDetails, setStudentDetails] = useState(null);
 
   // Timetable Edit State
   const [showTimetableModal, setShowTimetableModal] = useState(false);
+  useEscapeKey(showTimetableModal, () => setShowTimetableModal(false));
   const [editingDay, setEditingDay] = useState('Monday');
   const [tempSlots, setTempSlots] = useState([]);
   const [savingTimetable, setSavingTimetable] = useState(false);
@@ -64,16 +65,6 @@ const TimetablePage = () => {
         setClasses(data.success ? (data.data || []) : (Array.isArray(data) ? data : []));
       }
 
-      if (user?.role === 'Student' && user?.studentProfile?._id) {
-        try {
-          const stRes = await axios.get(`/api/students/${user.studentProfile._id}`);
-          if (stRes.data?.success) {
-            setStudentDetails(stRes.data.data);
-          }
-        } catch (stErr) {
-          console.error('Failed to load student details:', stErr);
-        }
-      }
     } catch (err) {
       console.error('Failed to load timetable page data:', err);
     } finally {
@@ -83,7 +74,7 @@ const TimetablePage = () => {
 
   useEffect(() => {
     fetchTimetableData();
-  }, [user]);
+  }, [user?.id, user?.role]);
 
   // Sync tempSlots when switching day or opening modal
   useEffect(() => {
@@ -175,7 +166,7 @@ const TimetablePage = () => {
       {/* Main Timetable Component */}
       <ClassTimetable
         timetable={timetable}
-        studentGrade={studentDetails?.class_level || ''}
+        studentGrade=""
         userRole={user?.role}
         availableClasses={classes}
         loading={loading}
@@ -188,7 +179,7 @@ const TimetablePage = () => {
 
       {/* --- MODIFY TIMETABLE MODAL (PORTAL TO DOCUMENT.BODY) --- */}
       {showTimetableModal && createPortal(
-        <div className="fixed inset-0 z-[9999] flex items-end sm:items-center justify-center bg-black/85 backdrop-blur-md p-0 sm:p-4">
+        <div role="dialog" aria-modal="true" aria-label="Edit Class Timetable" className="fixed inset-0 z-[9999] flex items-end sm:items-center justify-center bg-black/85 backdrop-blur-md p-0 sm:p-4">
           <div className="glass-panel w-full max-w-2xl sm:rounded-2xl rounded-t-3xl border border-dark-800 overflow-hidden shadow-2xl relative animate-scaleUp max-h-[92vh] sm:max-h-[90vh] flex flex-col">
             {/* Mobile Drag Pill */}
             <div className="w-12 h-1.5 bg-dark-700 rounded-full mx-auto my-2.5 sm:hidden shrink-0" />
@@ -227,7 +218,19 @@ const TimetablePage = () => {
                   <button
                     key={full}
                     type="button"
-                    onClick={() => { setEditingDay(full); setTimetableError(''); setTimetableSuccess(''); }}
+                    onClick={() => {
+                      if (full === editingDay) return;
+                      const savedDay = Array.isArray(timetable) ? timetable.find(t => t.day === editingDay) : null;
+                      const savedJson = JSON.stringify(savedDay?.slots || []);
+                      if (JSON.stringify(tempSlots) !== savedJson) {
+                        if (!window.confirm(`You have unsaved changes for ${editingDay}. Discard them and switch to ${full}?`)) {
+                          return;
+                        }
+                      }
+                      setEditingDay(full);
+                      setTimetableError('');
+                      setTimetableSuccess('');
+                    }}
                     className={`px-2.5 py-1.5 sm:px-3 sm:py-2 rounded-xl text-xs font-bold transition-all shrink-0 flex items-center gap-1 ${
                       editingDay === full 
                         ? 'bg-primary-600 text-white shadow-md' 

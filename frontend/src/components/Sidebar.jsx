@@ -4,6 +4,8 @@ import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
 import { socket } from '../config/socket';
 import { getDisplayName } from '../utils/istDate';
+import { resolveAssetUrl } from '../utils/url';
+import { useEscapeKey } from '../utils/useEscapeKey';
 import { 
   LayoutDashboard, 
   Users, 
@@ -23,11 +25,13 @@ import {
 } from 'lucide-react';
 
 import Logo from './Logo';
+import ThemeToggle from './ThemeToggle';
 import { applyThemeAccent, getSavedThemeAccent, themes } from '../config/theme';
 
 const Sidebar = ({ isOpen, setIsOpen }) => {
   const { user, logout, refreshToken, updateUserProfilePic, updateUserThemeColor } = useAuth();
   const [showProfileModal, setShowProfileModal] = useState(false);
+  useEscapeKey(showProfileModal, () => setShowProfileModal(false));
   const [rawImageSrc, setRawImageSrc] = useState('');
   const [loadedImage, setLoadedImage] = useState(null);
   const [imageDimensions, setImageDimensions] = useState({ width: 0, height: 0 });
@@ -327,6 +331,9 @@ const Sidebar = ({ isOpen, setIsOpen }) => {
 
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = 'high';
+      // Fill canvas background so transparent PNGs or dragged edges never export as harsh black
+      ctx.fillStyle = '#0f172a';
+      ctx.fillRect(0, 0, size, size);
 
       let w = size;
       let h = size;
@@ -426,13 +433,15 @@ const Sidebar = ({ isOpen, setIsOpen }) => {
       });
     });
 
-    // Add student class route
-    items.push({
-      name: 'My Class',
-      path: `/class/${user?.studentProfile?.class_level || ''}`,
-      icon: Users,
-      roles: ['Student']
-    });
+    // Add student class route only when bound to a student profile class
+    if (user?.studentProfile?.class_level) {
+      items.push({
+        name: 'My Class',
+        path: `/class/${user.studentProfile.class_level}`,
+        icon: Users,
+        roles: ['Student']
+      });
+    }
 
     // Add the rest
     items.push(
@@ -515,22 +524,22 @@ const Sidebar = ({ isOpen, setIsOpen }) => {
           </div>
 
           {/* Navigation Links */}
-          <nav className="p-4 space-y-1.5 overflow-y-auto flex-1 overscroll-contain">
+          <nav className="p-3.5 space-y-1 overflow-y-auto flex-1 overscroll-contain">
             {filteredItems.map((item) => (
               <NavLink
                 key={item.name}
                 to={item.path}
                 onClick={() => setIsOpen(false)}
                 className={({ isActive }) => `
-                  group relative flex items-center gap-3 px-4 py-3 rounded-xl text-sm font-medium transition-all duration-200
+                  group relative flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-all duration-200
                   ${isActive 
-                    ? 'bg-gradient-to-r from-primary-600/15 to-indigo-600/5 text-white font-semibold shadow-md shadow-primary-500/5 border-l-4 border-primary-500' 
-                    : 'text-slate-400 hover:bg-dark-900/70 hover:text-slate-100 border-l-4 border-transparent hover:border-dark-700'}
+                    ? 'bg-gradient-to-r from-primary-600/15 to-indigo-600/5 text-white font-semibold shadow-sm shadow-primary-500/10 border-l-4 border-primary-500' 
+                    : 'text-slate-400 hover:bg-dark-900/70 hover:text-slate-100 border-l-4 border-transparent hover:border-primary-500/45'}
                 `}
               >
                 {({ isActive }) => (
                   <>
-                    <item.icon size={18} className={`transition-transform duration-200 group-hover:scale-110 ${isActive ? 'text-primary-400' : 'text-slate-500 group-hover:text-slate-300'}`} />
+                    <item.icon size={17} className={`transition-all duration-200 group-hover:scale-110 ${isActive ? 'text-primary-400' : 'text-slate-500 group-hover:text-primary-400'}`} />
                     <span>{item.name}</span>
                     {isActive && (
                       <span className="ml-auto w-1.5 h-1.5 rounded-full bg-primary-400 shadow-[0_0_8px_rgba(99,102,241,0.8)]"></span>
@@ -543,19 +552,22 @@ const Sidebar = ({ isOpen, setIsOpen }) => {
         </div>
 
         {/* User profile footer */}
-        <div className="p-4 border-t border-dark-800/80 bg-dark-950/40">
+        <div className="p-3.5 border-t border-dark-800/80 bg-dark-950/40 shrink-0">
+          <div className="mb-2.5">
+            <ThemeToggle variant="pill" />
+          </div>
           <div 
             onClick={() => setShowProfileModal(true)}
-            className="flex items-center gap-3 mb-4 px-2 cursor-pointer hover:bg-dark-900/50 py-2 rounded-xl transition duration-150 group"
+            className="flex items-center gap-3 mb-2.5 px-2 cursor-pointer hover:bg-dark-900/50 py-1.5 rounded-xl transition duration-150 group"
           >
             {user?.profile_pic ? (
               <img 
-                src={user.profile_pic} 
+                src={resolveAssetUrl(user.profile_pic)} 
                 alt="Avatar" 
-                className="w-10 h-10 rounded-xl object-cover border border-primary-500/20 group-hover:border-primary-500/45 shadow transition duration-150"
+                className="w-9 h-9 rounded-xl object-cover border border-primary-500/20 group-hover:border-primary-500/45 shadow transition duration-150"
               />
             ) : (
-              <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-primary-600 to-indigo-400 flex items-center justify-center font-bold text-white shadow group-hover:from-primary-500 group-hover:to-indigo-350 transition duration-150">
+              <div className="w-9 h-9 rounded-xl bg-gradient-to-tr from-primary-600 to-indigo-400 flex items-center justify-center font-bold text-white shadow group-hover:from-primary-500 group-hover:to-indigo-350 transition duration-150">
                 {(user?.email?.[0] || 'U').toUpperCase()}
               </div>
             )}
@@ -567,8 +579,9 @@ const Sidebar = ({ isOpen, setIsOpen }) => {
             </div>
           </div>
           <button
+            type="button"
             onClick={handleLogout}
-            className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-sm font-medium text-rose-400 hover:bg-rose-500/10 hover:text-rose-300 transition duration-150 border border-transparent hover:border-rose-950/20"
+            className="w-full flex items-center justify-center gap-2 px-4 py-2 rounded-xl text-sm font-medium text-rose-400 hover:bg-rose-500/10 hover:text-rose-300 transition duration-150 border border-transparent hover:border-rose-950/20"
           >
             <LogOut size={16} />
             <span>Sign Out</span>
@@ -586,11 +599,11 @@ const Sidebar = ({ isOpen, setIsOpen }) => {
 
       {/* --- PROFILE SETTINGS MODAL --- */}
       {showProfileModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm px-4">
+        <div role="dialog" aria-modal="true" aria-label="My Profile Settings" className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm px-4">
           <div className="glass-panel w-full max-w-md max-h-[85dvh] flex flex-col overflow-hidden rounded-2xl border border-dark-800 shadow-2xl relative animate-scaleUp">
             <div className="p-4 sm:p-6 border-b border-dark-800 flex justify-between items-center shrink-0">
               <h3 className="text-base font-bold text-white font-outfit">My Profile Settings</h3>
-              <button onClick={handleCloseModal} className="text-slate-500 hover:text-white transition">
+              <button type="button" aria-label="Close modal" onClick={handleCloseModal} className="text-slate-500 hover:text-white transition">
                 <X size={20} />
               </button>
             </div>
@@ -601,7 +614,7 @@ const Sidebar = ({ isOpen, setIsOpen }) => {
                 <div className="relative group">
                   {user?.profile_pic ? (
                     <img 
-                      src={user.profile_pic} 
+                      src={resolveAssetUrl(user.profile_pic)} 
                       alt="Profile Large" 
                       className="w-24 h-24 rounded-2xl object-cover border-2 border-primary-500/30 shadow-lg"
                     />
@@ -692,6 +705,15 @@ const Sidebar = ({ isOpen, setIsOpen }) => {
                   </button>
                 </div>
               </form>
+
+              {/* Light / Dark Appearance Mode Switcher */}
+              <div className="pt-4 border-t border-dark-800/80 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <h5 className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400">Display Appearance</h5>
+                  <span className="text-[10px] text-slate-500 font-medium">Instant switch</span>
+                </div>
+                <ThemeToggle variant="pill" />
+              </div>
 
               {/* Color Scheme Picker */}
               <div className="pt-4 border-t border-dark-800/80 space-y-3">

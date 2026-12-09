@@ -23,36 +23,15 @@ const DAY_ABBR = {
   Sunday: 'SUN'
 };
 
-// Subject Color Mapping for rich aesthetic badges
-const getSubjectTheme = (subject = '') => {
-  const s = subject.toLowerCase();
-  if (s.includes('math')) return { bg: 'bg-indigo-500/10', border: 'border-indigo-500/30', text: 'text-indigo-400', bar: 'bg-indigo-500' };
-  if (s.includes('sci') || s.includes('bio')) return { bg: 'bg-emerald-500/10', border: 'border-emerald-500/30', text: 'text-emerald-400', bar: 'bg-emerald-500' };
-  if (s.includes('phy')) return { bg: 'bg-sky-500/10', border: 'border-sky-500/30', text: 'text-sky-400', bar: 'bg-sky-500' };
-  if (s.includes('chem')) return { bg: 'bg-amber-500/10', border: 'border-amber-500/30', text: 'text-amber-400', bar: 'bg-amber-500' };
-  if (s.includes('eng') || s.includes('lit')) return { bg: 'bg-rose-500/10', border: 'border-rose-500/30', text: 'text-rose-400', bar: 'bg-rose-500' };
-  if (s.includes('hist') || s.includes('geo') || s.includes('soc')) return { bg: 'bg-purple-500/10', border: 'border-purple-500/30', text: 'text-purple-400', bar: 'bg-purple-500' };
-  return { bg: 'bg-primary-500/10', border: 'border-primary-500/30', text: 'text-primary-400', bar: 'bg-primary-500' };
-};
-
-// Helper: get initials from teacher name (e.g. "Prof. Vance" -> "PV")
-const getInitials = (name = '') => {
-  if (!name) return 'ED';
-  const parts = name.replace(/^(Mr|Mrs|Ms|Dr|Prof)\.?\s+/i, '').trim().split(' ');
-  if (parts.length >= 2) {
-    return (parts[0][0] + parts[1][0]).toUpperCase();
-  }
-  return parts[0] ? parts[0].substring(0, 2).toUpperCase() : 'ED';
-};
-
-// Helper: parse slot time string (12-hour AM/PM or 24-hour HH:MM, including "04:00 - 05:00 PM") to minutes from midnight
+// Helper: parse slot time string (12-hour AM/PM or 24-hour HH:MM, including "04:00 - 05:00 PM" & "12:00 - 01:00 PM") to minutes from midnight
 const parseTimeToMinutes = (timeStr) => {
   if (!timeStr) return null;
   const parts = String(timeStr).split('-').map(s => s.trim());
   const startMatch = parts[0].match(/^(\d{1,2}):(\d{2})(?:\s*(AM|PM))?/i);
   if (!startMatch) return null;
 
-  let hours = parseInt(startMatch[1], 10);
+  const rawStartHour = parseInt(startMatch[1], 10);
+  let hours = rawStartHour;
   const minutes = parseInt(startMatch[2], 10);
   let period = startMatch[3] ? startMatch[3].toUpperCase() : null;
 
@@ -62,7 +41,9 @@ const parseTimeToMinutes = (timeStr) => {
     if (!period && endMatch?.[3] && hours >= 1 && hours <= 12) {
       const endH = parseInt(endMatch[1], 10);
       const endP = endMatch[3].toUpperCase();
-      period = (hours <= endH || endH === 12) ? endP : (endP === 'PM' ? 'AM' : 'PM');
+      const startMod = hours % 12;
+      const endMod = endH % 12;
+      period = startMod <= endMod ? endP : (endP === 'PM' ? 'AM' : 'PM');
     }
   }
 
@@ -75,7 +56,13 @@ const parseTimeToMinutes = (timeStr) => {
   if (endMatch) {
     let endHours = parseInt(endMatch[1], 10);
     const endMinutes = parseInt(endMatch[2], 10);
-    const endPeriod = endMatch[3] ? endMatch[3].toUpperCase() : null;
+    let endPeriod = endMatch[3] ? endMatch[3].toUpperCase() : null;
+    // Handle "04:00 PM - 05:00" where start has meridiem and end omits it
+    if (!endPeriod && period && endHours >= 1 && endHours <= 12) {
+      const startMod = rawStartHour % 12;
+      const endMod = endHours % 12;
+      endPeriod = startMod <= endMod ? period : (period === 'PM' ? 'AM' : 'PM');
+    }
     if (endPeriod === 'PM' && endHours < 12) endHours += 12;
     if (endPeriod === 'AM' && endHours === 12) endHours = 0;
     if (endHours >= 0 && endHours <= 23 && endMinutes >= 0 && endMinutes <= 59) {
@@ -158,17 +145,23 @@ export default function ClassTimetable({
     return slots;
   };
 
-  // Count total slots per class grade safely
+  // Count total slots per class grade safely (case-insensitive)
   const gradeSlotCounts = useMemo(() => {
     const counts = { ALL: 0 };
-    safeClasses.forEach(c => { counts[c] = 0; });
-    
+    const canonicalByUpper = {};
+    safeClasses.forEach(c => {
+      counts[c] = 0;
+      canonicalByUpper[String(c).trim().toUpperCase()] = c;
+    });
+
     safeTimetable.forEach(day => {
       if (day && day.slots && Array.isArray(day.slots)) {
         day.slots.forEach(slot => {
+          if (!slot) return;
           counts.ALL++;
           const g = slot.grade?.trim().toUpperCase();
-          if (g && counts[g] !== undefined) counts[g]++;
+          const key = g ? canonicalByUpper[g] : null;
+          if (key !== undefined && key !== null) counts[key]++;
         });
       }
     });
@@ -219,7 +212,7 @@ export default function ClassTimetable({
   const liveSlotToday = useMemo(() => {
     const todaySlots = getSlotsForDay(todayName);
     return todaySlots.find(slot => getSlotStatus(todayName, slot.time).status === 'LIVE');
-  }, [safeTimetable, selectedGradeFilter, currentTimeMinutes, searchQuery]);
+  }, [safeTimetable, selectedGradeFilter, currentTimeMinutes, searchQuery, todayName]);
 
   const currentDaySlots = getSlotsForDay(selectedDay);
 

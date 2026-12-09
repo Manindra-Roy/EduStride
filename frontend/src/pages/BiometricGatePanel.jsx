@@ -3,6 +3,8 @@ import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
 import { socket } from '../config/socket';
 import { getTodayIST } from '../utils/istDate';
+import { isSafeExternalUrl } from '../utils/url';
+import { useEscapeKey } from '../utils/useEscapeKey';
 import {
   Fingerprint,
   Power,
@@ -138,6 +140,14 @@ const BiometricGatePanel = () => {
   const [showEnrollWizard, setShowEnrollWizard] = useState(false);
   const [syncingSlots, setSyncingSlots] = useState(false);
 
+  useEscapeKey(
+    Boolean(showAddDeviceModal || showEnrollWizard),
+    () => {
+      if (showAddDeviceModal) setShowAddDeviceModal(false);
+      if (showEnrollWizard) setShowEnrollWizard(false);
+    }
+  );
+
   // Feedback banners
   const [feedback, setFeedback] = useState({ type: '', text: '' });
   const feedbackTimerRef = useRef(null);
@@ -193,6 +203,15 @@ const BiometricGatePanel = () => {
     }, 5000);
   };
 
+  // Keep filter & callback refs up to date before polling/socket effects read them
+  const selectedDateRef = useRef(selectedDate);
+  const classFilterRef = useRef(classFilter);
+  const eventFilterRef = useRef(eventFilter);
+  const searchQueryRef = useRef(searchQuery);
+  const activeTabRef = useRef(activeTab);
+  const selectedDeviceIdRef = useRef(selectedDeviceId);
+  const [showApiKey, setShowApiKey] = useState(false);
+
   const fetchDevices = useCallback(async (silent = false) => {
     if (!isStaff) return;
     if (!silent) setLoadingDevices(true);
@@ -200,10 +219,11 @@ const BiometricGatePanel = () => {
       const res = await axios.get('/api/biometric/devices');
       if (res.data.success && Array.isArray(res.data.data)) {
         setDevices(res.data.data);
-        if (res.data.data.length > 0 && !res.data.data.some(d => d.device_id === selectedDeviceId)) {
+        const curSelId = selectedDeviceIdRef.current;
+        if (res.data.data.length > 0 && !res.data.data.some(d => d.device_id === curSelId)) {
           setSelectedDeviceId(res.data.data[0].device_id);
         }
-        const current = res.data.data.find(d => d.device_id === selectedDeviceId) || res.data.data[0];
+        const current = res.data.data.find(d => d.device_id === curSelId) || res.data.data[0];
         if (current?.pending_command) {
           const pCmd = current.pending_command;
           setLiveCommand(prev => {
@@ -222,7 +242,7 @@ const BiometricGatePanel = () => {
     } finally {
       if (!silent) setLoadingDevices(false);
     }
-  }, [isStaff, selectedDeviceId]);
+  }, [isStaff]);
 
   const fetchLogs = useCallback(async (silent = false) => {
     if (!silent) setLoadingLogs(true);
@@ -265,6 +285,11 @@ const BiometricGatePanel = () => {
       setLoadingEnrollData(false);
     }
   }, [isStaff, selectedDeviceId]);
+
+  // Callback refs declared before polling/socket effects
+  const fetchLogsRef = useRef(fetchLogs);
+  const fetchDevicesRef = useRef(fetchDevices);
+  const fetchEnrollmentDataRef = useRef(fetchEnrollmentData);
 
   // Initial loads
   useEffect(() => {
@@ -317,17 +342,6 @@ const BiometricGatePanel = () => {
     };
   }, [isStaff, isCommandInFlight, fetchDevices]);
 
-  // Keep filter & callback refs up to date so Socket.IO listeners never tear down on search keystrokes
-  const selectedDateRef = useRef(selectedDate);
-  const classFilterRef = useRef(classFilter);
-  const eventFilterRef = useRef(eventFilter);
-  const searchQueryRef = useRef(searchQuery);
-  const activeTabRef = useRef(activeTab);
-  const selectedDeviceIdRef = useRef(selectedDeviceId);
-  const fetchLogsRef = useRef(fetchLogs);
-  const fetchDevicesRef = useRef(fetchDevices);
-  const fetchEnrollmentDataRef = useRef(fetchEnrollmentData);
-
   useEffect(() => { selectedDateRef.current = selectedDate; }, [selectedDate]);
   useEffect(() => { classFilterRef.current = classFilter; }, [classFilter]);
   useEffect(() => { eventFilterRef.current = eventFilter; }, [eventFilter]);
@@ -366,8 +380,8 @@ const BiometricGatePanel = () => {
           newLog.student?.class_level?.toUpperCase() === curClassFilter.trim().toUpperCase();
         const matchesEvent = !isStaff || curEventFilter === 'All' || newLog.event_type === curEventFilter;
         const matchesSearch = !isStaff || !q ||
-          newLog.student?.name?.toLowerCase().includes(q) ||
-          newLog.student?.roll_number?.toLowerCase().includes(q);
+          String(newLog.student?.name || '').toLowerCase().includes(q) ||
+          String(newLog.student?.roll_number || '').toLowerCase().includes(q);
 
         if (matchesClass && matchesEvent && matchesSearch) {
           setLogs(prev => {
@@ -518,6 +532,7 @@ const BiometricGatePanel = () => {
     const fingerLabel = fingerIndex === 2 ? 'Backup Finger' : 'Primary Finger';
     setEnrollWizardStudent(student);
     setEnrollWizardFingerIndex(fingerIndex);
+    const previousLiveCommand = liveCommand;
     // Reset to a clean PENDING placeholder before opening / retrying so stale COMPLETED/FAILED never flashes
     setLiveCommand({
       action: 'ENROLL',
@@ -549,7 +564,11 @@ const BiometricGatePanel = () => {
         showToastBanner('success', res.data.message);
       }
     } catch (err) {
-      if (err.response?.status !== 409) {
+      if (err.response?.status === 409) {
+        // Restore prior real command instead of leaving optimistic placeholder for the rejected student
+        setLiveCommand(previousLiveCommand);
+        fetchDevices(true);
+      } else {
         setLiveCommand(null);
         setShowEnrollWizard(false);
       }
@@ -774,15 +793,22 @@ const BiometricGatePanel = () => {
     }
   };
 
-  const handleCopy = (label, value) => {
+  const handleCopy = async (label, value) => {
     if (!value) return;
-    navigator.clipboard?.writeText(value);
-    setCopiedField(label);
-    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-    copyTimerRef.current = setTimeout(() => {
-      copyTimerRef.current = null;
-      setCopiedField('');
-    }, 2000);
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error('Clipboard API unavailable');
+      }
+      await navigator.clipboard.writeText(value);
+      setCopiedField(label);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopiedField('');
+      }, 2000);
+    } catch {
+      showToastBanner('error', `Unable to copy ${label} automatically. Please copy it manually.`);
+    }
   };
 
   // Map studentId -> array of enrolled templates (Primary=1, Backup=2) for Multi-Finger support
@@ -1044,7 +1070,12 @@ const BiometricGatePanel = () => {
                         {sensorDriftDetected && (
                           <button
                             type="button"
-                            onClick={() => { setActiveTab('enroll'); handleSyncSensorSlots(); }}
+                            onClick={() => {
+                              setActiveTab('enroll');
+                              if (window.confirm('Run Sensor Sync & Repair now? Orphan templates on the R307S flash not found in the database will be erased.')) {
+                                handleSyncSensorSlots();
+                              }
+                            }}
                             className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full badge-glow-amber hover:brightness-110 transition"
                             title="R307S flash count differs from database — tap to sync"
                           >
@@ -2011,23 +2042,38 @@ const BiometricGatePanel = () => {
                         {showCredentials && (
                           <div className="px-4 pb-4 pt-2 space-y-2.5 border-t border-dark-800/70 text-xs">
                             {[
-                              { label: 'SERVER_BASE_URL', val: serverUrlForConfig },
-                              { label: 'DEVICE_ID', val: activeDevice.device_id },
-                              { label: 'DEVICE_API_KEY', val: activeDevice.api_key }
+                              { label: 'SERVER_BASE_URL', val: serverUrlForConfig, sensitive: false },
+                              { label: 'DEVICE_ID', val: activeDevice.device_id, sensitive: false },
+                              { label: 'DEVICE_API_KEY', val: activeDevice.api_key, sensitive: true }
                             ].map(item => (
                               <div key={item.label} className="flex items-center justify-between gap-2 bg-dark-900/90 px-3 py-2 rounded-lg border border-dark-800">
                                 <div className="min-w-0">
                                   <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 block">{item.label}</span>
-                                  <code className="text-[11px] text-primary-300 break-all">{item.val}</code>
+                                  <code className="text-[11px] text-primary-300 break-all">
+                                    {item.sensitive && !showApiKey && item.val
+                                      ? `${String(item.val).slice(0, 6)}••••••••••••••••${String(item.val).slice(-4)}`
+                                      : item.val}
+                                  </code>
                                 </div>
-                                <button
-                                  type="button"
-                                  onClick={() => handleCopy(item.label, item.val)}
-                                  className="p-1.5 rounded-lg bg-dark-800 hover:bg-dark-700 text-slate-300 shrink-0 transition"
-                                  title={`Copy ${item.label}`}
-                                >
-                                  {copiedField === item.label ? <Check size={14} className="text-emerald-400" /> : <Copy size={14} />}
-                                </button>
+                                <div className="flex items-center gap-1 shrink-0">
+                                  {item.sensitive && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setShowApiKey(prev => !prev)}
+                                      className="px-2 py-1 rounded-lg bg-dark-800 hover:bg-dark-700 text-[10px] font-semibold text-slate-300 transition"
+                                    >
+                                      {showApiKey ? 'Hide' : 'Reveal'}
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => handleCopy(item.label, item.val)}
+                                    className="p-1.5 rounded-lg bg-dark-800 hover:bg-dark-700 text-slate-300 shrink-0 transition"
+                                    title={`Copy ${item.label}`}
+                                  >
+                                    {copiedField === item.label ? <Check size={14} className="text-emerald-400" /> : <Copy size={14} />}
+                                  </button>
+                                </div>
                               </div>
                             ))}
 
@@ -2419,7 +2465,7 @@ const BiometricGatePanel = () => {
                         </>
                       )}
 
-                      {isStaff && log.notification?.whatsapp_link && (
+                      {isStaff && isSafeExternalUrl(log.notification?.whatsapp_link) && (
                         <a
                           href={log.notification.whatsapp_link}
                           target="_blank"

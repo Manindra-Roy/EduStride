@@ -1,17 +1,37 @@
-import React, { createContext, useContext, useState, useEffect, useRef, useCallback } from 'react';
+import React, { createContext, useContext, useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import axios from 'axios';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { socket } from '../config/socket';
 import { useAuth } from './AuthContext';
 import { getDisplayName } from '../utils/istDate';
+import { nativeBridge } from '../utils/nativeBridge';
 import { Phone, Mic, MicOff, PhoneOff, Maximize2, Radio, MessageSquare, BookOpen, Bell, X } from 'lucide-react';
 
 const CallContext = createContext(null);
+const CallDurationContext = createContext(0);
 
-const ICE_SERVERS = [
-  { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:stun1.l.google.com:19302' }
-];
+const buildIceServers = () => {
+  const servers = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' }
+  ];
+  const turnUrl = (import.meta.env.VITE_TURN_URL || '').trim();
+  if (turnUrl) {
+    const turnConfig = { urls: turnUrl.split(',').map(u => u.trim()).filter(Boolean) };
+    const turnUser = (import.meta.env.VITE_TURN_USER || '').trim();
+    const turnPass = (import.meta.env.VITE_TURN_PASS || '').trim();
+    if (turnUser) turnConfig.username = turnUser;
+    if (turnPass) turnConfig.credential = turnPass;
+    servers.push(turnConfig);
+  }
+  return servers;
+};
+
+const ICE_SERVERS = buildIceServers();
+
+const notifyNativeCallState = (active) => {
+  nativeBridge.setCallActive(active);
+};
 
 const RemoteAudioPlayer = ({ stream }) => {
   const audioRef = useRef(null);
@@ -53,12 +73,18 @@ export const CallProvider = ({ children }) => {
   const isCallHostRef = useRef(false);
   const currentRoomRef = useRef('');
   const pathnameRef = useRef(location.pathname);
+  const navigateRef = useRef(navigate);
   const audioCtxRef = useRef(null);
   const toastTimersRef = useRef(new Map());
   const userRef = useRef(user);
   const peerConnectionsRef = useRef(new Map()); // Map<socketId, RTCPeerConnection>
   const pendingIceCandidatesRef = useRef(new Map()); // Map<socketId, RTCIceCandidateInit[]>
   const startingCallRef = useRef(false);
+  const activeCallsMapRef = useRef(new Map()); // room -> callData
+
+  useEffect(() => {
+    navigateRef.current = navigate;
+  }, [navigate]);
 
   useEffect(() => {
     userRef.current = user;
@@ -201,6 +227,7 @@ export const CallProvider = ({ children }) => {
     activeCallRef.current = null;
     activeCallRoomRef.current = '';
     isCallHostRef.current = false;
+    notifyNativeCallState(false);
     setActiveCall(null);
     setCallDuration(0);
     setIsCallHost(false);
@@ -228,7 +255,8 @@ export const CallProvider = ({ children }) => {
       handleEndCall(false);
     }
     setIncomingCall(prev => (prev && currentRoom && prev.class_level !== currentRoom ? null : prev));
-    setActiveRoomCall(prev => (prev && currentRoom && prev.class_level !== currentRoom ? null : prev));
+    const roomActiveCall = currentRoom ? (activeCallsMapRef.current.get(currentRoom) || null) : null;
+    setActiveRoomCall(roomActiveCall);
   }, [currentRoom, handleEndCall]);
 
   const [toasts, setToasts] = useState([]);
@@ -351,13 +379,8 @@ export const CallProvider = ({ children }) => {
   }, [playNotificationSound]);
 
   const sendBrowserNotification = useCallback((title, body, tag, icon, link) => {
-    if (window.AndroidNotificationBridge && typeof window.AndroidNotificationBridge.showNotification === 'function') {
-      try {
-        window.AndroidNotificationBridge.showNotification(title, body, tag || '');
-        return;
-      } catch (err) {
-        console.error('Failed to trigger Android notification bridge:', err);
-      }
+    if (nativeBridge.showNotification(title, body, tag || '')) {
+      return;
     }
 
     if ('Notification' in window && Notification.permission === 'granted') {
@@ -375,7 +398,7 @@ export const CallProvider = ({ children }) => {
               const roomName = tag.slice(5);
               if (roomName) setCurrentRoom(roomName);
             }
-            navigate(link);
+            navigateRef.current(link);
           }
           notif.close();
         };
@@ -383,7 +406,7 @@ export const CallProvider = ({ children }) => {
         console.error('Failed to trigger Notification:', err);
       }
     }
-  }, [navigate]);
+  }, []);
 
   const userId = user?.id || user?._id || null;
   const userRole = user?.role || null;
@@ -405,13 +428,7 @@ export const CallProvider = ({ children }) => {
       if (socket.connected) {
         socket.disconnect();
       }
-      if (window.AndroidNotificationBridge && typeof window.AndroidNotificationBridge.logoutUser === 'function') {
-        try {
-          window.AndroidNotificationBridge.logoutUser();
-        } catch (err) {
-          console.error('Failed to logout native user:', err);
-        }
-      }
+      nativeBridge.logoutUser();
       return;
     }
 
@@ -420,20 +437,12 @@ export const CallProvider = ({ children }) => {
     const syncNativeBridge = (roomsList) => {
       if (effectCancelled) return;
       const currentUser = userRef.current;
-      if (window.AndroidNotificationBridge && currentUser) {
-        try {
-          const myName = getDisplayName(currentUser);
-          const roomValue = roomsList.length > 0 ? roomsList.join(',') : (currentUser.studentProfile?.class_level || 'All');
-          const socketUrl = import.meta.env.VITE_API_URL || window.location.origin;
-          const authToken = localStorage.getItem('token') || '';
-          if (typeof window.AndroidNotificationBridge.registerUserWithToken === 'function') {
-            window.AndroidNotificationBridge.registerUserWithToken(currentUser.email, roomValue, myName, socketUrl, authToken);
-          } else if (typeof window.AndroidNotificationBridge.registerUser === 'function') {
-            window.AndroidNotificationBridge.registerUser(currentUser.email, roomValue, myName, socketUrl);
-          }
-        } catch (err) {
-          console.error('Failed to register native user:', err);
-        }
+      if (currentUser) {
+        const myName = getDisplayName(currentUser);
+        const roomValue = roomsList.length > 0 ? roomsList.join(',') : (currentUser.studentProfile?.class_level || 'All');
+        const socketUrl = import.meta.env.VITE_API_URL || window.location.origin;
+        const authToken = localStorage.getItem('token') || '';
+        nativeBridge.registerUserWithToken(currentUser.email, roomValue, myName, socketUrl, authToken);
       }
     };
 
@@ -465,6 +474,7 @@ export const CallProvider = ({ children }) => {
         }
         if (effectCancelled) return;
         socket.emit('join_room', 'ALL');
+        joinedRooms.add('ALL');
       } else {
         socket.emit('join_room', 'ALL');
         joinedRooms.add('All');
@@ -517,15 +527,23 @@ export const CallProvider = ({ children }) => {
 
     const handleGlobalIncomingCall = (data) => {
       if (!data) return;
+      if (data.class_level) {
+        activeCallsMapRef.current.set(data.class_level, data);
+      }
       playNotificationSound();
       if (pathnameRef.current !== '/chats' || currentRoomRef.current !== data.class_level) {
         setIncomingCall(data);
       }
-      setActiveRoomCall(data);
+      if (!currentRoomRef.current || currentRoomRef.current === data.class_level) {
+        setActiveRoomCall(data);
+      }
     };
 
     const handleGlobalCallEnded = (data) => {
       if (!data) return;
+      if (data.class_level) {
+        activeCallsMapRef.current.delete(data.class_level);
+      }
       setIncomingCall(prev => (prev && prev.class_level === data.class_level ? null : prev));
       setActiveRoomCall(prev => (prev && prev.class_level === data.class_level ? null : prev));
 
@@ -559,6 +577,14 @@ export const CallProvider = ({ children }) => {
       if (!activeCallRef.current || !data?.fromSocketId || !data?.offer) return;
       const room = data.class_level || activeCallRoomRef.current || currentRoomRef.current;
       try {
+        const existingPc = peerConnectionsRef.current.get(data.fromSocketId);
+        // Glare resolution: impolite peer (higher socket.id) ignores colliding offer while having a local offer
+        const hasOfferCollision = existingPc && existingPc.signalingState === 'have-local-offer';
+        const isPolite = String(socket.id || '') < String(data.fromSocketId);
+        if (hasOfferCollision && !isPolite) {
+          return;
+        }
+
         const pc = createPeerConnection(
           data.fromSocketId,
           { name: data.fromName, role: data.fromRole },
@@ -601,14 +627,16 @@ export const CallProvider = ({ children }) => {
     };
 
     const handleWebRtcIceCandidate = async (data) => {
-      if (!data?.fromSocketId || !data?.candidate) return;
+      if (!activeCallRef.current || !data?.fromSocketId || !data?.candidate) return;
       const pc = peerConnectionsRef.current.get(data.fromSocketId);
       if (pc && pc.remoteDescription) {
         await pc.addIceCandidate(new RTCIceCandidate(data.candidate)).catch(() => {});
       } else {
         const queued = pendingIceCandidatesRef.current.get(data.fromSocketId) || [];
-        queued.push(data.candidate);
-        pendingIceCandidatesRef.current.set(data.fromSocketId, queued);
+        if (queued.length < 100) {
+          queued.push(data.candidate);
+          pendingIceCandidatesRef.current.set(data.fromSocketId, queued);
+        }
       }
     };
 
@@ -745,6 +773,14 @@ export const CallProvider = ({ children }) => {
 
     const handleDisconnect = (reason) => {
       console.warn('Global Socket disconnected:', reason);
+      if (activeCallRef.current) {
+        handleEndCall(false);
+        addToast({
+          title: 'Voice Call Disconnected',
+          description: 'Connection to the server was interrupted.',
+          type: 'notice'
+        });
+      }
     };
 
     socket.on('connect', handleConnect);
@@ -819,6 +855,7 @@ export const CallProvider = ({ children }) => {
       const callObj = { stream, room: targetRoom };
       activeCallRef.current = callObj;
       activeCallRoomRef.current = targetRoom;
+      notifyNativeCallState(true);
       setActiveCall(callObj);
       setIsMuted(false);
       setCallDuration(0);
@@ -833,16 +870,14 @@ export const CallProvider = ({ children }) => {
       const callerName = getDisplayName(currentUser);
 
       if (isActuallyHost) {
-        socket.emit('start_call', {
+        const hostCallData = {
           class_level: targetRoom,
           caller_name: callerName,
           hostEmail: currentUser.email
-        });
-        setActiveRoomCall({
-          class_level: targetRoom,
-          caller_name: callerName,
-          hostEmail: currentUser.email
-        });
+        };
+        socket.emit('start_call', hostCallData);
+        activeCallsMapRef.current.set(targetRoom, hostCallData);
+        setActiveRoomCall(hostCallData);
       } else {
         socket.emit('join_call', { class_level: targetRoom });
       }
@@ -876,37 +911,57 @@ export const CallProvider = ({ children }) => {
     }
   }, []);
 
-  const formatCallDuration = (seconds) => {
+  const formatCallDuration = useCallback((seconds) => {
     const mins = Math.floor(seconds / 60);
     const secs = seconds % 60;
     return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
-  };
+  }, []);
+
+  const callContextValue = useMemo(() => ({
+    activeCall,
+    isMuted,
+    incomingCall,
+    setIncomingCall,
+    activeRoomCall,
+    setActiveRoomCall,
+    isCallHost,
+    currentRoom,
+    setCurrentRoom,
+    remoteStreams,
+    remoteParticipants: remoteStreams.length,
+    handleStartCall,
+    joinCallInRoom,
+    handleEndCall,
+    toggleMute,
+    formatCallDuration,
+    addToast,
+    removeToast,
+    toasts,
+    allowOnScreenToasts,
+    toggleOnScreenToasts
+  }), [
+    activeCall,
+    isMuted,
+    incomingCall,
+    activeRoomCall,
+    isCallHost,
+    currentRoom,
+    remoteStreams,
+    handleStartCall,
+    joinCallInRoom,
+    handleEndCall,
+    toggleMute,
+    formatCallDuration,
+    addToast,
+    removeToast,
+    toasts,
+    allowOnScreenToasts,
+    toggleOnScreenToasts
+  ]);
 
   return (
-    <CallContext.Provider value={{
-      activeCall,
-      isMuted,
-      callDuration,
-      incomingCall,
-      setIncomingCall,
-      activeRoomCall,
-      setActiveRoomCall,
-      isCallHost,
-      currentRoom,
-      setCurrentRoom,
-      remoteStreams,
-      remoteParticipants: remoteStreams.length,
-      handleStartCall,
-      joinCallInRoom,
-      handleEndCall,
-      toggleMute,
-      formatCallDuration,
-      addToast,
-      removeToast,
-      toasts,
-      allowOnScreenToasts,
-      toggleOnScreenToasts
-    }}>
+    <CallContext.Provider value={callContextValue}>
+      <CallDurationContext.Provider value={callDuration}>
       {children}
 
       {/* Hidden WebRTC Remote Audio Streams */}
@@ -1091,8 +1146,10 @@ export const CallProvider = ({ children }) => {
           </div>
         </div>
       )}
+      </CallDurationContext.Provider>
     </CallContext.Provider>
   );
 };
 
 export const useCall = () => useContext(CallContext);
+export const useCallDuration = () => useContext(CallDurationContext);

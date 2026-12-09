@@ -97,6 +97,50 @@ const rememberLogBroadcast = (key) => {
   recentLogBroadcasts.set(key, now);
 };
 
+const computeDeviceSig = (safeDevice) => JSON.stringify({
+  online: safeDevice.is_online,
+  power: safeDevice.device_power_on,
+  sensing: safeDevice.sensing_enabled,
+  tray: safeDevice.tray_state,
+  sw: safeDevice.tray_switches,
+  fault: safeDevice.tray_fault,
+  fw: safeDevice.firmware_version,
+  ip: safeDevice.ip_address,
+  tpl: safeDevice.total_templates,
+  q: safeDevice.queue_length,
+  cfg: safeDevice.tray_config,
+  autoAtt: safeDevice.auto_mark_attendance,
+  alerts: safeDevice.parent_alerts_enabled,
+  cd: safeDevice.cooldown_seconds,
+  pin: safeDevice.pinned_session_name
+});
+
+const computeCmdSig = (deviceId, cmd, queueLen) =>
+  `${deviceId}|${cmd.command_id || ''}|${cmd.action || ''}|${cmd.status || ''}|${cmd.step || ''}|${cmd.progress ?? ''}|${cmd.message || ''}|${queueLen ?? 0}`;
+
+const computeLogKey = (doc) => {
+  const notifSig = doc?.notification
+    ? `${doc.notification.paused ? 1 : 0}:${doc.notification.email_sent ? 1 : 0}:${doc.notification.push_sent ? 1 : 0}:${doc.notification.sms_sent ? 1 : 0}`
+    : 'init';
+  return `${String(doc._id)}|${notifSig}`;
+};
+
+// Shared deduplication recorders so direct route/notifier emits do not get duplicated by Atlas Change Streams
+export const recordDeviceBroadcast = (safeDevice) => {
+  if (!safeDevice?.device_id) return;
+  lastDeviceSig.set(safeDevice.device_id, computeDeviceSig(safeDevice));
+};
+
+export const recordCommandBroadcast = (deviceId, cmdPayload) => {
+  if (!deviceId || !cmdPayload) return;
+  lastCmdSig.set(deviceId, computeCmdSig(deviceId, cmdPayload, cmdPayload.queue_length));
+};
+
+export const recordLogBroadcast = (logDoc) => {
+  if (!logDoc?._id) return;
+  rememberLogBroadcast(computeLogKey(logDoc));
+};
+
 const startDeviceWatcher = (backoffMs = 3000) => {
   if (stopped) return;
   try {
@@ -119,23 +163,7 @@ const startDeviceWatcher = (backoffMs = 3000) => {
           updatedKeys.some((k) => k === 'pending_command' || k.startsWith('pending_command.') || k === 'command_queue');
 
         const safeDevice = formatDeviceForBroadcast(doc);
-        const deviceSig = JSON.stringify({
-          online: safeDevice.is_online,
-          power: safeDevice.device_power_on,
-          sensing: safeDevice.sensing_enabled,
-          tray: safeDevice.tray_state,
-          sw: safeDevice.tray_switches,
-          fault: safeDevice.tray_fault,
-          fw: safeDevice.firmware_version,
-          ip: safeDevice.ip_address,
-          tpl: safeDevice.total_templates,
-          q: safeDevice.queue_length,
-          cfg: safeDevice.tray_config,
-          autoAtt: safeDevice.auto_mark_attendance,
-          alerts: safeDevice.parent_alerts_enabled,
-          cd: safeDevice.cooldown_seconds,
-          pin: safeDevice.pinned_session_name
-        });
+        const deviceSig = computeDeviceSig(safeDevice);
 
         const prevDeviceSig = lastDeviceSig.get(doc.device_id);
         if (prevDeviceSig !== deviceSig) {
@@ -145,7 +173,7 @@ const startDeviceWatcher = (backoffMs = 3000) => {
 
         if (pendingCmdTouched && doc.pending_command) {
           const cmd = doc.pending_command;
-          const cmdSig = `${doc.device_id}|${cmd.command_id || ''}|${cmd.action || ''}|${cmd.status || ''}|${cmd.step || ''}|${cmd.progress ?? ''}|${cmd.message || ''}|${safeDevice.queue_length}`;
+          const cmdSig = computeCmdSig(doc.device_id, cmd, safeDevice.queue_length);
           if (lastCmdSig.get(doc.device_id) !== cmdSig) {
             lastCmdSig.set(doc.device_id, cmdSig);
             const enrolledCount = await FingerprintTemplate.countDocuments({ device_id: doc.device_id }).catch(() => null);
@@ -213,10 +241,7 @@ const startGateLogWatcher = (backoffMs = 3000) => {
         const hasStudent = studentId ? roomHasListeners(io, `USER_${studentId}`) : false;
         if (!hasStaff && !hasStudent) return;
 
-        const notifSig = doc.notification
-          ? `${doc.notification.paused ? 1 : 0}:${doc.notification.email_sent ? 1 : 0}:${doc.notification.push_sent ? 1 : 0}:${doc.notification.sms_sent ? 1 : 0}`
-          : 'init';
-        const dedupeKey = `${String(doc._id)}|${notifSig}`;
+        const dedupeKey = computeLogKey(doc);
         if (recentLogBroadcasts.has(dedupeKey)) return;
         rememberLogBroadcast(dedupeKey);
 

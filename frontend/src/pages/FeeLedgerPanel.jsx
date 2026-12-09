@@ -1,6 +1,7 @@
 import React, { useEffect, useState, useMemo, useRef } from 'react';
 import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
+import { useEscapeKey } from '../utils/useEscapeKey';
 import { 
   CreditCard, 
   Search, 
@@ -72,6 +73,10 @@ const FeeLedgerPanel = () => {
   // Modals
   const [showPayModal, setShowPayModal] = useState(false);
   const [showManualModal, setShowManualModal] = useState(false);
+  useEscapeKey(Boolean(showPayModal || showManualModal), () => {
+    if (showPayModal) setShowPayModal(false);
+    if (showManualModal) setShowManualModal(false);
+  });
   const [payingMonth, setPayingMonth] = useState('');
   const [paymentType, setPaymentType] = useState('online'); // 'online' or 'cash'
   
@@ -100,16 +105,11 @@ const FeeLedgerPanel = () => {
     return { paid, unpaid, pending, monthlyFee };
   }, [selectedLedger]);
 
-  const monthsName = [
-    'January', 'February', 'March', 'April', 'May', 'June',
-    'July', 'August', 'September', 'October', 'November', 'December'
-  ];
-
   // Fetch data
   const fetchData = async () => {
     setLoading(true);
     try {
-      if (user.role === 'Student') {
+      if (user?.role === 'Student') {
         // Fetch personal ledger safely
         const studentId = user.studentProfile?._id || (typeof user.studentProfile === 'string' ? user.studentProfile : null);
         if (!studentId) {
@@ -121,9 +121,11 @@ const FeeLedgerPanel = () => {
           setSelectedLedger(res.data.data);
         }
       } else {
-        // Admin/Teacher fetches all ledgers and global stats
-        const studentsRes = await axios.get('/api/students?limit=1000');
-        const statsRes = user.role === 'SuperAdmin' ? await axios.get('/api/fees/stats') : null;
+        // Admin/Teacher fetches all ledgers and global stats in parallel
+        const [studentsRes, statsRes] = await Promise.all([
+          axios.get('/api/students?limit=1000'),
+          user?.role === 'SuperAdmin' ? axios.get('/api/fees/stats') : Promise.resolve(null)
+        ]);
         
         const studentList = studentsRes.data.data || [];
         // Map ledgers from student profiles and attach student profile details onto student_id
@@ -338,7 +340,9 @@ const FeeLedgerPanel = () => {
                 </div>
 
                 <div className="flex-1 min-h-[7rem] flex items-center justify-center relative">
-                  {stats.totalExpectedRevenue > 0 ? (
+                  {(chartTab === 'revenue'
+                    ? stats.totalExpectedRevenue > 0
+                    : (stats.breakdown?.paid_months + stats.breakdown?.partial_months + stats.breakdown?.unpaid_months) > 0) ? (
                     <>
                       {/* Central Donut Hole label displaying collection/paid percentage */}
                       <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none z-0">
@@ -553,7 +557,13 @@ const FeeLedgerPanel = () => {
                             </span>
                           </div>
 
-                          {/* Quick summary numbers bar */}
+                          {/* Quick summary numbers bar (or Free Tier badge) */}
+                          {ledger.student_id?.is_free_tier ? (
+                            <div className="py-2 px-3 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-center text-[10px] font-bold uppercase tracking-wider text-emerald-400">
+                              Free Tier / Tuition Exempt
+                            </div>
+                          ) : (
+                          <>
                           <div className="grid grid-cols-3 gap-2 py-2 px-2.5 rounded-xl bg-dark-950/40 border border-dark-850/80 text-center text-[9px] font-bold uppercase tracking-wider select-none font-mono">
                             <div>
                               <span className="text-slate-500 block mb-0.5">Paid</span>
@@ -590,6 +600,8 @@ const FeeLedgerPanel = () => {
                               ))}
                             </div>
                           </div>
+                          </>
+                          )}
                         </div>
                       );
                     })}

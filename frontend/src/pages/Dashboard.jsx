@@ -2,9 +2,11 @@ import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
+import { useTheme } from '../context/ThemeContext';
 import { socket } from '../config/socket';
 import ClassTimetable from '../components/ClassTimetable';
 import { getCurrentMonthIST } from '../utils/istDate';
+import { resolveAssetUrl } from '../utils/url';
 import { 
   Users, 
   BookOpen, 
@@ -79,14 +81,14 @@ const normalizeChapterName = (name) => {
   let str = name.trim();
 
   // Split by common delimiters like ':', '-', '|' and take the first part
-  const separators = /[:\-\|]/;
+  const separators = /[:\-|]/;
   const parts = str.split(separators);
   if (parts.length > 1) {
     str = parts[0].trim();
   }
 
   // Standardize "Ch-1", "Ch. 1", "Chap 1", "Chapter 01" to "CHAPTER 1"
-  const chapterRegex = /^(chapter|ch|chap|unit|lesson|module)[.\s\-]*0*(\d+)/i;
+  const chapterRegex = /^(chapter|ch|chap|unit|lesson|module)[.\s-]*0*(\d+)/i;
   const match = str.match(chapterRegex);
   if (match) {
     const type = match[1].toUpperCase();
@@ -100,6 +102,7 @@ const normalizeChapterName = (name) => {
 
 const Dashboard = () => {
   const { user } = useAuth();
+  const { isLight } = useTheme();
   const [loading, setLoading] = useState(true);
   const [classes, setClasses] = useState([]);
   const [stats, setStats] = useState({
@@ -351,7 +354,7 @@ const Dashboard = () => {
   }
 
   // --- STUDENT / PARENT VIEW ---
-  if (user.role === 'Student') {
+  if (user?.role === 'Student') {
     // Fallback data if student doesn't have records yet
     const attendanceRecords = studentDetails?.attendance_history || [];
     const recentScores = studentDetails?.test_scores || [];
@@ -363,20 +366,13 @@ const Dashboard = () => {
       { total_classes: 0, attended: 0 };
     const attendancePercentage = latestAttendance.total_classes > 0 
       ? Math.round((latestAttendance.attended / latestAttendance.total_classes) * 100) 
-      : 0;
+      : 100;
 
     const attendanceColor = attendancePercentage >= 75 
       ? 'text-emerald-400 border-emerald-500/20 bg-emerald-500/5' 
       : attendancePercentage >= 50 
         ? 'text-amber-400 border-amber-500/20 bg-amber-500/5' 
         : 'text-rose-400 border-rose-500/20 bg-rose-500/5';
-
-    // Mock fee ledger if empty
-    const personalLedger = studentDetails?.ledger || { months: [] };
-    const currentMonthIndex = new Date().getMonth();
-    const monthsName = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
-    const currentMonthName = monthsName[currentMonthIndex];
-    const currentFeeState = personalLedger.months?.find(m => m.month_name === currentMonthName) || { status: 'Unpaid', amount_paid: 0 };
 
     // Prepare chart data for student performance curve
     const chartData = recentScores.map(score => ({
@@ -395,7 +391,7 @@ const Dashboard = () => {
           <div className="flex items-center gap-4">
             {user?.profile_pic ? (
               <img 
-                src={user.profile_pic} 
+                src={resolveAssetUrl(user.profile_pic)} 
                 alt="Profile" 
                 className="w-16 h-16 rounded-2xl object-cover border-2 border-primary-500/25 shadow-md shadow-primary-500/5"
               />
@@ -545,7 +541,6 @@ const Dashboard = () => {
                 const meritRank = myRecord?.batch_merit_rank ?? '-';
                 const attendancePct = myRecord?.batch_attendance_pct !== undefined ? myRecord.batch_attendance_pct : 100;
                 const testAvgPct = myRecord?.batch_test_avg_pct || 0;
-                const meritScore = myRecord?.merit_score || 0;
 
                 return (
                   <div key={batch._id} className="bg-dark-900/60 p-4 rounded-2xl border border-dark-800/80 hover:border-primary-500/40 transition-all duration-200 space-y-3 relative overflow-hidden group">
@@ -616,9 +611,9 @@ const Dashboard = () => {
                           {batch.extra_lessons.slice(0, 2).map(les => (
                             <div key={les._id} className="flex items-center justify-between bg-dark-950/40 p-2 rounded-lg border border-dark-850">
                               <span className="text-slate-300 truncate font-medium">{les.title}</span>
-                              {les.file_url && (
+                              {resolveAssetUrl(les.file_url) && (
                                 <a
-                                  href={les.file_url}
+                                  href={resolveAssetUrl(les.file_url)}
                                   target="_blank"
                                   rel="noopener noreferrer"
                                   className="text-primary-400 hover:text-white font-bold text-[10px] flex items-center gap-1 shrink-0 ml-2"
@@ -671,9 +666,9 @@ const Dashboard = () => {
                         <stop offset="100%" stopColor="#fbbf24" />
                       </linearGradient>
                     </defs>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#2e3155" opacity={0.3} />
-                    <XAxis dataKey="name" stroke="#94a3b8" fontSize={11} tickLine={false} axisLine={false} />
-                    <YAxis domain={[0, 100]} stroke="#94a3b8" fontSize={11} tickLine={false} axisLine={false} />
+                    <CartesianGrid strokeDasharray="3 3" stroke={isLight ? '#cbd5e1' : '#2e3155'} opacity={isLight ? 0.65 : 0.3} />
+                    <XAxis dataKey="name" stroke={isLight ? '#475569' : '#94a3b8'} fontSize={11} tickLine={false} axisLine={false} />
+                    <YAxis domain={[0, 100]} stroke={isLight ? '#475569' : '#94a3b8'} fontSize={11} tickLine={false} axisLine={false} />
                     <Tooltip content={<CustomTooltip />} />
                     <Area 
                       type="monotone" 
@@ -681,8 +676,8 @@ const Dashboard = () => {
                       stroke="url(#performanceLineGrad)" 
                       strokeWidth={3} 
                       fill="url(#performanceGrad)" 
-                      dot={{ fill: '#6366f1', stroke: '#1b1c31', strokeWidth: 2, r: 5 }} 
-                      activeDot={{ fill: '#fbbf24', stroke: '#1b1c31', strokeWidth: 2, r: 8 }} 
+                      dot={{ fill: '#6366f1', stroke: isLight ? '#ffffff' : '#1b1c31', strokeWidth: 2, r: 5 }} 
+                      activeDot={{ fill: '#fbbf24', stroke: isLight ? '#ffffff' : '#1b1c31', strokeWidth: 2, r: 8 }} 
                     />
                   </AreaChart>
                 </ResponsiveContainer>

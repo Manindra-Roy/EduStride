@@ -1,4 +1,5 @@
 import express from 'express';
+import crypto from 'crypto';
 import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
@@ -13,6 +14,7 @@ import { getIO } from '../config/socket.js';
 import { sendEmail } from '../services/mailService.js';
 import { getISTParts } from '../services/attendanceSync.js';
 import { escapeHtml } from '../utils/html.js';
+import { verifyFileMagicBytes } from '../utils/fileValidation.js';
 
 const router = express.Router();
 
@@ -39,8 +41,8 @@ const storage = multer.diskStorage({
     cb(null, uploadDir);
   },
   filename: (req, file, cb) => {
-    const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1e9);
-    cb(null, 'batch-' + uniqueSuffix + path.extname(file.originalname));
+    const ext = path.extname(file.originalname).toLowerCase();
+    cb(null, `batch-${crypto.randomUUID()}${ext}`);
   }
 });
 
@@ -76,7 +78,14 @@ const isOwnedUploadAsset = (lesson) => {
   if (lesson.is_uploaded_asset === true) return true;
   if (lesson.is_uploaded_asset === false) return false;
   // Legacy records before is_uploaded_asset existed: only delete clearly owned uploads
-  return lesson.file_url.startsWith('/uploads/') || lesson.file_url.includes('res.cloudinary.com');
+  if (lesson.file_url.startsWith('/uploads/')) return true;
+  try {
+    const parsed = new URL(lesson.file_url);
+    const host = parsed.hostname.toLowerCase();
+    return host === 'res.cloudinary.com' || host.endsWith('.cloudinary.com');
+  } catch {
+    return false;
+  }
 };
 
 const validateExternalUrl = (rawUrl) => {
@@ -150,7 +159,22 @@ const computeBatchWithStats = (batch, { isStudent = false, selfStudentId = '' } 
     s.batch_merit_rank = idx + 1;
   });
 
-  batchObj.students = studentStats;
+  // Redact classmates' academic/attendance scores for Student role while preserving the student's own rank
+  batchObj.students = isStudent
+    ? studentStats.map((s) => {
+        if (String(s._id) === selfStudentId) return s;
+        return {
+          ...s,
+          batch_attendance_pct: null,
+          batch_attended_sessions: null,
+          batch_total_sessions: null,
+          batch_test_avg_pct: null,
+          batch_tests_count: null,
+          merit_score: null,
+          batch_merit_rank: null
+        };
+      })
+    : studentStats;
 
   // For Student role, filter attendance_records and test_scores to ONLY their own entries
   if (isStudent && selfStudentId) {
@@ -206,7 +230,7 @@ router.get('/', protect, async (req, res, next) => {
       })
       .populate({
         path: 'students',
-        select: 'name roll_number class_level gender'
+        select: 'name roll_number class_level'
       })
       .populate('attendance_records.records.student', 'name roll_number class_level')
       .populate('test_scores.scores.student', 'name roll_number class_level')
@@ -234,7 +258,7 @@ router.get('/:id', protect, async (req, res, next) => {
   try {
     const batch = await SpecialBatch.findById(req.params.id)
       .populate('instructor', 'email role profile_pic')
-      .populate('students', 'name roll_number class_level total_attendance attended_days primary_contact')
+      .populate('students', 'name roll_number class_level primary_contact')
       .populate('attendance_records.records.student', 'name roll_number class_level')
       .populate('test_scores.scores.student', 'name roll_number class_level');
 
@@ -274,6 +298,11 @@ router.post('/', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, n
       return res.status(400).json({ success: false, message: 'Batch name and subject are required' });
     }
 
+    const parsedFee = batch_fee !== undefined && batch_fee !== '' ? Number(batch_fee) : 0;
+    if (!Number.isFinite(parsedFee) || parsedFee < 0) {
+      return res.status(400).json({ success: false, message: 'batch_fee must be a non-negative finite number' });
+    }
+
     const newBatch = await SpecialBatch.create({
       name,
       subject,
@@ -281,7 +310,7 @@ router.post('/', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, n
       instructor: req.user._id,
       students: students || [],
       schedule: schedule || [],
-      batch_fee: Number(batch_fee || 0),
+      batch_fee: parsedFee,
       status: status || 'Active'
     });
 
@@ -322,7 +351,13 @@ router.put('/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, res,
     if (students) fieldsToUpdate.students = students;
     if (schedule) fieldsToUpdate.schedule = schedule;
     if (status) fieldsToUpdate.status = status;
-    if (batch_fee !== undefined) fieldsToUpdate.batch_fee = Number(batch_fee);
+    if (batch_fee !== undefined) {
+      const parsedFee = Number(batch_fee);
+      if (!Number.isFinite(parsedFee) || parsedFee < 0) {
+        return res.status(400).json({ success: false, message: 'batch_fee must be a non-negative finite number' });
+      }
+      fieldsToUpdate.batch_fee = parsedFee;
+    }
     if (instructor && req.user.role === 'SuperAdmin') fieldsToUpdate.instructor = instructor;
 
     batch = await SpecialBatch.findByIdAndUpdate(req.params.id, { $set: fieldsToUpdate }, {
@@ -396,7 +431,13 @@ router.post('/:id/students', protect, authorize('SuperAdmin', 'Teacher'), async 
     }
 
     const currentStudentSet = new Set(batch.students.map(s => s.toString()));
-    studentIds.forEach(id => currentStudentSet.add(id.toString()));
+    for (const rawId of studentIds) {
+      if (rawId === null || rawId === undefined) continue;
+      const cleanId = String(rawId).trim();
+      if (/^[0-9a-fA-F]{24}$/.test(cleanId)) {
+        currentStudentSet.add(cleanId);
+      }
+    }
 
     batch.students = Array.from(currentStudentSet);
     await batch.save();
@@ -475,6 +516,13 @@ router.post('/:id/extra-lessons', protect, authorize('SuperAdmin', 'Teacher'), u
     let isUploadedAsset = false;
 
     if (req.file) {
+      if (!verifyFileMagicBytes(req.file.path, req.file.originalname)) {
+        try { fs.unlinkSync(req.file.path); } catch { /* ignore */ }
+        return res.status(400).json({
+          success: false,
+          message: 'Uploaded file content does not match its declared file type'
+        });
+      }
       uploadedFileUrl = await uploadToCloud(req.file.path, 'handouts');
       finalFileUrl = uploadedFileUrl;
       filename = req.file.originalname;
@@ -746,12 +794,21 @@ router.post('/:id/test-scores', protect, authorize('SuperAdmin', 'Teacher'), asy
       return res.status(403).json({ success: false, message: 'Not authorized to modify this batch' });
     }
 
+    let parsedTestDate = new Date();
+    if (date !== undefined && date !== null && String(date).trim() !== '') {
+      const candidate = new Date(date);
+      if (isNaN(candidate.getTime())) {
+        return res.status(400).json({ success: false, message: 'Invalid test date provided' });
+      }
+      parsedTestDate = candidate;
+    }
+
     batch.test_scores.unshift({
       test_name,
       subject: subject || batch.subject,
       total_marks: totalNum,
       passing_marks: passingNum,
-      date: date ? new Date(date) : new Date(),
+      date: parsedTestDate,
       scores: Array.from(dedupedScoresMap.values())
     });
 

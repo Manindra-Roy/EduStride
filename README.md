@@ -1,131 +1,80 @@
-# Institutional ERP & LMS Suite
+# EduStride — Institutional ERP, LMS & IoT Biometric Gate Suite
 
-An enterprise-ready, production-grade Institutional ERP & Learning Management System (LMS) platform for managing student lifecycles, real-time messaging communications, financial tuition ledgers, curriculum progress auditing, and automated background cron notifications.
+A full-stack Institutional ERP, Learning Management System (LMS), real-time communications, Android mobile app, and ESP32 biometric gate platform for managing student lifecycles, tuition ledgers, curriculum delivery, coaching batches, WebRTC voice lounges, and automated hardware attendance.
 
 ---
 
-## 🏗️ Folder Structural Blueprint
+## Architecture Overview
 
 ```text
 EduStride/
-├── backend/
-│   ├── config/
-│   │   ├── db.js             # MongoDB connection setup via Mongoose
-│   │   └── socket.js         # Socket.io connection handling & event listeners
-│   ├── middleware/
-│   │   ├── auth.js           # JWT verification & Role-Based Access Control (RBAC)
-│   │   └── error.js          # Centralized error mapping and exception handler
-│   ├── models/
-│   │   ├── User.js           # Auth model (SuperAdmin, Teacher, Student)
-│   │   ├── Student.js        # Profile data, attendance history, and test score sub-documents
-│   │   ├── FeeLedger.js      # Rolling 12-month payment structures (Paid/Unpaid/Partial)
-│   │   ├── StudyMaterial.js  # LMS library handouts meta & curricular status tracking
-│   │   └── ChatMessage.js    # Persistent group chat messaging archive
-│   ├── routes/
-│   │   ├── auth.js           # Credentials auth & student profile linking routers
-│   │   ├── students.js       # Student CRUD, Bulk Attendance Logging & Test Score additions
-│   │   ├── studyMaterials.js # Multer multipart upload processing & syllabus updates
-│   │   └── fees.js           # Tuition metrics aggregator & Mock Webhook gateway endpoint
-│   ├── services/
-│   │   └── cron.js           # node-cron background fee nags & low-attendance warnings
-│   ├── uploads/              # Local disk storage folder for handouts
-│   ├── server.js             # Express application root entry point
-│   ├── .env                  # Configuration variables
-│   └── package.json          # Server-side packages
-├── frontend/
+├── backend/                     # Node.js (ESM) + Express 4 + MongoDB/Mongoose + Socket.IO
+│   ├── config/                  # db.js, cloudinary.js, socket.js (JWT auth, Chat, WebRTC signaling)
+│   ├── middleware/              # auth.js (JWT + tokenVersion + Active status RBAC), error.js
+│   ├── models/                  # 14 Mongoose schemas:
+│   │                            #   User, Student, ClassLevel, Subject, Attendance, FeeLedger,
+│   │                            #   StudyMaterial, SpecialBatch, ChatMessage, Timetable,
+│   │                            #   SystemSetting, BiometricDevice, FingerprintTemplate, GateEntryLog
+│   ├── routes/                  # 11 REST routers:
+│   │                            #   auth, students, classes, subjects, studyMaterials, fees,
+│   │                            #   timetable, automations, specialBatches, biometric, system
+│   ├── services/                # attendanceSync, biometricRealtimeSync (Atlas Change Streams),
+│   │                            #   cloudStorage, cron (IST alerts), gateNotifier, mailService
+│   ├── utils/                   # html.js (XSS escaping), fileValidation.js (magic-byte checks)
+│   └── server.js                # Entrypoint, rate limiters, security headers, chat upload/history
+├── frontend/                    # React 18 + Vite 5 + Tailwind CSS 3 + Recharts + Socket.IO Client
 │   ├── src/
-│   │   ├── components/
-│   │   │   └── Sidebar.jsx   # Premium sidebar navigation layout (responsive)
-│   │   ├── context/
-│   │   │   └── AuthContext.jsx # Global auth providers (Axios authorization header intercept)
-│   │   ├── pages/
-│   │   │   ├── Login.jsx     # Dark glassmorphism signing menu
-│   │   │   ├── Register.jsx  # Student-linking registration screen
-│   │   │   ├── Dashboard.jsx # Analytical dashboards (charts, alerts, progress widgets)
-│   │   │   ├── ClassGrid.jsx # Class-level isolated dashboards (attendance matrices, test marks)
-│   │   │   ├── FeeLedgerPanel.jsx # Tri-state rolling grids & mock stripe webhook gateway
-│   │   │   ├── LmsDownload.jsx  # Curriculum handout downloads & publishing boards
-│   │   │   ├── ClassChat.jsx  # WebSocket group chats with scroll managers
-│   │   │   └── AutomationsPanel.jsx # SuperAdmin progression auditing & timetables
-│   │   ├── App.jsx           # Routing trees, dark styling grids, and protection checks
-│   │   ├── index.css         # Styling custom overlays (glassmorphism details)
-│   │   └── main.jsx          # React app mounter
-│   ├── index.html            # Web entry and font tags
-│   ├── vite.config.js        # Vite port configurations and endpoint proxies
-│   ├── tailwind.config.js    # Customized dark palette configurations
-│   ├── postcss.config.js     # PostCSS configurations
-│   └── package.json          # Client-side packages
-├── package.json              # Workspace entry point managing concurrent execution
-└── README.md                 # System operational instructions
+│   │   ├── components/          # Sidebar, ClassTimetable, Preloader, Logo, Footer, PageTitleUpdater
+│   │   ├── config/              # socket.js, theme.js (6 dynamic accent themes), appVersion.js
+│   │   ├── context/             # AuthContext, CallContext (WebRTC mesh audio + notifications)
+│   │   ├── pages/               # Route-split pages: Dashboard, ClassGrid, FeeLedgerPanel,
+│   │   │                        #   LmsDownload, ClassChat, BiometricGatePanel, SpecialBatchesPanel,
+│   │   │                        #   TimetablePage, AutomationsPanel, Login, Register
+│   │   └── utils/               # istDate.js, url.js (cross-origin asset & protocol sanitization)
+│   └── vercel.json              # Vercel SPA rewrites & APK MIME headers
+├── android/                     # Kotlin Android Hybrid App (WebView + Native Sync Service)
+│   └── app/src/main/java/com/edustride/app/
+│       ├── MainActivity.kt      # Origin-locked WebView, WebRTC audio, JS bridge, MediaStore downloads
+│       ├── BackgroundSocketService.kt # Foreground Socket.IO listener for alerts & incoming calls
+│       └── SecureTokenStore.kt  # AndroidKeyStore AES-256-GCM encrypted JWT storage
+└── firmware/                    # ESP32-CP2102 + R307S + SSD1306 OLED + Motorized Tray Actuator
+    └── edustride_esp32_gate/
+        ├── edustride_esp32_gate.ino # Dual-core FreeRTOS, 6-wire touch wake, LittleFS offline queue, OTA
+        ├── config.example.h     # Hardware pinout, TLS, OTA, and server failover template
+        ├── WIRING_AND_SETUP.md  # Full wiring, power rail, and servo calibration guide
+        └── flash.ps1            # USB / Wi-Fi OTA flashing helper
 ```
 
 ---
 
-## 🛠️ API Routing & System Blueprints
+## Key Platform Capabilities
 
-### 1. Authentication Router (`/api/auth`)
-*   `POST /api/auth/register`: Creates new user account. If registering as a Student, automatically validates and binds the user record to a pre-existing `Student` profile matching the selected `class_level` and `roll_number`.
-*   `POST /api/auth/login`: Signs and returns an HTTP Bearer JWT token alongside user details.
-*   `GET /api/auth/me`: Decodes JWT tokens and returns current user details with fully populated student profiles.
-
-### 2. Student Management Router (`/api/students`)
-*   `GET /api/students`: Lists class rosters (paginated). Supports live query strings, searches, and fee-status filters.
-*   `POST /api/students`: Registers new student profiles (auto-creates a blank 12-month payment ledger). (Admin/Teacher only)
-*   `GET /api/students/:id`: Retrieves comprehensive profile details, including attendance history and exam progress.
-*   `PUT /api/students/:id`: Updates student details. (Admin/Teacher only)
-*   `DELETE /api/students/:id`: Removes student profile and associated ledgers. (Admin/Teacher only)
-*   `POST /api/students/attendance/bulk`: Commits daily class sheets (increments total/attended calendars). (Admin/Teacher only)
-*   `POST /api/students/:id/test-scores`: Appends subject exam scores (grades, totals, dates). (Admin/Teacher only)
-
-### 3. Tuition Ledger & Gateway Webhooks (`/api/fees`)
-*   `GET /api/fees/stats`: Aggregates Expected Revenue, Collected Revenue, and Outstanding Balances. (SuperAdmin only)
-*   `GET /api/fees/ledger/:student_id`: Retrieves rolling monthly records for a specific student.
-*   `PUT /api/fees/manual`: Manually marks payments (updates receipt IDs, payment methods, and timestamps). (Admin/Teacher only)
-*   `POST /api/fees/webhook`: Simulates successful external credit-card processors. Overrides monthly indicators to "Paid" on successful payload delivery.
-
-### 4. LMS Handouts Center (`/api/study-materials`)
-*   `GET /api/study-materials`: Retrieves handouts. Automatically restricts queries to the student's class if a Student role request.
-*   `POST /api/study-materials/upload`: Receives file attachments via Multer. (Admin/Teacher only)
-*   `PUT /api/study-materials/:id`: Modifies delivery pipeline stages ('Drafting', 'Notes Distributed', 'Assignment Assigned', 'Revised'). (Admin/Teacher only)
-*   `DELETE /api/study-materials/:id`: Removes files from server and database records. (Admin/Teacher only)
-
-### 5. WebSocket Chats (`Socket.io`)
-*   `join_room`: Links connections to Class rooms ('VII', 'VIII', 'IX', 'X') based on grade.
-*   `send_message`: Processes incoming messages, archives to MongoDB `ChatMessage` schema, and broadcasts updates instantly to room members.
+- **Role-Based Access Control (`SuperAdmin`, `Teacher`, `Student`)**: Single-`SuperAdmin` database constraint, `tokenVersion` immediate session revocation (`POST /api/auth/logout` & password resets), and inactive/graduated student blocking across REST and Socket.IO.
+- **Student Lifecycle & Merit Ranking (`/api/students`)**: Auto-recalculated merit roll numbers (`80% exam + 20% attendance`), timetable-integrated multi-session attendance sheets, school & tuition exam ledgers, and idempotent session promotion/archiving.
+- **Tuition Ledger & Payment Webhooks (`/api/fees`)**: Rolling 12-month fee matrix (`Paid` / `Unpaid` / `Partial/Pending` / `Free Tier`), HMAC-SHA256 webhook verification with timestamp replay window, and atomic per-transaction receipt deduplication.
+- **LMS Handouts & Special Batches (`/api/study-materials`, `/api/special-batches`)**: Magic-byte validated file uploads (Cloudinary + local fallback), curriculum delivery stages, dedicated coaching cohorts with merit leaderboards, schedules, and isolated batch chat rooms.
+- **Real-Time Class/Batch Chat & WebRTC Audio (`/api/chats`, Socket.IO)**: Multi-room messaging with multipart attachment/voice-note uploads, reactions, replies, stealth staff presence, and WebRTC mesh voice calling (configurable STUN/TURN via `VITE_TURN_*`).
+- **IoT Biometric Gate & Motorized Tray (`/api/biometric`)**: Remote multi-finger R307S enrollment wizard, 1000-slot sensor drift sync, ENTRY/EXIT pairing with auto-attendance and parent email/WhatsApp/SMS alerts, LittleFS-persisted offline scan replay, and dual-server cloud/local failover with MongoDB Change Streams.
+- **Automated IST Cron Jobs (`services/cron.js`)**: Monthly tuition reminders (5th at 08:00 IST) and weekly `<75%` attendance alerts (Sunday at 09:00 IST).
 
 ---
 
-## ⚡ Background Automation Daemons (`node-cron`)
+## Local Development
 
-1.  **Tuition Fee Nagging (Monthly - 5th at 08:00 AM)**:
-    Scans the ledger collection. Identifies active students flagged as 'Unpaid' for the current month and fires automated payment reminders via Nodemailer.
-2.  **Low Attendance Scanner (Weekly - Sunday at 09:00 AM)**:
-    Checks running monthly attendance rates. Transmits warning notices if a student's rate falls below 75%.
+### Prerequisites
+- Node.js `v18+` and `npm`
+- MongoDB (local `mongodb://localhost:27017` or MongoDB Atlas replica set)
 
----
+### Setup & Run
+1. Copy `backend/.env.example` to `backend/.env` and set `MONGO_URI` and a strong `JWT_SECRET` (16+ characters).
+2. Install dependencies across root, backend, and frontend:
+   ```bash
+   npm run install-all
+   ```
+3. Start backend (`:5000`) and frontend (`:3000`) concurrently:
+   ```bash
+   npm run dev
+   ```
 
-## 🚀 Getting Started
-
-### 📋 Prerequisites
-*   Node.js (v18+)
-*   npm
-*   MongoDB Instance (running locally at `mongodb://localhost:27017` or cloud URI)
-
-### 💻 Installation & Startup
-
-1.  **Clone / Navigate** to the workspace:
-    ```bash
-    cd EduStride
-    ```
-
-2.  **Install All Dependencies** (root, backend, and frontend concurrently):
-    ```bash
-    npm run install-all
-    ```
-
-3.  **Run in Development Mode**:
-    ```bash
-    npm run dev
-    ```
-    *   **Backend Server**: Starts at `http://localhost:5000`
-    *   **Vite React Client**: Opens at `http://localhost:3000` (with proxy handlers routed to backend)
+For production deployment (Render + Vercel + custom domain), see [DEPLOYMENT.md](DEPLOYMENT.md).
+For ESP32 hardware wiring and flashing, see [firmware/edustride_esp32_gate/WIRING_AND_SETUP.md](firmware/edustride_esp32_gate/WIRING_AND_SETUP.md).

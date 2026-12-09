@@ -1,4 +1,5 @@
 import express from 'express';
+import crypto from 'crypto';
 import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
@@ -8,6 +9,7 @@ import Student from '../models/Student.js';
 import { protect, authorize } from '../middleware/auth.js';
 import { uploadToCloud, deleteFromCloud } from '../services/cloudStorage.js';
 import { getIO } from '../config/socket.js';
+import { verifyFileMagicBytes } from '../utils/fileValidation.js';
 
 const router = express.Router();
 
@@ -36,8 +38,8 @@ const storage = multer.diskStorage({
     cb(null, uploadDir);
   },
   filename: (req, file, cb) => {
-    const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1e9);
-    cb(null, file.fieldname + '-' + uniqueSuffix + path.extname(file.originalname));
+    const ext = path.extname(file.originalname).toLowerCase();
+    cb(null, `${file.fieldname}-${crypto.randomUUID()}${ext}`);
   }
 });
 
@@ -81,7 +83,7 @@ router.get('/', protect, async (req, res, next) => {
       } else {
         return res.json({ success: true, data: [] });
       }
-    } else if (typeof class_level === 'string' && class_level.trim() && class_level !== 'All') {
+    } else if (typeof class_level === 'string' && class_level.trim() && class_level.trim().toUpperCase() !== 'ALL') {
       query.class_level = class_level.trim().toUpperCase();
     }
 
@@ -105,6 +107,11 @@ router.post('/upload', protect, authorize('SuperAdmin', 'Teacher'), upload.singl
     if (!req.file) {
       res.status(400);
       throw new Error('Please upload a file');
+    }
+
+    if (!verifyFileMagicBytes(req.file.path, req.file.originalname)) {
+      res.status(400);
+      throw new Error('Uploaded file content does not match its declared file type');
     }
 
     const { class_level, subject, chapter_name, status } = req.body || {};

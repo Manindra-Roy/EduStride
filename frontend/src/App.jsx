@@ -1,28 +1,36 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, lazy, Suspense } from 'react';
 import { BrowserRouter as Router, Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { CallProvider } from './context/CallContext';
+import { ThemeProvider } from './context/ThemeContext';
 import Sidebar from './components/Sidebar';
 import Preloader from './components/Preloader';
 import Logo from './components/Logo';
 import Footer from './components/Footer';
 import PageTitleUpdater from './components/PageTitleUpdater';
+import ThemeToggle from './components/ThemeToggle';
 import { Menu, X } from 'lucide-react';
 import { applyThemeAccent, getSavedThemeAccent } from './config/theme';
 import axios from 'axios';
 
-// Pages
-import Login from './pages/Login';
-import Register from './pages/Register';
-import Dashboard from './pages/Dashboard';
-import ClassGrid from './pages/ClassGrid';
-import FeeLedgerPanel from './pages/FeeLedgerPanel';
-import LmsDownload from './pages/LmsDownload';
-import ClassChat from './pages/ClassChat';
-import AutomationsPanel from './pages/AutomationsPanel';
-import TimetablePage from './pages/TimetablePage';
-import SpecialBatchesPanel from './pages/SpecialBatchesPanel';
-import BiometricGatePanel from './pages/BiometricGatePanel';
+// Route-level code splitting for faster initial bundle load
+const Login = lazy(() => import('./pages/Login'));
+const Register = lazy(() => import('./pages/Register'));
+const Dashboard = lazy(() => import('./pages/Dashboard'));
+const ClassGrid = lazy(() => import('./pages/ClassGrid'));
+const FeeLedgerPanel = lazy(() => import('./pages/FeeLedgerPanel'));
+const LmsDownload = lazy(() => import('./pages/LmsDownload'));
+const ClassChat = lazy(() => import('./pages/ClassChat'));
+const AutomationsPanel = lazy(() => import('./pages/AutomationsPanel'));
+const TimetablePage = lazy(() => import('./pages/TimetablePage'));
+const SpecialBatchesPanel = lazy(() => import('./pages/SpecialBatchesPanel'));
+const BiometricGatePanel = lazy(() => import('./pages/BiometricGatePanel'));
+
+const RouteLoader = () => (
+  <div className="flex-1 flex items-center justify-center min-h-[240px]">
+    <div className="w-8 h-8 rounded-full border-2 border-primary-500/30 border-t-primary-500 animate-spin" />
+  </div>
+);
 
 class ErrorBoundary extends React.Component {
   constructor(props) {
@@ -33,7 +41,9 @@ class ErrorBoundary extends React.Component {
   static getDerivedStateFromError(error) {
     return {
       hasError: true,
-      errorMessage: error?.message || 'An unexpected rendering error occurred.'
+      errorMessage: import.meta.env.DEV
+        ? (error?.message || 'An unexpected rendering error occurred.')
+        : 'An unexpected error occurred while rendering this page. Please reload the portal.'
     };
   }
 
@@ -44,7 +54,7 @@ class ErrorBoundary extends React.Component {
   render() {
     if (this.state.hasError) {
       return (
-        <div className="min-h-[100dvh] flex items-center justify-center bg-[#07080a] text-slate-100 p-6">
+        <div className="min-h-[100dvh] flex items-center justify-center bg-dark-950 text-slate-100 p-6">
           <div className="glass-panel max-w-md w-full p-6 rounded-2xl border border-rose-500/30 text-center space-y-4 shadow-2xl">
             <div className="w-12 h-12 rounded-2xl bg-rose-500/15 border border-rose-500/30 text-rose-400 flex items-center justify-center mx-auto text-xl font-bold">
               !
@@ -135,7 +145,7 @@ const Layout = () => {
   return (
     <div 
       style={{ height: isChatPage ? viewportHeight : undefined }}
-      className={`w-full flex flex-col lg:flex-row bg-[#07080a] text-slate-100 relative bg-grid-pattern ${
+      className={`w-full flex flex-col lg:flex-row bg-dark-950 text-slate-100 relative bg-grid-pattern transition-colors duration-200 ${
         isChatPage ? 'h-[100dvh] overflow-hidden' : 'min-h-[100dvh] lg:h-[100dvh] lg:overflow-hidden'
       }`}
     >
@@ -164,13 +174,17 @@ const Layout = () => {
               </div>
             </div>
             
-            <button 
-              onClick={() => setSidebarOpen(!sidebarOpen)}
-              className="p-2 rounded-lg bg-dark-950 border border-dark-800/80 text-slate-350 hover:text-white transition-colors"
-              aria-label={sidebarOpen ? "Close menu" : "Open menu"}
-            >
-              {sidebarOpen ? <X size={18} /> : <Menu size={18} />}
-            </button>
+            <div className="flex items-center gap-2">
+              <ThemeToggle variant="icon" />
+              <button 
+                type="button"
+                onClick={() => setSidebarOpen(!sidebarOpen)}
+                className="p-2 rounded-lg bg-dark-950 border border-dark-800/80 text-slate-350 hover:text-white transition-colors"
+                aria-label={sidebarOpen ? "Close menu" : "Open menu"}
+              >
+                {sidebarOpen ? <X size={18} /> : <Menu size={18} />}
+              </button>
+            </div>
           </header>
         )}
 
@@ -188,35 +202,37 @@ const Layout = () => {
               ? 'max-w-7xl h-full pb-0' 
               : 'max-w-7xl pb-8 sm:pb-12'
           }`}>
-            <Routes>
-              <Route path="/" element={<Dashboard />} />
-              <Route path="/special-batches" element={
-                <ProtectedRoute allowedRoles={['SuperAdmin', 'Teacher']}>
-                  <SpecialBatchesPanel />
-                </ProtectedRoute>
-              } />
-              <Route path="/timetable" element={
-                <ProtectedRoute allowedRoles={['SuperAdmin', 'Teacher']}>
-                  <TimetablePage />
-                </ProtectedRoute>
-              } />
-              <Route path="/class/:class_level" element={<ClassGrid />} />
-              <Route path="/fees" element={<FeeLedgerPanel />} />
-              <Route path="/lms" element={<LmsDownload />} />
-              <Route path="/biometric-gate" element={<BiometricGatePanel />} />
-              <Route path="/chats" element={<ClassChat setAppSidebarOpen={setSidebarOpen} />} />
-              <Route path="/register" element={
-                <ProtectedRoute allowedRoles={['SuperAdmin', 'Teacher']}>
-                  <Register />
-                </ProtectedRoute>
-              } />
-              <Route path="/automations" element={
-                <ProtectedRoute allowedRoles={['SuperAdmin']}>
-                  <AutomationsPanel />
-                </ProtectedRoute>
-              } />
-              <Route path="*" element={<Navigate to="/" replace />} />
-            </Routes>
+            <Suspense fallback={<RouteLoader />}>
+              <Routes>
+                <Route path="/" element={<Dashboard />} />
+                <Route path="/special-batches" element={
+                  <ProtectedRoute allowedRoles={['SuperAdmin', 'Teacher']}>
+                    <SpecialBatchesPanel />
+                  </ProtectedRoute>
+                } />
+                <Route path="/timetable" element={
+                  <ProtectedRoute allowedRoles={['SuperAdmin', 'Teacher']}>
+                    <TimetablePage />
+                  </ProtectedRoute>
+                } />
+                <Route path="/class/:class_level" element={<ClassGrid />} />
+                <Route path="/fees" element={<FeeLedgerPanel />} />
+                <Route path="/lms" element={<LmsDownload />} />
+                <Route path="/biometric-gate" element={<BiometricGatePanel />} />
+                <Route path="/chats" element={<ClassChat setAppSidebarOpen={setSidebarOpen} />} />
+                <Route path="/register" element={
+                  <ProtectedRoute allowedRoles={['SuperAdmin', 'Teacher']}>
+                    <Register />
+                  </ProtectedRoute>
+                } />
+                <Route path="/automations" element={
+                  <ProtectedRoute allowedRoles={['SuperAdmin']}>
+                    <AutomationsPanel />
+                  </ProtectedRoute>
+                } />
+                <Route path="*" element={<Navigate to="/" replace />} />
+              </Routes>
+            </Suspense>
             {!isChatPage && <Footer />}
           </div>
         </main>
@@ -229,10 +245,16 @@ const AppContent = () => {
   const { user, token, loading } = useAuth();
   const [showPreloader, setShowPreloader] = useState(true);
 
+  // Apply saved theme immediately on mount to eliminate initial accent flash
+  useEffect(() => {
+    const saved = getSavedThemeAccent();
+    if (saved) applyThemeAccent(saved);
+  }, []);
+
   useEffect(() => {
     const applyActiveTheme = async () => {
-      let activeColor = 'indigo'; // hard fallback
-      
+      let activeColor = getSavedThemeAccent() || 'indigo';
+
       try {
         const sysResponse = await axios.get('/api/system/theme');
         if (sysResponse.data.success) {
@@ -245,11 +267,9 @@ const AppContent = () => {
       if (user) {
         if (user.theme_color) {
           activeColor = user.theme_color;
-        } else {
-          // User inherits the system default theme (stored in activeColor)
         }
       } else {
-        const localColor = localStorage.getItem('edustride_theme_color');
+        const localColor = getSavedThemeAccent();
         if (localColor) {
           activeColor = localColor;
         }
@@ -268,7 +288,7 @@ const AppContent = () => {
     return () => {
       window.removeEventListener('systemThemeUpdated', handleSystemThemeUpdate);
     };
-  }, [user]);
+  }, [user?.id, user?.theme_color]);
 
   return (
     <>
@@ -278,17 +298,19 @@ const AppContent = () => {
       <Router future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
         <PageTitleUpdater />
         <CallProvider>
-          <Routes>
-            <Route path="/login" element={<Login />} />
-            {!loading && !user && !token ? (
-              <Route path="/register" element={<Register />} />
-            ) : null}
-            <Route path="*" element={
-              <ProtectedRoute>
-                <Layout />
-              </ProtectedRoute>
-            } />
-          </Routes>
+          <Suspense fallback={<RouteLoader />}>
+            <Routes>
+              <Route path="/login" element={<Login />} />
+              {!loading && !user && !token ? (
+                <Route path="/register" element={<Register />} />
+              ) : null}
+              <Route path="*" element={
+                <ProtectedRoute>
+                  <Layout />
+                </ProtectedRoute>
+              } />
+            </Routes>
+          </Suspense>
         </CallProvider>
       </Router>
     </>
@@ -298,9 +320,11 @@ const AppContent = () => {
 function App() {
   return (
     <ErrorBoundary>
-      <AuthProvider>
-        <AppContent />
-      </AuthProvider>
+      <ThemeProvider>
+        <AuthProvider>
+          <AppContent />
+        </AuthProvider>
+      </ThemeProvider>
     </ErrorBoundary>
   );
 }

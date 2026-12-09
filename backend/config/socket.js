@@ -1,8 +1,10 @@
 import { Server } from 'socket.io';
 import jwt from 'jsonwebtoken';
 import ChatMessage from '../models/ChatMessage.js';
+import ClassLevel from '../models/ClassLevel.js';
 import User from '../models/User.js';
 import SpecialBatch from '../models/SpecialBatch.js';
+import { isValidChatAttachmentContent } from '../utils/fileValidation.js';
 
 const activeCalls = new Map(); // normalizedRoom -> callDetails
 const callParticipants = new Map(); // normalizedRoom -> Map<socketId, { socketId, name, role, userId }>
@@ -10,6 +12,17 @@ const roomMembers = new Map(); // normalizedRoom -> Map<socketId, { sender_id, s
 let ioInstance = null;
 
 export const getIO = () => ioInstance;
+
+export const closeSocket = async () => {
+  if (!ioInstance) return;
+  try {
+    await new Promise((resolve) => ioInstance.close(() => resolve()));
+  } catch (err) {
+    console.error('[Socket Close Error]:', err.message);
+  } finally {
+    ioInstance = null;
+  }
+};
 
 export const disconnectUserSockets = (userId) => {
   try {
@@ -65,7 +78,9 @@ const getSocketSender = (user) => ({
 export const initSocket = (server) => {
   const allowedOrigins = process.env.CORS_ORIGINS
     ? process.env.CORS_ORIGINS.split(',').map(o => o.trim()).filter(Boolean)
-    : '*';
+    : (process.env.NODE_ENV === 'production'
+      ? ['https://edustride.in', 'https://www.edustride.in']
+      : '*');
 
   const io = new Server(server, {
     maxHttpBufferSize: 8 * 1024 * 1024, // 8 MB for chat/attachment payloads
@@ -90,12 +105,15 @@ export const initSocket = (server) => {
       }
 
       const decoded = jwt.verify(String(token), process.env.JWT_SECRET);
-      const user = await User.findById(decoded.id).select('-password').populate('studentProfile', 'class_level name');
+      const user = await User.findById(decoded.id).select('-password').populate('studentProfile', 'class_level name status');
       if (!user) {
         return next(new Error('User not found'));
       }
       if ((decoded.tv ?? 0) !== (user.tokenVersion || 0)) {
         return next(new Error('Session invalidated'));
+      }
+      if (user.role === 'Student' && user.studentProfile && user.studentProfile.status !== 'Active') {
+        return next(new Error('Student account is inactive or graduated'));
       }
 
       socket.user = user;
@@ -110,7 +128,21 @@ export const initSocket = (server) => {
     const room = normalizeRoom(rawRoom);
     if (!room) return false;
 
-    if (isStaffUser(user)) return true;
+    // Never allow any client (including staff) to manually join internal AUTH_USER_* rooms
+    if (room.startsWith('AUTH_USER_')) return false;
+
+    if (isStaffUser(user)) {
+      if (room === 'ALL' || room === 'GATE_MONITOR') return true;
+      if (room.startsWith('USER_')) {
+        return /^[0-9a-fA-F]{24}$/.test(room.slice(5));
+      }
+      if (room.startsWith('BATCH_')) {
+        const batchId = room.slice(6);
+        if (!/^[0-9a-fA-F]{24}$/.test(batchId)) return false;
+        return Boolean(await SpecialBatch.exists({ _id: batchId }));
+      }
+      return Boolean(await ClassLevel.exists({ name: room }));
+    }
 
     // Restricted staff-only rooms
     if (room === 'GATE_MONITOR') return false;
@@ -168,18 +200,32 @@ export const initSocket = (server) => {
     }
   };
 
-  const removeSocketFromCall = (room, socketId) => {
+  const removeSocketFromCall = (room, socketId, { immediateHostEnd = false } = {}) => {
     const participants = callParticipants.get(room);
-    if (!participants || !participants.has(socketId)) return;
-    participants.delete(socketId);
-    for (const peer of participants.values()) {
-      io.to(peer.socketId).emit('call_peer_left', {
-        class_level: room,
-        socketId
-      });
+    if (participants && participants.has(socketId)) {
+      participants.delete(socketId);
+      for (const peer of participants.values()) {
+        io.to(peer.socketId).emit('call_peer_left', {
+          class_level: room,
+          socketId
+        });
+      }
+      if (participants.size === 0) {
+        callParticipants.delete(room);
+      }
     }
-    if (participants.size === 0) {
+
+    const currentCall = activeCalls.get(room);
+    if (!currentCall) return;
+
+    const remaining = callParticipants.get(room);
+    const isEmpty = !remaining || remaining.size === 0;
+    const isHostLeaving = immediateHostEnd && currentCall.hostSocketId === socketId;
+
+    if (isHostLeaving || (immediateHostEnd && isEmpty)) {
+      activeCalls.delete(room);
       callParticipants.delete(room);
+      io.to(room).emit('call_ended', { class_level: room });
     }
   };
 
@@ -192,6 +238,7 @@ export const initSocket = (server) => {
     // Listen for join_room (with strict RBAC authorization)
     socket.on('join_room', async (class_level) => {
       try {
+        if (!allowSocketEvent(socket, 'join_room', 60, 10000)) return;
         const room = normalizeRoom(class_level);
         if (!room) return;
 
@@ -218,6 +265,7 @@ export const initSocket = (server) => {
     // Listen for chat presence room joining
     socket.on('join_room_chat', async (data) => {
       try {
+        if (!allowSocketEvent(socket, 'join_room_chat', 40, 10000)) return;
         const { class_level, is_hidden } = data || {};
         const room = normalizeRoom(class_level);
         if (!room || !(await canJoinRoom(socket.user, room))) {
@@ -286,6 +334,7 @@ export const initSocket = (server) => {
     // Listen for typing indicators
     socket.on('typing_status', async (data) => {
       try {
+        if (!allowSocketEvent(socket, 'typing', 40, 10000)) return;
         const { class_level, is_typing } = data || {};
         const room = normalizeRoom(class_level);
         if (!room || !(await canJoinRoom(socket.user, room))) return;
@@ -376,6 +425,9 @@ export const initSocket = (server) => {
           try {
             const parsed = JSON.parse(message_text);
             if (parsed && parsed.isAttachment === true && typeof parsed.content === 'string') {
+              if (!isValidChatAttachmentContent(parsed.content)) {
+                return;
+              }
               isAttachmentPayload = true;
             }
           } catch (_) {
@@ -423,6 +475,7 @@ export const initSocket = (server) => {
     // Listen for delete_message
     socket.on('delete_message', async (data) => {
       try {
+        if (!allowSocketEvent(socket, 'delete_message', 30, 10000)) return;
         const { message_id, class_level } = data || {};
         const room = normalizeRoom(class_level);
         if (!message_id || !room || !(await canJoinRoom(socket.user, room))) return;
@@ -455,9 +508,10 @@ export const initSocket = (server) => {
     socket.on('start_call', async (data) => {
       try {
         if (!isStaffUser(socket.user)) return;
+        if (!allowSocketEvent(socket, 'call_ctrl', 15, 10000)) return;
         const { class_level } = data || {};
         const room = normalizeRoom(class_level);
-        if (!room || !(await canJoinRoom(socket.user, room))) return;
+        if (!room || room === 'GATE_MONITOR' || room.startsWith('USER_') || !(await canJoinRoom(socket.user, room))) return;
 
         const sender = getSocketSender(socket.user);
         const callData = {
@@ -490,6 +544,7 @@ export const initSocket = (server) => {
     // Join an active voice call
     socket.on('join_call', async (data) => {
       try {
+        if (!allowSocketEvent(socket, 'call_ctrl', 20, 10000)) return;
         const { class_level } = data || {};
         const room = normalizeRoom(class_level);
         if (!room || !(await canJoinRoom(socket.user, room))) return;
@@ -535,7 +590,7 @@ export const initSocket = (server) => {
         const { class_level } = data || {};
         const room = normalizeRoom(class_level);
         if (!room) return;
-        removeSocketFromCall(room, socket.id);
+        removeSocketFromCall(room, socket.id, { immediateHostEnd: true });
       } catch (error) {
         console.error('Socket error in leave_call:', error.message);
       }
@@ -544,6 +599,7 @@ export const initSocket = (server) => {
     // Forward WebRTC SDP offer
     socket.on('webrtc_offer', (data) => {
       try {
+        if (!allowSocketEvent(socket, 'webrtc_signal', 60, 10000)) return;
         const { class_level, targetSocketId, offer } = data || {};
         const room = normalizeRoom(class_level);
         if (!room || !targetSocketId || !offer) return;
@@ -567,6 +623,7 @@ export const initSocket = (server) => {
     // Forward WebRTC SDP answer
     socket.on('webrtc_answer', (data) => {
       try {
+        if (!allowSocketEvent(socket, 'webrtc_signal', 60, 10000)) return;
         const { class_level, targetSocketId, answer } = data || {};
         const room = normalizeRoom(class_level);
         if (!room || !targetSocketId || !answer) return;
@@ -590,6 +647,7 @@ export const initSocket = (server) => {
     // Forward WebRTC ICE candidate
     socket.on('webrtc_ice_candidate', (data) => {
       try {
+        if (!allowSocketEvent(socket, 'webrtc_ice', 200, 10000)) return;
         const { class_level, targetSocketId, candidate } = data || {};
         const room = normalizeRoom(class_level);
         if (!room || !targetSocketId || !candidate) return;

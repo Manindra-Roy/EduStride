@@ -121,3 +121,35 @@ export const applyThemeAccent = (colorKey) => {
 export const getSavedThemeAccent = () => {
   return localStorage.getItem('edustride_theme_color') || 'indigo';
 };
+
+export const THEME_MODE_KEY = 'edustride_theme_mode';
+
+export const getSavedThemeMode = () => {
+  try {
+    const saved = localStorage.getItem(THEME_MODE_KEY);
+    if (saved === 'light' || saved === 'dark') return saved;
+  } catch {
+    // ignore storage errors
+  }
+  return 'dark';
+};
+
+export const applyThemeMode = (mode) => {
+  const resolved = mode === 'light' ? 'light' : 'dark';
+  const root = document.documentElement;
+  if (resolved === 'light') {
+    root.classList.add('light');
+    root.classList.remove('dark');
+    root.dataset.theme = 'light';
+  } else {
+    root.classList.add('dark');
+    root.classList.remove('light');
+    root.dataset.theme = 'dark';
+  }
+  try {
+    localStorage.setItem(THEME_MODE_KEY, resolved);
+  } catch {
+    // ignore
+  }
+  return resolved;
+};

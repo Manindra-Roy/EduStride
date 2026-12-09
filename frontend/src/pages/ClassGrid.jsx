@@ -2,8 +2,10 @@ import React, { useEffect, useState, useMemo, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
+import { useTheme } from '../context/ThemeContext';
 import { socket } from '../config/socket';
 import { getTodayIST, getCurrentMonthIST } from '../utils/istDate';
+import { useEscapeKey } from '../utils/useEscapeKey';
 import { 
   Plus, 
   Search, 
@@ -35,6 +37,7 @@ import {
 const ClassGrid = () => {
   const { class_level } = useParams();
   const { user } = useAuth();
+  const { isLight } = useTheme();
   const navigate = useNavigate();
 
   useEffect(() => {
@@ -98,6 +101,16 @@ const ClassGrid = () => {
 
   // Subject Management State
   const [showSubjectModal, setShowSubjectModal] = useState(false);
+  useEscapeKey(
+    Boolean(showAddModal || showEditModal || showTestModal || showAttendanceModal || showSubjectModal),
+    () => {
+      if (showAddModal) setShowAddModal(false);
+      if (showEditModal) setShowEditModal(false);
+      if (showTestModal) setShowTestModal(false);
+      if (showAttendanceModal) setShowAttendanceModal(false);
+      if (showSubjectModal) setShowSubjectModal(false);
+    }
+  );
   const [newSubjectName, setNewSubjectName] = useState('');
   const [newSubjectChapters, setNewSubjectChapters] = useState('4');
   const [subjectError, setSubjectError] = useState('');
@@ -901,10 +914,10 @@ const ClassGrid = () => {
                         <div className="h-48 bg-dark-900/30 rounded-xl border border-dark-850 p-2">
                           <ResponsiveContainer width="100%" height="100%">
                             <LineChart data={performanceChartData}>
-                              <CartesianGrid strokeDasharray="3 3" stroke="#2e3155" />
-                              <XAxis dataKey="name" fontSize={8} stroke="#64748b" />
-                              <YAxis domain={[0, 100]} fontSize={8} stroke="#64748b" />
-                              <Tooltip contentStyle={{ fontSize: '10px', backgroundColor: '#1b1c31', borderRadius: '8px' }} />
+                              <CartesianGrid strokeDasharray="3 3" stroke={isLight ? '#cbd5e1' : '#2e3155'} />
+                              <XAxis dataKey="name" fontSize={8} stroke={isLight ? '#475569' : '#64748b'} />
+                              <YAxis domain={[0, 100]} fontSize={8} stroke={isLight ? '#475569' : '#64748b'} />
+                              <Tooltip contentStyle={isLight ? { fontSize: '10px', backgroundColor: '#ffffff', borderColor: '#cbd5e1', color: '#0f172a', borderRadius: '8px', boxShadow: '0 8px 20px rgba(15,23,42,0.1)' } : { fontSize: '10px', backgroundColor: '#1b1c31', borderRadius: '8px' }} />
                               <Line type="monotone" dataKey="percentage" stroke={performanceTab === 'tuition' ? '#10b981' : '#6366f1'} strokeWidth={2} dot={{ r: 3 }} />
                             </LineChart>
                           </ResponsiveContainer>
@@ -1515,10 +1528,10 @@ const ClassGrid = () => {
                   <div className="h-40 bg-dark-900/30 rounded-xl border border-dark-850 p-2">
                     <ResponsiveContainer width="100%" height="100%">
                       <LineChart data={performanceChartData}>
-                        <CartesianGrid strokeDasharray="3 3" stroke="#2e3155" />
-                        <XAxis dataKey="name" fontSize={8} stroke="#64748b" />
-                        <YAxis domain={[0, 100]} fontSize={8} stroke="#64748b" />
-                        <Tooltip contentStyle={{ fontSize: '10px', backgroundColor: '#1b1c31', borderRadius: '8px' }} />
+                        <CartesianGrid strokeDasharray="3 3" stroke={isLight ? '#cbd5e1' : '#2e3155'} />
+                        <XAxis dataKey="name" fontSize={8} stroke={isLight ? '#475569' : '#64748b'} />
+                        <YAxis domain={[0, 100]} fontSize={8} stroke={isLight ? '#475569' : '#64748b'} />
+                        <Tooltip contentStyle={isLight ? { fontSize: '10px', backgroundColor: '#ffffff', borderColor: '#cbd5e1', color: '#0f172a', borderRadius: '8px', boxShadow: '0 8px 20px rgba(15,23,42,0.1)' } : { fontSize: '10px', backgroundColor: '#1b1c31', borderRadius: '8px' }} />
                         <Line type="monotone" dataKey="percentage" stroke={performanceTab === 'tuition' ? '#10b981' : '#6366f1'} strokeWidth={2} dot={{ r: 3 }} />
                       </LineChart>
                     </ResponsiveContainer>
@@ -1762,11 +1775,10 @@ const ClassGrid = () => {
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-400 mb-1.5">Emergency Contact</label>
+                  <label className="block text-xs font-semibold text-slate-400 mb-1.5">Emergency Contact (Optional)</label>
                   <input
                     type="text"
                     name="secondary_contact"
-                    required
                     value={studentForm.secondary_contact}
                     onChange={handleStudentFormChange}
                     className="w-full px-3.5 py-2.5 rounded-lg bg-dark-900 border border-dark-850 text-white text-xs outline-none focus:border-primary-500 font-mono"
@@ -2018,11 +2030,16 @@ const ClassGrid = () => {
                 <label className="block text-xs font-semibold text-slate-400 mb-1.5">Subject Category</label>
                 <select
                   name="subject"
+                  required
                   value={testForm.subject}
                   onChange={handleTestFormChange}
                   className="w-full px-3 py-2.5 rounded-lg bg-dark-900 border border-dark-850 text-white text-xs outline-none focus:border-primary-500"
                 >
-                  {subjects.map(s => <option key={s} value={s}>{s}</option>)}
+                  {subjects.length === 0 ? (
+                    <option value="">No subjects configured</option>
+                  ) : (
+                    subjects.map(s => <option key={s} value={s}>{s}</option>)
+                  )}
                 </select>
               </div>
 
@@ -2155,7 +2172,6 @@ const ClassGrid = () => {
                   {availableSessions.map((sessItem, index) => {
                     const sessName = typeof sessItem === 'string' ? sessItem : sessItem.session_name;
                     const isSelected = attendanceSession.toLowerCase() === sessName.toLowerCase();
-                    const isScheduled = typeof sessItem === 'object' && sessItem.is_scheduled;
                     const isLogged = typeof sessItem === 'object' && sessItem.is_logged;
 
                     return (

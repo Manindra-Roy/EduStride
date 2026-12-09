@@ -9,7 +9,7 @@ const errorHandler = (err, req, res, next) => {
   // Mongoose bad ObjectId / invalid cast value
   if (err.name === 'CastError') {
     if (err.path === '_id') {
-      error = new Error(`Resource not found with id of ${err.value}`);
+      error = new Error('Resource not found for the requested identifier.');
       res.status(404);
     } else {
       error = new Error(`Invalid value provided for field "${err.path || 'parameter'}".`);
@@ -56,9 +56,14 @@ const errorHandler = (err, req, res, next) => {
     console.warn(`[Client Error] ${statusCode} - ${error.message}`);
   }
 
+  const isProd = process.env.NODE_ENV === 'production';
+  const safeMessage = (statusCode >= 500 && isProd)
+    ? 'Internal Server Error'
+    : (error.message || 'Server Error');
+
   const responsePayload = {
     success: false,
-    message: error.message || 'Server Error'
+    message: safeMessage
   };
   if (process.env.NODE_ENV === 'development') {
     responsePayload.stack = err.stack;

@@ -128,5 +128,6 @@ const studentSchema = new mongoose.Schema({
 studentSchema.index({ class_level: 1, roll_number: 1 }, { unique: true });
 // Speeds up active-class roster queries (attendance sync & roll recalculation)
 studentSchema.index({ class_level: 1, status: 1 });
+studentSchema.index({ status: 1 });
 
 export default mongoose.model('Student', studentSchema);

@@ -26,7 +26,13 @@ const monthlyFeeSchema = new mongoose.Schema({
   transaction_method: {
     type: String,
     default: null
-  }
+  },
+  transactions: [{
+    receipt_id: { type: String, required: true },
+    amount: { type: Number, required: true },
+    payment_date: { type: Date, default: Date.now },
+    transaction_method: { type: String, default: 'Online Gateway' }
+  }]
 }, { _id: false });
 
 const feeLedgerSchema = new mongoose.Schema({
@@ -48,5 +54,7 @@ const feeLedgerSchema = new mongoose.Schema({
 
 feeLedgerSchema.index({ 'months.month_name': 1, 'months.status': 1 });
 feeLedgerSchema.index({ year: 1, 'months.month_name': 1, 'months.status': 1 });
+feeLedgerSchema.index({ 'months.receipt_id': 1 });
+feeLedgerSchema.index({ 'months.transactions.receipt_id': 1 });
 
 export default mongoose.model('FeeLedger', feeLedgerSchema);

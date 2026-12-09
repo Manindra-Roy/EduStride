@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import axios from 'axios';
+import { isSafeExternalUrl } from '../utils/url';
 import { 
   Settings, 
   CheckCircle, 
@@ -16,14 +17,14 @@ const normalizeChapterName = (name) => {
   let str = name.trim();
 
   // Split by common delimiters like ':', '-', '|' and take the first part
-  const separators = /[:\-\|]/;
+  const separators = /[:\-|]/;
   const parts = str.split(separators);
   if (parts.length > 1) {
     str = parts[0].trim();
   }
 
   // Standardize "Ch-1", "Ch. 1", "Chap 1", "Chapter 01" to "CHAPTER 1"
-  const chapterRegex = /^(chapter|ch|chap|unit|lesson|module)[.\s\-]*0*(\d+)/i;
+  const chapterRegex = /^(chapter|ch|chap|unit|lesson|module)[.\s-]*0*(\d+)/i;
   const match = str.match(chapterRegex);
   if (match) {
     const type = match[1].toUpperCase();
@@ -178,6 +179,11 @@ const AutomationsPanel = () => {
 
     if (!promoTargetClass) {
       setPromoError('Please select the target class.');
+      return;
+    }
+
+    if (promoMode === 'class' && promoStatus === 'Promoted' && promoSourceClass === promoTargetClass) {
+      setPromoError('Target class must differ from source class when status is "Promoted". Choose "Retained" to keep students in the same class.');
       return;
     }
 
@@ -382,15 +388,19 @@ const AutomationsPanel = () => {
     const calculateProgress = async () => {
       setLoading(true);
       try {
-        // Fetch subjects dynamically class-wise
-        const subjectsRes = syllabusClass
-          ? await axios.get('/api/subjects', { params: { class_level: syllabusClass } })
-          : { data: { success: true, data: [] } };
+        if (!syllabusClass) {
+          setProgressData([]);
+          return;
+        }
+        // Fetch subjects and study materials scoped to the selected class
+        const [subjectsRes, res] = await Promise.all([
+          axios.get('/api/subjects', { params: { class_level: syllabusClass } }),
+          axios.get('/api/study-materials', { params: { class_level: syllabusClass } })
+        ]);
         const subjectsData = subjectsRes.data.success && Array.isArray(subjectsRes.data.data)
           ? subjectsRes.data.data
           : [];
 
-        const res = await axios.get('/api/study-materials');
         if (res.data.success) {
           const list = res.data.data || [];
           const formatted = [];
@@ -1138,11 +1148,11 @@ const AutomationsPanel = () => {
                             {log.whatsappLink ? 'WhatsApp: Ready' : 'WhatsApp: No Phone'}
                           </span>
                         </div>
-                        {log.whatsappLink ? (
+                        {isSafeExternalUrl(log.whatsappLink) ? (
                           <a
                             href={log.whatsappLink}
                             target="_blank"
-                            rel="noreferrer"
+                            rel="noopener noreferrer"
                             className="px-2 py-0.5 rounded bg-teal-500/10 hover:bg-teal-500/25 border border-teal-500/30 text-teal-400 text-[9px] font-bold transition-all duration-150 flex items-center gap-1 font-outfit"
                           >
                             Send WhatsApp

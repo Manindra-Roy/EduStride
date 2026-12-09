@@ -18,7 +18,7 @@ const apkHeadersPlugin = () => ({
   }
 });
 
-// https://vitejs.dev/config/
+// https://vitejs.dev/config/ (reloads PostCSS & tailwind.config.js CSS variable tokens)
 export default defineConfig({
   plugins: [react(), apkHeadersPlugin()],
   build: {

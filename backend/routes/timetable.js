@@ -60,8 +60,8 @@ const getOrCreateTimetable = async () => {
 
 // @desc    Get timetable structure
 // @route   GET /api/timetable
-// @access  Public
-router.get('/', async (req, res, next) => {
+// @access  Private
+router.get('/', protect, async (req, res, next) => {
   try {
     const timetable = await getOrCreateTimetable();
     if (Array.isArray(timetable.data) && timetable.data.length < 7) {
@@ -77,6 +77,7 @@ router.get('/', async (req, res, next) => {
       timetable.data = migratedData;
       timetable.markModified('data');
       await timetable.save();
+      invalidateTimetableCache();
       console.log('[Migration] Timetable successfully upgraded to 7-day schedule.');
     }
     res.json({ success: true, data: timetable.data });
@@ -106,6 +107,18 @@ router.put('/', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, ne
       ) {
         res.status(400);
         throw new Error('Each timetable entry must include a non-empty string day and a slots array');
+      }
+      for (const slot of entry.slots) {
+        if (
+          !slot ||
+          typeof slot !== 'object' ||
+          typeof slot.time !== 'string' || !slot.time.trim() ||
+          typeof slot.subject !== 'string' || !slot.subject.trim() ||
+          typeof slot.grade !== 'string' || !slot.grade.trim()
+        ) {
+          res.status(400);
+          throw new Error(`Invalid slot entry in ${entry.day}: time, subject, and grade are required strings`);
+        }
       }
     }
 

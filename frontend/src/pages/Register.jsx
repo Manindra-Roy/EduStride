@@ -4,6 +4,9 @@ import { useAuth } from '../context/AuthContext';
 import { Mail, Lock, UserCheck, ArrowRight, GraduationCap, ShieldAlert, CheckCircle2, Trash2, Users, UserPlus, Edit, BookOpen, ArrowUp, ArrowDown, ChevronDown, ChevronUp, Eye, EyeOff, Database, Server, Check, KeyRound, Search } from 'lucide-react';
 import Logo from '../components/Logo';
 import Footer from '../components/Footer';
+import ThemeToggle from '../components/ThemeToggle';
+import { resolveAssetUrl } from '../utils/url';
+import { useEscapeKey } from '../utils/useEscapeKey';
 import axios from 'axios';
 
 const Register = () => {
@@ -50,6 +53,7 @@ const Register = () => {
 
   // Admin Password Reset state
   const [resetTargetUser, setResetTargetUser] = useState(null);
+  useEscapeKey(Boolean(resetTargetUser), () => setResetTargetUser(null));
   const [adminNewPassword, setAdminNewPassword] = useState('');
   const [resettingPassword, setResettingPassword] = useState(false);
   const [showAdminPassword, setShowAdminPassword] = useState(false);
@@ -99,10 +103,12 @@ const Register = () => {
     }
   };
 
-  // Fetch classes
+  // Fetch classes only when authenticated (avoids unnecessary call on unauthenticated initial setup)
   useEffect(() => {
-    fetchClasses();
-  }, []);
+    if (user) {
+      fetchClasses();
+    }
+  }, [user?.id]);
 
   const handleAddClass = async (e) => {
     e.preventDefault();
@@ -391,7 +397,7 @@ const Register = () => {
 
   if (checkingInit) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-[#07080a] bg-grid-pattern">
+      <div className="min-h-screen flex items-center justify-center bg-dark-950 bg-grid-pattern">
         <div className="animate-spin rounded-full h-10 w-10 border-t-2 border-primary-500"></div>
       </div>
     );
@@ -400,7 +406,10 @@ const Register = () => {
   // Self-registration is disabled if system is initialized and user is NOT logged in
   if (!user && initialized) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-[#07080a] bg-grid-pattern px-4 relative overflow-hidden">
+      <div className="min-h-screen flex items-center justify-center bg-dark-950 bg-grid-pattern px-4 relative overflow-hidden transition-colors duration-200">
+        <div className="fixed top-4 right-4 z-30">
+          <ThemeToggle variant="corner" />
+        </div>
         <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[600px] h-[600px] rounded-full bg-primary-600/5 blur-[150px] pointer-events-none" />
         <div className="w-full max-w-md z-10 text-center space-y-6">
           <div className="bg-primary-600/10 p-2 rounded-2xl border border-primary-500/20 glow-indigo mb-3 w-fit mx-auto animate-pulse">
@@ -485,7 +494,12 @@ const Register = () => {
   });
 
   return (
-    <div className={user ? "w-full max-w-5xl mx-auto py-2" : "min-h-screen flex items-center justify-center bg-[#07080a] bg-grid-pattern px-4 relative overflow-hidden"}>
+    <div className={user ? "w-full max-w-5xl mx-auto py-2" : "min-h-screen flex items-center justify-center bg-dark-950 bg-grid-pattern px-4 relative overflow-hidden transition-colors duration-200"}>
+      {!user && (
+        <div className="fixed top-4 right-4 z-30">
+          <ThemeToggle variant="corner" />
+        </div>
+      )}
       {!user && (
         <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[600px] h-[600px] rounded-full bg-primary-600/10 blur-[150px] pointer-events-none" />
       )}
@@ -815,7 +829,7 @@ const Register = () => {
                                   <div className="flex items-center gap-3">
                                     {studentAccount.profile_pic ? (
                                       <img
-                                        src={studentAccount.profile_pic}
+                                        src={resolveAssetUrl(studentAccount.profile_pic)}
                                         alt="Avatar"
                                         className="w-8 h-8 rounded-lg object-cover border border-primary-500/20"
                                       />
@@ -983,7 +997,7 @@ const Register = () => {
                                 <div className="flex items-center gap-3">
                                   {teacher.profile_pic ? (
                                     <img
-                                      src={teacher.profile_pic}
+                                      src={resolveAssetUrl(teacher.profile_pic)}
                                       alt="Avatar"
                                       className="w-8 h-8 rounded-lg object-cover border border-primary-500/20"
                                     />

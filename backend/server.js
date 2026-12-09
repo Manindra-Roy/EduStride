@@ -2,13 +2,20 @@ import 'dotenv/config';
 import express from 'express';
 import http from 'http';
 import cors from 'cors';
+import crypto from 'crypto';
+import fs from 'fs';
+import multer from 'multer';
+import mongoose from 'mongoose';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
 import connectDB from './config/db.js';
-import { initSocket } from './config/socket.js';
+import { initSocket, closeSocket } from './config/socket.js';
 import { initCronJobs } from './services/cron.js';
 import { initBiometricRealtimeSync, closeBiometricRealtimeSync } from './services/biometricRealtimeSync.js';
+import { flushPendingBiometricSyncs } from './services/attendanceSync.js';
+import { uploadToCloud } from './services/cloudStorage.js';
+import { verifyFileMagicBytes } from './utils/fileValidation.js';
 
 import authRoutes from './routes/auth.js';
 import studentRoutes from './routes/students.js';
@@ -27,6 +34,7 @@ import ChatMessage from './models/ChatMessage.js';
 import ClassLevel from './models/ClassLevel.js';
 import SpecialBatch from './models/SpecialBatch.js';
 import Student from './models/Student.js';
+import StudyMaterial from './models/StudyMaterial.js';
 
 // Fail fast if JWT_SECRET is missing or weak
 if (!process.env.JWT_SECRET || typeof process.env.JWT_SECRET !== 'string' || process.env.JWT_SECRET.trim().length < 16) {
@@ -35,6 +43,7 @@ if (!process.env.JWT_SECRET || typeof process.env.JWT_SECRET !== 'string' || pro
 }
 
 const app = express();
+app.disable('x-powered-by');
 app.set('trust proxy', 1);
 const server = http.createServer(app);
 
@@ -42,10 +51,12 @@ const server = http.createServer(app);
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// CORS allowlist matching Socket.IO
+// CORS allowlist matching Socket.IO (never default to wide-open '*' in production)
 const allowedOrigins = process.env.CORS_ORIGINS
   ? process.env.CORS_ORIGINS.split(',').map(o => o.trim()).filter(Boolean)
-  : '*';
+  : (process.env.NODE_ENV === 'production'
+    ? ['https://edustride.in', 'https://www.edustride.in']
+    : '*');
 
 // Bounded Map-based sliding-window rate limiter with 60s cleanup & OOM eviction cap
 const createRateLimiter = ({ windowMs, maxRequests, message, keyGenerator = null, maxKeys = 50000 }) => {
@@ -116,6 +127,25 @@ const apkDownloadRateLimiter = createRateLimiter({
   message: 'Too many APK download requests. Please try again shortly.'
 });
 
+const automationRateLimiter = createRateLimiter({
+  windowMs: 10 * 60 * 1000,
+  maxRequests: 30,
+  message: 'Too many automation or broadcast requests. Please wait a few minutes.'
+});
+
+const chatUploadRateLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  maxRequests: 25,
+  message: 'Too many chat file uploads. Please wait a moment.'
+});
+
+// Outer IP cap prevents unauthenticated callers from rotating x-device-id to bypass per-device limits
+const biometricIpRateLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  maxRequests: 1500,
+  message: 'Too many biometric requests from this network.'
+});
+
 // Keyed by x-device-id so multiple ESP32 scanners sharing a school Wi-Fi NAT IP never block each other during morning rush!
 const biometricDeviceRateLimiter = createRateLimiter({
   windowMs: 60 * 1000,
@@ -130,6 +160,18 @@ const biometricDeviceRateLimiter = createRateLimiter({
   message: 'Device request rate limit exceeded. Please slow down polling.'
 });
 
+// Baseline HTTP security headers
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), geolocation=()');
+  if (process.env.NODE_ENV === 'production') {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
+  next();
+});
+
 // Middleware
 app.use(cors({ origin: allowedOrigins }));
 app.use(express.json({
@@ -141,10 +183,27 @@ app.use(express.json({
 }));
 app.use(express.urlencoded({ extended: true }));
 
-// Serve Uploaded Files statically with MIME-sniffing protection
-app.use('/uploads', express.static(path.join(__dirname, 'uploads'), {
+// Guard /uploads against unauthenticated downloads of unpublished 'Drafting' handouts
+app.use('/uploads', async (req, res, next) => {
+  try {
+    const cleanRelPath = `/uploads${req.path}`;
+    if (!cleanRelPath.startsWith('/uploads/avatars/')) {
+      const isDraft = await StudyMaterial.exists({ file_url: cleanRelPath, status: 'Drafting' });
+      if (isDraft) {
+        return res.status(403).json({
+          success: false,
+          message: 'Unpublished draft study materials are not publicly accessible.'
+        });
+      }
+    }
+    next();
+  } catch (err) {
+    next(err);
+  }
+}, express.static(path.join(__dirname, 'uploads'), {
   setHeaders: (res, filePath) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store');
     const ext = path.extname(filePath).toLowerCase();
     const inlineImageExts = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp']);
     if (!inlineImageExts.has(ext)) {
@@ -157,9 +216,12 @@ app.use('/uploads', express.static(path.join(__dirname, 'uploads'), {
 app.use('/api/auth/login', loginRateLimiter);
 app.use('/api/auth/register', authSensitiveRateLimiter);
 app.use('/api/auth/change-password', authSensitiveRateLimiter);
+app.use('/api/auth/users', authSensitiveRateLimiter);
+app.use('/api/auth/reset-password', authSensitiveRateLimiter);
+app.use('/api/automations', automationRateLimiter);
 app.use('/api/fees/webhook', webhookRateLimiter);
 app.use('/api/system/download-apk', apkDownloadRateLimiter);
-app.use('/api/biometric/device', biometricDeviceRateLimiter);
+app.use('/api/biometric/device', biometricIpRateLimiter, biometricDeviceRateLimiter);
 
 // Routes
 app.use('/api/auth', authRoutes);
@@ -174,6 +236,71 @@ app.use('/api/system', systemRoutes);
 app.use('/api/special-batches', specialBatchRoutes);
 app.use('/api/biometric', biometricRoutes);
 
+// Chat Attachment Upload Endpoint (multipart -> Cloudinary/local with magic-byte verification)
+const chatUploadDir = path.join(__dirname, 'uploads', 'chat');
+if (!fs.existsSync(chatUploadDir)) {
+  fs.mkdirSync(chatUploadDir, { recursive: true });
+}
+const ALLOWED_CHAT_EXTS = new Set([
+  '.png', '.jpg', '.jpeg', '.gif', '.webp',
+  '.pdf', '.doc', '.docx', '.txt',
+  '.webm', '.ogg', '.mp3', '.wav', '.m4a', '.mp4'
+]);
+const ALLOWED_CHAT_MIMES = new Set([
+  'image/png', 'image/jpeg', 'image/jpg', 'image/gif', 'image/webp',
+  'application/pdf', 'text/plain',
+  'application/msword', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'audio/webm', 'video/webm', 'audio/ogg', 'audio/mpeg', 'audio/mp3', 'audio/wav', 'audio/x-wav', 'audio/mp4', 'video/mp4'
+]);
+const chatUpload = multer({
+  storage: multer.diskStorage({
+    destination: (req, file, cb) => cb(null, chatUploadDir),
+    filename: (req, file, cb) => {
+      const ext = path.extname(file.originalname).toLowerCase();
+      cb(null, `chat-${crypto.randomUUID()}${ext}`);
+    }
+  }),
+  fileFilter: (req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    const mime = (file.mimetype || '').split(';')[0].trim().toLowerCase();
+    if (ALLOWED_CHAT_EXTS.has(ext) && ALLOWED_CHAT_MIMES.has(mime)) {
+      cb(null, true);
+    } else {
+      const err = new Error('Unsupported attachment type');
+      err.statusCode = 400;
+      cb(err, false);
+    }
+  },
+  limits: { fileSize: 5 * 1024 * 1024 }
+});
+
+app.post('/api/chats/upload', protect, chatUploadRateLimiter, chatUpload.single('file'), async (req, res, next) => {
+  try {
+    if (!req.file) {
+      res.status(400);
+      throw new Error('No attachment file provided');
+    }
+    if (!verifyFileMagicBytes(req.file.path, req.file.originalname)) {
+      try { fs.unlinkSync(req.file.path); } catch { /* ignore */ }
+      res.status(400);
+      throw new Error('Uploaded file content does not match its declared type');
+    }
+    const uploadedUrl = await uploadToCloud(req.file.path, 'chat_attachments');
+    res.status(201).json({
+      success: true,
+      url: uploadedUrl,
+      fileName: req.file.originalname,
+      mimeType: req.file.mimetype,
+      size: req.file.size
+    });
+  } catch (error) {
+    if (req.file && fs.existsSync(req.file.path)) {
+      try { fs.unlinkSync(req.file.path); } catch { /* ignore */ }
+    }
+    next(error);
+  }
+});
+
 // Chat History Router (authenticated + RBAC-enforced)
 app.get('/api/chats/:class_level', protect, async (req, res, next) => {
   try {
@@ -186,8 +313,16 @@ app.get('/api/chats/:class_level', protect, async (req, res, next) => {
     let isValidRoom = false;
     let roomQuery = null;
 
+    if (upperParam === 'ALL') {
+      if (req.user.role !== 'SuperAdmin' && req.user.role !== 'Teacher') {
+        return res.status(403).json({ success: false, message: 'Not authorized to access the broadcast channel history' });
+      }
+      isValidRoom = true;
+      roomQuery = { class_level: 'ALL' };
+    }
+
     // Check standard class level first
-    const classExists = await ClassLevel.findOne({ name: upperParam });
+    const classExists = !isValidRoom ? await ClassLevel.findOne({ name: upperParam }) : null;
     if (classExists) {
       isValidRoom = true;
       // Enforce class isolation for Students
@@ -267,17 +402,26 @@ const startServer = async () => {
   });
 };
 
-const shutdown = (signal) => {
+const shutdown = async (signal) => {
   console.log(`[Shutdown] Received ${signal}, draining active requests...`);
-  closeBiometricRealtimeSync().catch(() => {});
-  server.close(() => {
-    console.log('[Shutdown] HTTP server closed cleanly.');
-    process.exit(0);
-  });
-  setTimeout(() => {
+  const forceTimer = setTimeout(() => {
     console.error('[Shutdown] Forced exit after timeout.');
     process.exit(1);
-  }, 10000).unref();
+  }, 10000);
+  forceTimer.unref();
+
+  try {
+    await flushPendingBiometricSyncs();
+    await closeBiometricRealtimeSync();
+    await closeSocket();
+    await new Promise((resolve) => server.close(() => resolve()));
+    await mongoose.connection.close().catch(() => {});
+    console.log('[Shutdown] Server, Socket.IO, and MongoDB closed cleanly.');
+    process.exit(0);
+  } catch (err) {
+    console.error('[Shutdown Error]:', err.message);
+    process.exit(1);
+  }
 };
 
 process.on('SIGTERM', () => shutdown('SIGTERM'));

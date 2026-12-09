@@ -2,13 +2,13 @@ import React, { useEffect, useState } from 'react';
 import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
 import { APP_VERSION, APK_FILENAME, APK_DOWNLOAD_URL } from '../config/appVersion';
+import { resolveAssetUrl } from '../utils/url';
+import { useEscapeKey } from '../utils/useEscapeKey';
 import { 
   FileDown, 
   Upload, 
   Trash2, 
   BookOpen, 
-  Sliders, 
-  Check, 
   X, 
   FileText,
   Filter
@@ -22,18 +22,19 @@ const LmsDownload = () => {
   
   // Filters
   const [selectedClass, setSelectedClass] = useState(
-    user.role === 'Student' ? (user.studentProfile?.class_level || '') : 'All'
+    user?.role === 'Student' ? (user?.studentProfile?.class_level || '') : 'All'
   );
   const [selectedSubject, setSelectedSubject] = useState('All');
 
   useEffect(() => {
-    if (user.role === 'Student' && user.studentProfile?.class_level) {
+    if (user?.role === 'Student' && user?.studentProfile?.class_level) {
       setSelectedClass(user.studentProfile.class_level);
     }
-  }, [user.role, user.studentProfile?.class_level]);
+  }, [user?.role, user?.studentProfile?.class_level]);
 
   // Modals
   const [showUploadModal, setShowUploadModal] = useState(false);
+  useEscapeKey(showUploadModal, () => setShowUploadModal(false));
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState('');
 
@@ -223,7 +224,7 @@ const LmsDownload = () => {
         if (res.data.success) {
           fetchMaterials();
         }
-      } catch (err) {
+      } catch {
         alert('Failed to delete handout');
       }
     }
@@ -236,7 +237,7 @@ const LmsDownload = () => {
       if (res.data.success) {
         fetchMaterials();
       }
-    } catch (err) {
+    } catch {
       alert('Failed to update curricular status');
     }
   };
@@ -377,7 +378,7 @@ const LmsDownload = () => {
                 <div className="mt-6 pt-4 border-t border-dark-800/80 flex items-center justify-between">
                   <div>
                     <span className="text-[9px] text-slate-500 block uppercase tracking-wider font-bold">Delivery State</span>
-                    {user.role !== 'Student' ? (
+                    {user?.role !== 'Student' ? (
                       <select
                         value={material.status}
                         onChange={(e) => handleStatusChange(material._id, e.target.value)}
@@ -394,20 +395,23 @@ const LmsDownload = () => {
 
                   <div className="flex gap-2">
                     {/* Download Action */}
-                    <a
-                      href={material.file_url}
-                      download={material.file_name}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="p-2 rounded-lg bg-dark-900 border border-dark-850 text-primary-400 hover:text-primary-300 hover:bg-dark-800 transition"
-                      title="Download document"
-                    >
-                      <FileDown size={14} />
-                    </a>
+                    {resolveAssetUrl(material.file_url) && (
+                      <a
+                        href={resolveAssetUrl(material.file_url)}
+                        download={material.file_name}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="p-2 rounded-lg bg-dark-900 border border-dark-850 text-primary-400 hover:text-primary-300 hover:bg-dark-800 transition"
+                        title="Download document"
+                      >
+                        <FileDown size={14} />
+                      </a>
+                    )}
 
                     {/* Delete Action (Admin/Teacher only) */}
-                    {user.role !== 'Student' && (
+                    {user?.role !== 'Student' && (
                       <button
+                        type="button"
                         onClick={() => handleDeleteMaterial(material._id)}
                         className="p-2 rounded-lg bg-dark-900 border border-dark-850 text-rose-400 hover:text-rose-300 hover:bg-dark-800 transition"
                         title="Delete handout"
@@ -425,11 +429,11 @@ const LmsDownload = () => {
 
       {/* --- HANDOUT UPLOAD MODAL --- */}
       {showUploadModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm px-4">
+        <div role="dialog" aria-modal="true" aria-label="Publish Learning Material" className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm px-4">
           <div className="glass-panel w-full max-w-md max-h-[85dvh] flex flex-col rounded-2xl border border-dark-800 overflow-hidden shadow-2xl relative animate-scaleUp">
             <div className="p-4 sm:p-6 border-b border-dark-800 flex justify-between items-center shrink-0">
               <h3 className="text-base font-bold text-white font-outfit">Publish Learning Material</h3>
-              <button onClick={() => setShowUploadModal(false)} className="text-slate-500 hover:text-white transition">
+              <button type="button" aria-label="Close modal" onClick={() => setShowUploadModal(false)} className="text-slate-500 hover:text-white transition">
                 <X size={20} />
               </button>
             </div>
@@ -445,6 +449,7 @@ const LmsDownload = () => {
                 <div>
                   <label className="block text-xs font-semibold text-slate-400 mb-1.5">Class Target</label>
                   <select
+                    required
                     value={uploadForm.class_level}
                     onChange={(e) => setUploadForm({ ...uploadForm, class_level: e.target.value, subject: '' })}
                     className="w-full px-3 py-2.5 rounded-lg bg-dark-900 border border-dark-850 text-white text-xs outline-none"
@@ -455,11 +460,16 @@ const LmsDownload = () => {
                 <div>
                   <label className="block text-xs font-semibold text-slate-400 mb-1.5">Subject Category</label>
                   <select
+                    required
                     value={uploadForm.subject}
                     onChange={(e) => setUploadForm({ ...uploadForm, subject: e.target.value })}
                     className="w-full px-3 py-2.5 rounded-lg bg-dark-900 border border-dark-850 text-white text-xs outline-none"
                   >
-                    {uploadSubjects.map(s => <option key={s} value={s}>{s}</option>)}
+                    {uploadSubjects.length === 0 ? (
+                      <option value="">No subjects configured</option>
+                    ) : (
+                      uploadSubjects.map(s => <option key={s} value={s}>{s}</option>)
+                    )}
                   </select>
                 </div>
               </div>

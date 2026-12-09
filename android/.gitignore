@@ -3,6 +3,8 @@ gradle-bin/
 sdk/
 app/build/
 *.apk
+*.aab
+releases/
 *.jks
 *.keystore
 keystore.properties

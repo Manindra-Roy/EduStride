@@ -44,6 +44,20 @@ const resolveRecipientEmail = (student, userEmailMap) => {
   return null;
 };
 
+const runWithConcurrency = async (items, limit, worker) => {
+  const results = new Array(items.length);
+  let nextIdx = 0;
+  const runner = async () => {
+    while (nextIdx < items.length) {
+      const idx = nextIdx++;
+      results[idx] = await worker(items[idx], idx);
+    }
+  };
+  const workers = Array.from({ length: Math.min(limit, items.length) }, () => runner());
+  await Promise.all(workers);
+  return results;
+};
+
 // @desc    Get core system metrics and connection status
 // @route   GET /api/automations/status
 // @access  Private (SuperAdmin only)
@@ -108,14 +122,13 @@ router.post('/trigger-fee-nag', protect, authorize('SuperAdmin'), async (req, re
     const userEmails = await batchFetchUserEmails(eligibleStudents.map(s => s._id));
 
     let sentCount = 0;
-    for (const ledger of unpaidLedgers) {
+    const activeLedgers = unpaidLedgers.filter(l => l.student_id && l.student_id.status === 'Active' && !l.student_id.is_free_tier);
+    await runWithConcurrency(activeLedgers, 5, async (ledger) => {
       const student = ledger.student_id;
-      if (!student || student.status !== 'Active' || student.is_free_tier) continue;
-
       const parentEmail = resolveRecipientEmail(student, userEmails);
       if (!parentEmail) {
         console.warn(`[Fee Nagging] Skipping ${student.name}: no registered email.`);
-        continue;
+        return;
       }
 
       const monthRecord = ledger.months.find(m => m.month_name === currentMonthName);
@@ -129,7 +142,7 @@ router.post('/trigger-fee-nag', protect, authorize('SuperAdmin'), async (req, re
         : `tuition fee of ₹${monthlyFee}`;
 
       const mailOptions = {
-        from: '"EduStride Admin" <admin@edustride.com>',
+        from: '"EduStride Admin" <noreply@edustride.in>',
         to: parentEmail,
         subject: `Urgent: Tuition Fee Outstanding for ${student.name} - ${currentMonthName}`,
         text: `Dear ${student.parent_name},\n\nThis is a friendly reminder that the ${amountClause} for ${student.name} (Class ${student.class_level}, Roll No ${student.roll_number}) for the month of ${currentMonthName} is currently ${statusLabel}. Please clear the outstanding balance via the student portal at edustride.in at your earliest convenience.\n\nBest regards,\nEduStride Administration`
@@ -141,7 +154,7 @@ router.post('/trigger-fee-nag', protect, authorize('SuperAdmin'), async (req, re
       } catch (mailErr) {
         console.error(`[Fee Nagging] Failed sending email to ${parentEmail} for ${student.name}:`, mailErr.message);
       }
-    }
+    });
 
     res.json({
       success: true,
@@ -174,15 +187,15 @@ router.post('/trigger-attendance-alert', protect, authorize('SuperAdmin'), async
     const userEmails = await batchFetchUserEmails(flagged.map(item => item.student._id));
 
     let sentCount = 0;
-    for (const { student, rate } of flagged) {
+    await runWithConcurrency(flagged, 5, async ({ student, rate }) => {
       const parentEmail = resolveRecipientEmail(student, userEmails);
       if (!parentEmail) {
         console.warn(`[Attendance Alert] Skipping ${student.name}: no registered email.`);
-        continue;
+        return;
       }
 
       const mailOptions = {
-        from: '"EduStride Academic Office" <academic@edustride.com>',
+        from: '"EduStride Academic Office" <noreply@edustride.in>',
         to: parentEmail,
         subject: `Alert: Low Attendance Notice - ${student.name}`,
         text: `Dear ${student.parent_name},\n\nWe are writing to inform you that your ward, ${student.name} (Class ${student.class_level}, Roll No ${student.roll_number}), has a running attendance rate of ${rate.toFixed(1)}% for this month. This is below the required 75% threshold.\n\nPlease ensure they attend regular sessions. You can monitor daily attendance details on the student portal at edustride.in. Feel free to contact the class teacher if you have any queries.\n\nBest regards,\nEduStride Academic Office`
@@ -194,7 +207,7 @@ router.post('/trigger-attendance-alert', protect, authorize('SuperAdmin'), async
       } catch (mailErr) {
         console.error(`[Attendance Alert] Failed sending email to ${parentEmail} for ${student.name}:`, mailErr.message);
       }
-    }
+    });
 
     res.json({
       success: true,
@@ -268,7 +281,10 @@ router.post('/trigger-progress-report', protect, authorize('SuperAdmin'), async 
           const percentage = Number(score.total_marks) > 0
             ? Math.round((score.marks_obtained / score.total_marks) * 100)
             : 0;
-          const formattedDate = new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Kolkata' }).format(new Date(score.date));
+          const parsedScoreDate = score.date ? new Date(score.date) : null;
+          const formattedDate = parsedScoreDate && !isNaN(parsedScoreDate.getTime())
+            ? new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Kolkata' }).format(parsedScoreDate)
+            : 'N/A';
           return `
             <tr style="border-bottom: 1px solid #edf2f7;">
               <td style="padding: 10px 5px; font-weight: bold; font-family: sans-serif;">${escapeHtml(score.test_name)}</td>

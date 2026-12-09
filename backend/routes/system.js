@@ -19,6 +19,48 @@ const fileExists = async (p) => {
   }
 };
 
+// @desc    Get latest Android app version metadata for In-App Updater
+// @route   GET /api/system/app-version
+// @access  Public
+router.get('/app-version', async (req, res, next) => {
+  try {
+    const manifestPath = path.resolve(__dirname, '../../frontend/public/app-version.json');
+    if (await fileExists(manifestPath)) {
+      const raw = await fs.readFile(manifestPath, 'utf8');
+      const parsed = JSON.parse(raw);
+      res.setHeader('Cache-Control', 'no-cache');
+      return res.json({ success: true, ...parsed });
+    }
+
+    // Fallback: derive from appVersion.js + latest APK filename
+    const versionJsPath = path.resolve(__dirname, '../../frontend/src/config/appVersion.js');
+    let versionName = '1.0.0';
+    let versionCode = 1;
+    if (await fileExists(versionJsPath)) {
+      const js = await fs.readFile(versionJsPath, 'utf8');
+      const nameMatch = js.match(/APP_VERSION\s*=\s*['"]([^'"]+)['"]/);
+      const codeMatch = js.match(/APP_VERSION_CODE\s*=\s*(\d+)/);
+      if (nameMatch) versionName = nameMatch[1];
+      if (codeMatch) versionCode = Number(codeMatch[1]);
+    }
+    const apkFilename = `EduStride-v${versionName}.apk`;
+    res.setHeader('Cache-Control', 'no-cache');
+    return res.json({
+      success: true,
+      versionName,
+      versionCode,
+      apkFilename,
+      downloadUrl: `https://edustride.in/${apkFilename}`,
+      fallbackDownloadUrl: `${req.protocol}://${req.get('host')}/api/system/download-apk`,
+      releaseNotes: 'Performance improvements, UI refinements, and bug fixes.',
+      forceUpdate: false,
+      minSupportedVersionCode: 1
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
 // @desc    Download updated EduStride Android App (APK)
 // @route   GET /api/system/download-apk
 // @access  Public
@@ -124,13 +166,11 @@ router.put('/theme', protect, authorize('SuperAdmin', 'Teacher'), async (req, re
       throw new Error('Invalid theme color');
     }
 
-    let setting = await SystemSetting.findOne({ key: 'default_theme_color' });
-    if (!setting) {
-      setting = new SystemSetting({ key: 'default_theme_color', value: theme_color });
-    } else {
-      setting.value = theme_color;
-    }
-    await setting.save();
+    const setting = await SystemSetting.findOneAndUpdate(
+      { key: 'default_theme_color' },
+      { $set: { value: theme_color } },
+      { upsert: true, new: true }
+    );
 
     res.json({
       success: true,

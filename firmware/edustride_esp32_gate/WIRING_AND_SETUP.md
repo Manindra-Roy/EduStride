@@ -51,7 +51,7 @@ All pins below are **safe non-strapping GPIOs** (avoiding flash pins 6–11, boo
 | **SG90 360° Servo (Tray)** | **Red (`VCC`)** | **Buck `OUT+` (`5.00V`)** | **NEVER connect to `3V3`!** Draws `200–600mA` peaks; unplug while flashing via PC USB-C |
 | **SG90 360° Servo (Tray)** | **Brown/Black (`GND`)** | `GND` | Common ground shared with ESP32 & Buck Converter |
 | **SG90 360° Servo (Tray)** | **Orange/Yellow (`SIG`)** | `GPIO 18` | Safe non-strapping 50Hz PWM pin (detached at rest — zero buzz/creep) |
-| **Limit Switch `CLOSED`** *(optional)* | `NO` / `COM` | `GPIO 26` & `GND` | Set `#define SERVO_USE_LIMIT_SWITCHES true` in `config.h` when installed |
+| **Limit Switch `CLOSED`** *(optional)* | `NO` / `COM` | `GPIO 26` & `GND` | Set `#define SERVO_DEFAULT_MODE 0` (`LIMIT_360`) in `config.h` when installed |
 | **Limit Switch `OPEN`** *(optional)* | `NO` / `COM` | `GPIO 27` & `GND` | Internal `INPUT_PULLUP` (triggers `LOW` when pressed) |
 
 ---

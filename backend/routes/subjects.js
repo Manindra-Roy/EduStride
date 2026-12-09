@@ -4,6 +4,7 @@ import ClassLevel from '../models/ClassLevel.js';
 import StudyMaterial from '../models/StudyMaterial.js';
 import Student from '../models/Student.js';
 import Timetable from '../models/Timetable.js';
+import Attendance from '../models/Attendance.js';
 import { protect, authorize } from '../middleware/auth.js';
 import { invalidateTimetableCache } from '../services/attendanceSync.js';
 
@@ -144,6 +145,25 @@ router.put('/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, res,
         )
       ]);
 
+      // Cascade subject rename into Attendance session_name ("<time> - <subject>")
+      const escapedOldSubject = oldName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const oldSuffixRegex = new RegExp(` - ${escapedOldSubject}$`);
+      const attendanceSheets = await Attendance.find({
+        class_level: subject.class_level,
+        session_name: { $regex: oldSuffixRegex }
+      }).select('_id session_name').lean();
+      if (attendanceSheets.length > 0) {
+        await Attendance.bulkWrite(
+          attendanceSheets.map(sheet => ({
+            updateOne: {
+              filter: { _id: sheet._id },
+              update: { $set: { session_name: sheet.session_name.replace(oldSuffixRegex, ` - ${newName}`) } }
+            }
+          })),
+          { ordered: false }
+        );
+      }
+
       const timetable = await Timetable.findOne();
       if (timetable && Array.isArray(timetable.data)) {
         let timetableChanged = false;
@@ -212,6 +232,28 @@ router.delete('/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, r
     }
 
     await Subject.deleteOne({ _id: req.params.id });
+
+    // Clean up any Timetable slots still referencing the deleted subject for this class
+    const timetable = await Timetable.findOne();
+    if (timetable && Array.isArray(timetable.data)) {
+      let timetableChanged = false;
+      const updatedData = timetable.data.map(dayObj => {
+        const origSlots = Array.isArray(dayObj.slots) ? dayObj.slots : [];
+        const filtered = origSlots.filter(slot => {
+          const matches = slot && slot.grade?.trim().toUpperCase() === subject.class_level && slot.subject === subject.name;
+          if (matches) timetableChanged = true;
+          return !matches;
+        });
+        return { ...dayObj, slots: filtered };
+      });
+      if (timetableChanged) {
+        timetable.data = updatedData;
+        timetable.markModified('data');
+        await timetable.save();
+        invalidateTimetableCache();
+      }
+    }
+
     res.json({ success: true, message: `Subject '${subject.name}' deleted successfully.` });
   } catch (error) {
     next(error);
