@@ -20,8 +20,8 @@ class CacheRepository(private val db: EduStrideDatabase) {
     }
 
     suspend fun <T> readObject(key: String, clazz: Class<T>): T? = withContext(Dispatchers.IO) {
-        val entry = db.cacheDao().get(key) ?: return@withContext null
         try {
+            val entry = db.cacheDao().get(key) ?: return@withContext null
             SharedGson.fromJson(entry.jsonPayload, clazz)
         } catch (_: Exception) {
             null
@@ -29,8 +29,8 @@ class CacheRepository(private val db: EduStrideDatabase) {
     }
 
     suspend fun <T> readList(key: String, type: Type): List<T>? = withContext(Dispatchers.IO) {
-        val entry = db.cacheDao().get(key) ?: return@withContext null
         try {
+            val entry = db.cacheDao().get(key) ?: return@withContext null
             SharedGson.fromJson<List<T>>(entry.jsonPayload, type)
         } catch (_: Exception) {
             null
@@ -127,6 +127,7 @@ class CacheRepository(private val db: EduStrideDatabase) {
             }
         }
 
-        inline fun <reified T> listType(): Type = object : TypeToken<List<T>>() {}.type
+        inline fun <reified T> listType(): Type =
+            TypeToken.getParameterized(List::class.java, T::class.java).type
     }
 }

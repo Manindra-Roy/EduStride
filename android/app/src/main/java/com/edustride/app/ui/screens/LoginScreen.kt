@@ -96,6 +96,7 @@ fun LoginScreen(
     ) {
         // Ambient radial mesh glow background
         Canvas(modifier = Modifier.fillMaxSize()) {
+            if (size.width <= 0f || size.height <= 0f) return@Canvas
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(c.accentSpec.primary500.copy(alpha = if (c.isDark) 0.16f else 0.12f), Color.Transparent),

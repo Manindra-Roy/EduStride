@@ -1,10 +1,10 @@
 {
-  "versionName": "3.6.0",
-  "versionCode": 12,
-  "apkFilename": "EduStride-v3.6.0.apk",
-  "downloadUrl": "https://edustride.in/EduStride-v3.6.0.apk",
+  "versionName": "3.6.1",
+  "versionCode": 13,
+  "apkFilename": "EduStride-v3.6.1.apk",
+  "downloadUrl": "https://edustride.in/EduStride-v3.6.1.apk",
   "fallbackDownloadUrl": "https://api.edustride.in/api/system/download-apk",
-  "releaseNotes": "Native In-App Auto-Updater with live download progress, 5-channel Notification Center, Atelier Signature UI, PDF Fee Receipts & Command Spotlight.",
+  "releaseNotes": "Critical Android hotfix: resolves instant cold-start crash and Retrofit API failures caused by R8 Full Mode generic signature stripping, plus defensive Canvas layout guards.",
   "forceUpdate": false,
   "minSupportedVersionCode": 1
 }

@@ -191,6 +191,7 @@ fun HeroGradientCard(
         ) {
             // Animated aurora light orbs + subtle holographic diagonal sheen
             Canvas(modifier = Modifier.matchParentSize()) {
+                if (size.width <= 0f || size.height <= 0f) return@Canvas
                 val orb1X = size.width * (0.14f + 0.24f * drift)
                 val orb2X = size.width * (0.88f - 0.18f * drift)
                 drawCircle(
@@ -1703,6 +1704,7 @@ fun AmbientMeshBackdrop(modifier: Modifier = Modifier) {
     Canvas(modifier = modifier.fillMaxSize()) {
         val w = size.width
         val h = size.height
+        if (w <= 0f || h <= 0f) return@Canvas
         // Top-right soft accent aura
         drawCircle(
             brush = Brush.radialGradient(
@@ -2328,6 +2330,7 @@ fun AtelierVaultCard(
         ) {
             // Subtle accent aurora glow + rotating architectural orbital rings + specular foil
             Canvas(modifier = Modifier.matchParentSize()) {
+                if (size.width <= 0f || size.height <= 0f) return@Canvas
                 drawCircle(
                     brush = Brush.radialGradient(
                         colors = listOf(c.accentSpec.primary500.copy(alpha = 0.30f), Color.Transparent),
