@@ -36,3 +36,7 @@
 -dontwarn io.socket.**
 -keep class org.json.** { *; }
 -dontwarn org.json.**
+
+# Keep WebRTC native JNI bindings (required for libjingle_peerconnection_so)
+-keep class org.webrtc.** { *; }
+-dontwarn org.webrtc.**

@@ -67,6 +67,8 @@ class AppViewModel : ViewModel() {
     private val api = app.apiClient.api
     private val cache = app.cache
     val socket = app.socketManager
+    val callManager = app.callManager
+    val callState = callManager.state
 
     private val _state = MutableStateFlow(
         AppSessionState(
@@ -137,12 +139,7 @@ class AppViewModel : ViewModel() {
                             showBanner("Gate $evType", "$stName$clsSuffix $verb", "biometric-gate")
                         }
                     }
-                    is RealtimeEvent.IncomingCall -> {
-                        if (!ev.hostEmail.equals(me.email, ignoreCase = true)) {
-                            val target = if (ev.room.isNotBlank()) "chats?room=${ev.room}" else "chats"
-                            showBanner("Incoming Call", "${ev.callerName} started a voice call in ${ev.room}", target)
-                        }
-                    }
+                    is RealtimeEvent.IncomingCall -> Unit
                     else -> Unit
                 }
             }
@@ -174,6 +171,7 @@ class AppViewModel : ViewModel() {
             val token = SecureTokenStore.readToken(app)
 
             if (token.isNotEmpty() && cachedUser != null) {
+                callManager.syncUserIdentity(cachedUser.email, cachedUser.displayName(), cachedUser.isStaff)
                 _state.update {
                     it.copy(
                         user = cachedUser,
@@ -281,6 +279,7 @@ class AppViewModel : ViewModel() {
         SecureTokenStore.saveToken(app, token)
         cache.saveObject("current_user", user)
         prefs.setUserAccent(user.themeColor)
+        callManager.syncUserIdentity(user.email, user.displayName(), user.isStaff)
         val initialClasses = _state.value.classes
         connectRealtimeForUser(user, initialClasses, emptyList())
         _state.update {
@@ -493,6 +492,7 @@ class AppViewModel : ViewModel() {
         safeApiCall { api.getMe() }.onSuccess { resp ->
             resp.user?.let { fresh ->
                 cache.saveObject("current_user", fresh)
+                callManager.syncUserIdentity(fresh.email, fresh.displayName(), fresh.isStaff)
                 _state.update { it.copy(user = fresh, userAccent = fresh.themeColor) }
             }
         }
@@ -506,6 +506,7 @@ class AppViewModel : ViewModel() {
     }
 
     private suspend fun clearLocalSession() {
+        callManager.syncUserIdentity(null, null, false)
         socket.disconnect()
         SecureTokenStore.clearToken(app)
         prefs.clearBackgroundSession()

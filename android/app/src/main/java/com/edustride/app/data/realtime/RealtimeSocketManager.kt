@@ -13,6 +13,13 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONObject
 
+data class CallPeerInfo(
+    val socketId: String,
+    val name: String,
+    val role: String = "",
+    val userId: String = ""
+)
+
 sealed class RealtimeEvent {
     data class NewMessage(val message: ChatMessageDto) : RealtimeEvent()
     data class ReactionUpdated(val room: String, val messageId: String, val reactions: List<ChatReactionDto>) : RealtimeEvent()
@@ -41,8 +48,42 @@ sealed class RealtimeEvent {
         val enrolledCount: Int?,
         val queueLength: Int
     ) : RealtimeEvent()
-    data class IncomingCall(val room: String, val callerName: String, val hostEmail: String) : RealtimeEvent()
+    data class IncomingCall(
+        val room: String,
+        val callerName: String,
+        val hostEmail: String,
+        val hostSocketId: String = "",
+        val startTime: Long = System.currentTimeMillis()
+    ) : RealtimeEvent()
     data class CallEnded(val room: String) : RealtimeEvent()
+    data class CallPeers(val room: String, val peers: List<CallPeerInfo>) : RealtimeEvent()
+    data class CallPeerJoined(val room: String, val peer: CallPeerInfo) : RealtimeEvent()
+    data class CallPeerLeft(val room: String, val socketId: String) : RealtimeEvent()
+    data class WebRtcOffer(
+        val room: String,
+        val fromSocketId: String,
+        val fromName: String,
+        val fromRole: String,
+        val sdpType: String,
+        val sdp: String
+    ) : RealtimeEvent()
+    data class WebRtcAnswer(
+        val room: String,
+        val fromSocketId: String,
+        val fromName: String,
+        val fromRole: String,
+        val sdpType: String,
+        val sdp: String
+    ) : RealtimeEvent()
+    data class WebRtcIceCandidate(
+        val room: String,
+        val fromSocketId: String,
+        val fromName: String,
+        val fromRole: String,
+        val candidate: String,
+        val sdpMid: String,
+        val sdpMLineIndex: Int
+    ) : RealtimeEvent()
 }
 
 class RealtimeSocketManager(
@@ -62,8 +103,10 @@ class RealtimeSocketManager(
     private val _isConnected = MutableStateFlow(false)
     val isConnected = _isConnected.asStateFlow()
 
-    private val _events = MutableSharedFlow<RealtimeEvent>(extraBufferCapacity = 64)
+    private val _events = MutableSharedFlow<RealtimeEvent>(extraBufferCapacity = 256)
     val events = _events.asSharedFlow()
+
+    fun currentSocketId(): String? = synchronized(lock) { socket?.id() }
 
     fun connect(rooms: Collection<String>) {
         val token = SecureTokenStore.readToken(context)
@@ -192,6 +235,78 @@ class RealtimeSocketManager(
             JSONObject()
                 .put("class_level", room)
                 .put("message_id", messageId)
+        )
+    }
+
+    // =========================================================================
+    // WebRTC Voice Call Signaling Emitters (1:1 compatible with Web & Backend)
+    // =========================================================================
+
+    fun emitStartCall(room: String, callerName: String, hostEmail: String) {
+        socket?.emit(
+            "start_call",
+            JSONObject()
+                .put("class_level", room)
+                .put("caller_name", callerName)
+                .put("hostEmail", hostEmail)
+        )
+    }
+
+    fun emitJoinCall(room: String) {
+        socket?.emit("join_call", JSONObject().put("class_level", room))
+    }
+
+    fun emitLeaveCall(room: String) {
+        socket?.emit("leave_call", JSONObject().put("class_level", room))
+    }
+
+    fun emitEndCall(room: String) {
+        socket?.emit("end_call", JSONObject().put("class_level", room))
+    }
+
+    fun emitWebRtcOffer(room: String, targetSocketId: String, type: String, sdp: String) {
+        val offerObj = JSONObject()
+            .put("type", type.lowercase())
+            .put("sdp", sdp)
+        socket?.emit(
+            "webrtc_offer",
+            JSONObject()
+                .put("class_level", room)
+                .put("targetSocketId", targetSocketId)
+                .put("offer", offerObj)
+        )
+    }
+
+    fun emitWebRtcAnswer(room: String, targetSocketId: String, type: String, sdp: String) {
+        val answerObj = JSONObject()
+            .put("type", type.lowercase())
+            .put("sdp", sdp)
+        socket?.emit(
+            "webrtc_answer",
+            JSONObject()
+                .put("class_level", room)
+                .put("targetSocketId", targetSocketId)
+                .put("answer", answerObj)
+        )
+    }
+
+    fun emitWebRtcIceCandidate(
+        room: String,
+        targetSocketId: String,
+        candidate: String,
+        sdpMid: String?,
+        sdpMLineIndex: Int
+    ) {
+        val candObj = JSONObject()
+            .put("candidate", candidate)
+            .put("sdpMid", sdpMid ?: "")
+            .put("sdpMLineIndex", sdpMLineIndex)
+        socket?.emit(
+            "webrtc_ice_candidate",
+            JSONObject()
+                .put("class_level", room)
+                .put("targetSocketId", targetSocketId)
+                .put("candidate", candObj)
         )
     }
 
@@ -378,7 +493,9 @@ class RealtimeSocketManager(
                 RealtimeEvent.IncomingCall(
                     room = obj.optString("class_level"),
                     callerName = obj.optString("caller_name").ifBlank { "Someone" },
-                    hostEmail = obj.optString("hostEmail")
+                    hostEmail = obj.optString("hostEmail"),
+                    hostSocketId = obj.optString("hostSocketId"),
+                    startTime = obj.optLong("startTime", System.currentTimeMillis())
                 )
             )
         }
@@ -386,6 +503,139 @@ class RealtimeSocketManager(
         s.on("call_ended") { args ->
             val obj = args.firstOrNull() as? JSONObject ?: return@on
             _events.tryEmit(RealtimeEvent.CallEnded(obj.optString("class_level")))
+        }
+
+        s.on("call_peers") { args ->
+            val obj = args.firstOrNull() as? JSONObject ?: return@on
+            try {
+                val room = obj.optString("class_level")
+                val arr = obj.optJSONArray("peers")
+                val peers = mutableListOf<CallPeerInfo>()
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val p = arr.optJSONObject(i) ?: continue
+                        val sid = p.optString("socketId").trim()
+                        if (sid.isNotEmpty()) {
+                            peers.add(
+                                CallPeerInfo(
+                                    socketId = sid,
+                                    name = p.optString("name").ifBlank { "Participant" },
+                                    role = p.optString("role"),
+                                    userId = p.optString("userId")
+                                )
+                            )
+                        }
+                    }
+                }
+                _events.tryEmit(RealtimeEvent.CallPeers(room, peers))
+            } catch (e: Exception) {
+                Log.e(TAG, "parse call_peers", e)
+            }
+        }
+
+        s.on("call_peer_joined") { args ->
+            val obj = args.firstOrNull() as? JSONObject ?: return@on
+            try {
+                val room = obj.optString("class_level")
+                val p = obj.optJSONObject("peer") ?: return@on
+                val sid = p.optString("socketId").trim()
+                if (sid.isNotEmpty()) {
+                    _events.tryEmit(
+                        RealtimeEvent.CallPeerJoined(
+                            room = room,
+                            peer = CallPeerInfo(
+                                socketId = sid,
+                                name = p.optString("name").ifBlank { "Participant" },
+                                role = p.optString("role"),
+                                userId = p.optString("userId")
+                            )
+                        )
+                    )
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "parse call_peer_joined", e)
+            }
+        }
+
+        s.on("call_peer_left") { args ->
+            val obj = args.firstOrNull() as? JSONObject ?: return@on
+            val room = obj.optString("class_level")
+            val sid = obj.optString("socketId").trim()
+            if (sid.isNotEmpty()) {
+                _events.tryEmit(RealtimeEvent.CallPeerLeft(room, sid))
+            }
+        }
+
+        s.on("webrtc_offer") { args ->
+            val obj = args.firstOrNull() as? JSONObject ?: return@on
+            try {
+                val offerObj = obj.optJSONObject("offer") ?: return@on
+                val fromSocketId = obj.optString("fromSocketId").trim()
+                val sdp = offerObj.optString("sdp")
+                val sdpType = offerObj.optString("type", "offer")
+                if (fromSocketId.isNotEmpty() && sdp.isNotEmpty()) {
+                    _events.tryEmit(
+                        RealtimeEvent.WebRtcOffer(
+                            room = obj.optString("class_level"),
+                            fromSocketId = fromSocketId,
+                            fromName = obj.optString("fromName").ifBlank { "Participant" },
+                            fromRole = obj.optString("fromRole"),
+                            sdpType = sdpType,
+                            sdp = sdp
+                        )
+                    )
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "parse webrtc_offer", e)
+            }
+        }
+
+        s.on("webrtc_answer") { args ->
+            val obj = args.firstOrNull() as? JSONObject ?: return@on
+            try {
+                val answerObj = obj.optJSONObject("answer") ?: return@on
+                val fromSocketId = obj.optString("fromSocketId").trim()
+                val sdp = answerObj.optString("sdp")
+                val sdpType = answerObj.optString("type", "answer")
+                if (fromSocketId.isNotEmpty() && sdp.isNotEmpty()) {
+                    _events.tryEmit(
+                        RealtimeEvent.WebRtcAnswer(
+                            room = obj.optString("class_level"),
+                            fromSocketId = fromSocketId,
+                            fromName = obj.optString("fromName").ifBlank { "Participant" },
+                            fromRole = obj.optString("fromRole"),
+                            sdpType = sdpType,
+                            sdp = sdp
+                        )
+                    )
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "parse webrtc_answer", e)
+            }
+        }
+
+        s.on("webrtc_ice_candidate") { args ->
+            val obj = args.firstOrNull() as? JSONObject ?: return@on
+            try {
+                val candObj = obj.optJSONObject("candidate") ?: return@on
+                val fromSocketId = obj.optString("fromSocketId").trim()
+                val candidate = candObj.optString("candidate")
+                if (fromSocketId.isNotEmpty() && candidate.isNotEmpty()) {
+                    _events.tryEmit(
+                        RealtimeEvent.WebRtcIceCandidate(
+                            room = obj.optString("class_level"),
+                            fromSocketId = fromSocketId,
+                            fromName = obj.optString("fromName").ifBlank { "Participant" },
+                            fromRole = obj.optString("fromRole"),
+                            candidate = candidate,
+                            sdpMid = candObj.optString("sdpMid"),
+                            sdpMLineIndex = candObj.optInt("sdpMLineIndex", 0)
+                        )
+                    )
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "parse webrtc_ice_candidate", e)
+            }
         }
     }
 }

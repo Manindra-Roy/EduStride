@@ -5,7 +5,9 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
@@ -42,6 +44,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -58,8 +61,11 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.edustride.app.ui.AppViewModel
+import com.edustride.app.ui.components.ActiveVoiceCallDeckDialog
 import com.edustride.app.ui.components.AmbientMeshBackdrop
 import com.edustride.app.ui.components.AppUpdateSheet
+import com.edustride.app.ui.components.FloatingActiveCallPill
+import com.edustride.app.ui.components.IncomingVoiceCallBanner
 import com.edustride.app.ui.components.ProfileSettingsDialog
 import com.edustride.app.ui.components.SpotlightSearchOverlay
 import com.edustride.app.ui.components.StatusPill
@@ -207,11 +213,45 @@ private fun EduStrideNativeRoot(appViewModel: AppViewModel) {
     }
 
     val user = session.user!!
+    val context = LocalContext.current
+    val callState by appViewModel.callState.collectAsStateWithLifecycle()
     val navController = rememberNavController()
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     var showProfileDialog by remember { mutableStateOf(false) }
     var showSpotlight by remember { mutableStateOf(false) }
+    var pendingCallArgs by remember { mutableStateOf<Triple<String, Boolean, String?>?>(null) }
+
+    val callMicPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val pending = pendingCallArgs
+        pendingCallArgs = null
+        if (granted && pending != null) {
+            appViewModel.callManager.startOrJoinCall(
+                room = pending.first,
+                asHost = pending.second,
+                customRoomLabel = pending.third
+            )
+        } else if (!granted) {
+            Toast.makeText(context, "Microphone permission is required for live voice calls.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun requestVoiceCall(room: String, asHost: Boolean, roomLabel: String? = null) {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            appViewModel.callManager.startOrJoinCall(room = room, asHost = asHost, customRoomLabel = roomLabel)
+        } else {
+            pendingCallArgs = Triple(room, asHost, roomLabel)
+            callMicPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    LaunchedEffect(callState.errorMessage) {
+        val err = callState.errorMessage ?: return@LaunchedEffect
+        Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
+        appViewModel.callManager.clearError()
+    }
 
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route ?: "dashboard"
@@ -453,7 +493,13 @@ private fun EduStrideNativeRoot(appViewModel: AppViewModel) {
                 ) { entry ->
                     val room = entry.arguments?.getString("room")
                     Box(modifier = Modifier.fillMaxSize().padding(top = topOverlayPadding())) {
-                        ClassChatScreen(initialRoom = room, session = session)
+                        ClassChatScreen(
+                            initialRoom = room,
+                            session = session,
+                            onStartOrJoinVoiceCall = { targetRoom, asHost, label ->
+                                requestVoiceCall(targetRoom, asHost, label)
+                            }
+                        )
                     }
                 }
                 composable("register") {
@@ -737,6 +783,39 @@ private fun EduStrideNativeRoot(appViewModel: AppViewModel) {
                     }
                 }
 
+                // Global Incoming Voice Call Banner (WebRTC Phase 2)
+                IncomingVoiceCallBanner(
+                    callInfo = if (!callState.isInCall) callState.incomingBanner else null,
+                    onJoin = { info ->
+                        appViewModel.callManager.dismissIncomingBanner()
+                        val label = appViewModel.callManager.formatRoomLabel(info.room)
+                        requestVoiceCall(info.room, asHost = false, roomLabel = label)
+                        navigateTo("chats?room=${info.room}")
+                    },
+                    onDismiss = { appViewModel.callManager.dismissIncomingBanner() },
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = topOverlayPadding(), start = 12.dp, end = 12.dp)
+                )
+
+                // Minimized Floating Active Voice Call Pill (browse app while talking!)
+                FloatingActiveCallPill(
+                    callState = callState,
+                    onExpand = { appViewModel.callManager.setExpanded(true) },
+                    onToggleMute = { appViewModel.callManager.toggleMute() },
+                    onEndCall = { appViewModel.callManager.leaveOrEndCall(terminateForAll = false) },
+                    modifier = if (currentRoute.startsWith("chats")) {
+                        Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = topOverlayPadding() + 4.dp, start = 14.dp, end = 14.dp)
+                    } else {
+                        Modifier
+                            .align(Alignment.BottomCenter)
+                            .navigationBarsPadding()
+                            .padding(start = 18.dp, end = 18.dp, bottom = 92.dp)
+                    }
+                )
+
                 // Floating In-App Live Notification Toast Banner
                 AnimatedVisibility(
                     visible = session.activeBanner != null,
@@ -797,6 +876,20 @@ private fun EduStrideNativeRoot(appViewModel: AppViewModel) {
             onDismiss = { showSpotlight = false }
         )
     }
+
+    // Expanded Full-Screen Native WebRTC Voice Call Deck
+    ActiveVoiceCallDeckDialog(
+        callState = callState,
+        selfName = user.displayName(),
+        selfRole = user.role,
+        selfProfilePic = user.profilePic,
+        canEndForAll = callState.isHost || user.isStaff,
+        onToggleMute = { appViewModel.callManager.toggleMute() },
+        onToggleSpeaker = { appViewModel.callManager.toggleSpeaker() },
+        onMinimize = { appViewModel.callManager.setExpanded(false) },
+        onLeaveCall = { appViewModel.callManager.leaveOrEndCall(terminateForAll = false) },
+        onEndForEveryone = { appViewModel.callManager.leaveOrEndCall(terminateForAll = true) }
+    )
 
     if (session.showUpdateSheet && session.availableUpdate != null) {
         AppUpdateSheet(

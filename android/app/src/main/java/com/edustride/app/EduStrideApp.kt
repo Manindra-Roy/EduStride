@@ -3,6 +3,7 @@ package com.edustride.app
 import android.app.Application
 import coil.ImageLoader
 import coil.ImageLoaderFactory
+import com.edustride.app.data.call.NativeVoiceCallManager
 import com.edustride.app.data.local.AppPreferences
 import com.edustride.app.data.local.EduStrideDatabase
 import com.edustride.app.data.realtime.RealtimeSocketManager
@@ -21,6 +22,8 @@ class EduStrideApp : Application(), ImageLoaderFactory {
         private set
     lateinit var socketManager: RealtimeSocketManager
         private set
+    lateinit var callManager: NativeVoiceCallManager
+        private set
 
     override fun onCreate() {
         super.onCreate()
@@ -30,6 +33,7 @@ class EduStrideApp : Application(), ImageLoaderFactory {
         database = EduStrideDatabase.getInstance(this)
         cache = CacheRepository(database)
         socketManager = RealtimeSocketManager(this, prefs)
+        callManager = NativeVoiceCallManager(this, socketManager)
     }
 
     override fun newImageLoader(): ImageLoader {

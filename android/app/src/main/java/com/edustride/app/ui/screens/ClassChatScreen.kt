@@ -35,6 +35,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.edustride.app.EduStrideApp
 import com.edustride.app.data.model.*
@@ -56,7 +57,8 @@ private data class ChatRoomItem(val roomKey: String, val label: String, val isBa
 @Composable
 fun ClassChatScreen(
     initialRoom: String?,
-    session: AppSessionState
+    session: AppSessionState,
+    onStartOrJoinVoiceCall: (room: String, asHost: Boolean, roomLabel: String?) -> Unit = { _, _, _ -> }
 ) {
     val c = LocalEduColors.current
     val context = LocalContext.current
@@ -64,6 +66,7 @@ fun ClassChatScreen(
     val api = app.apiClient.api
     val cache = app.cache
     val socket = app.socketManager
+    val callState by app.callManager.state.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     val user = session.user ?: return
 
@@ -390,15 +393,91 @@ fun ClassChatScreen(
                     IconButton(onClick = { searchMode = !searchMode; if (!searchMode) searchQuery = "" }, modifier = Modifier.size(34.dp)) {
                         Icon(Icons.Default.Search, contentDescription = "Search", tint = c.textMuted, modifier = Modifier.size(18.dp))
                     }
+                    val normalizedActiveRoom = CacheRepository.normalizeRoomKey(activeRoom)
+                    val activeRoomLabel = rooms.firstOrNull { it.roomKey.equals(activeRoom, ignoreCase = true) }?.label
+                        ?: app.callManager.formatRoomLabel(normalizedActiveRoom)
+                    val roomActiveCall = callState.activeRoomCalls[normalizedActiveRoom]
+                    val isInThisCall = callState.isInCall && callState.room == normalizedActiveRoom
+
                     IconButton(onClick = {
-                        Toast.makeText(context, "Native WebRTC calls arrive in Phase 2 — use web for live audio calls.", Toast.LENGTH_SHORT).show()
+                        when {
+                            isInThisCall -> app.callManager.setExpanded(true)
+                            roomActiveCall != null -> onStartOrJoinVoiceCall(normalizedActiveRoom, false, activeRoomLabel)
+                            user.isStaff -> onStartOrJoinVoiceCall(normalizedActiveRoom, true, activeRoomLabel)
+                            else -> Toast.makeText(
+                                context,
+                                "No active voice call in this room. You'll be alerted when a teacher starts one.",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
                     }, modifier = Modifier.size(34.dp)) {
-                        Icon(Icons.Default.Call, contentDescription = "Voice Call (Phase 2)", tint = c.textMuted, modifier = Modifier.size(18.dp))
+                        Icon(
+                            if (isInThisCall) Icons.Default.PhoneInTalk else Icons.Default.Call,
+                            contentDescription = when {
+                                isInThisCall -> "Open Active Call"
+                                roomActiveCall != null -> "Join Live Call"
+                                user.isStaff -> "Start Live Voice Call"
+                                else -> "Voice Call"
+                            },
+                            tint = when {
+                                isInThisCall || roomActiveCall != null -> c.success
+                                user.isStaff -> c.accent
+                                else -> c.textMuted
+                            },
+                            modifier = Modifier.size(19.dp)
+                        )
                     }
                 }
                 if (searchMode) {
                     Spacer(Modifier.height(6.dp))
                     SearchInputBar(searchQuery, { searchQuery = it }, "Search messages in lounge...")
+                }
+
+                // Active Room Live Voice Call Join Strip
+                val normalizedRoomForBanner = CacheRepository.normalizeRoomKey(activeRoom)
+                val activeCallInThisRoom = callState.activeRoomCalls[normalizedRoomForBanner]
+                if (activeCallInThisRoom != null && !(callState.isInCall && callState.room == normalizedRoomForBanner)) {
+                    val bannerRoomLabel = rooms.firstOrNull { it.roomKey.equals(activeRoom, ignoreCase = true) }?.label
+                        ?: app.callManager.formatRoomLabel(normalizedRoomForBanner)
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(c.successBg)
+                            .border(1.dp, c.success.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                            .clickable { onStartOrJoinVoiceCall(normalizedRoomForBanner, false, bannerRoomLabel) }
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(Modifier.size(8.dp).clip(CircleShape).background(c.success))
+                        Spacer(Modifier.width(8.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "Live Voice Call Active",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = c.success,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                "${activeCallInThisRoom.callerName} is live • Tap to join",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = c.textSecondary
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = c.success
+                        ) {
+                            Text(
+                                "Join",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
                 }
             }
         }
