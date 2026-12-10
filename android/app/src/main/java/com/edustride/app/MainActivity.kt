@@ -498,6 +498,25 @@ private fun EduStrideNativeRoot(appViewModel: AppViewModel) {
                             session = session,
                             onStartOrJoinVoiceCall = { targetRoom, asHost, label ->
                                 requestVoiceCall(targetRoom, asHost, label)
+                            },
+                            onToggleStudentCalls = { nextEnabled ->
+                                scope.launch {
+                                    appViewModel.setStudentCallsEnabled(nextEnabled)
+                                        .onSuccess { enabled ->
+                                            Toast.makeText(
+                                                context,
+                                                if (enabled) "Student voice calls ON" else "Student voice calls OFF",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                        .onFailure { err ->
+                                            Toast.makeText(
+                                                context,
+                                                err.message ?: "Failed to update call setting",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                }
                             }
                         )
                     }
@@ -798,23 +817,19 @@ private fun EduStrideNativeRoot(appViewModel: AppViewModel) {
                         .padding(top = topOverlayPadding(), start = 12.dp, end = 12.dp)
                 )
 
-                // Minimized Floating Active Voice Call Pill (browse app while talking!)
-                FloatingActiveCallPill(
-                    callState = callState,
-                    onExpand = { appViewModel.callManager.setExpanded(true) },
-                    onToggleMute = { appViewModel.callManager.toggleMute() },
-                    onEndCall = { appViewModel.callManager.leaveOrEndCall(terminateForAll = false) },
-                    modifier = if (currentRoute.startsWith("chats")) {
-                        Modifier
-                            .align(Alignment.TopCenter)
-                            .padding(top = topOverlayPadding() + 4.dp, start = 14.dp, end = 14.dp)
-                    } else {
-                        Modifier
+                // Minimized Floating Active Voice Call Pill on non-chat screens (ClassChat renders it in-flow with zero header overlap)
+                if (!currentRoute.startsWith("chats")) {
+                    FloatingActiveCallPill(
+                        callState = callState,
+                        onExpand = { appViewModel.callManager.setExpanded(true) },
+                        onToggleMute = { appViewModel.callManager.toggleMute() },
+                        onEndCall = { appViewModel.callManager.leaveOrEndCall(terminateForAll = false) },
+                        modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .navigationBarsPadding()
                             .padding(start = 18.dp, end = 18.dp, bottom = 92.dp)
-                    }
-                )
+                    )
+                }
 
                 // Floating In-App Live Notification Toast Banner
                 AnimatedVisibility(

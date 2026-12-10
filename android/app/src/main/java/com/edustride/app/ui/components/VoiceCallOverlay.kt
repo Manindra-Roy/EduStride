@@ -145,16 +145,17 @@ fun IncomingVoiceCallBanner(
 
                     Spacer(Modifier.width(8.dp))
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(
-                            onClick = {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onDismiss()
-                            },
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Box(
                             modifier = Modifier
                                 .size(36.dp)
                                 .clip(CircleShape)
                                 .background(Color(0x22FFFFFF))
+                                .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onDismiss()
+                                },
+                            contentAlignment = Alignment.Center
                         ) {
                             Icon(Icons.Default.Close, contentDescription = "Dismiss", tint = Color(0xFFCBD5E1), modifier = Modifier.size(17.dp))
                         }
@@ -260,15 +261,23 @@ fun FloatingActiveCallPill(
                     )
                 }
 
-                IconButton(
-                    onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onToggleMute()
-                    },
+                Spacer(Modifier.width(8.dp))
+
+                Box(
                     modifier = Modifier
                         .size(36.dp)
                         .clip(CircleShape)
-                        .background(if (callState.isMuted) Color(0x33F43F5E) else Color(0x20FFFFFF))
+                        .background(if (callState.isMuted) Color(0x3DF43F5E) else Color(0x24FFFFFF))
+                        .border(
+                            0.75.dp,
+                            if (callState.isMuted) Color(0x88FB7185) else Color(0x33FFFFFF),
+                            CircleShape
+                        )
+                        .clickable {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onToggleMute()
+                        },
+                    contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         if (callState.isMuted) Icons.Default.MicOff else Icons.Default.Mic,
@@ -278,17 +287,18 @@ fun FloatingActiveCallPill(
                     )
                 }
 
-                Spacer(Modifier.width(6.dp))
+                Spacer(Modifier.width(8.dp))
 
-                IconButton(
-                    onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        onEndCall()
-                    },
+                Box(
                     modifier = Modifier
                         .size(36.dp)
                         .clip(CircleShape)
                         .background(Color(0xFFE11D48))
+                        .clickable {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onEndCall()
+                        },
+                    contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         Icons.Default.CallEnd,

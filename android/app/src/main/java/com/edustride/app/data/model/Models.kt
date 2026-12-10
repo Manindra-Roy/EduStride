@@ -56,6 +56,12 @@ data class ThemeResponse(
     @SerializedName("theme_color") val themeColor: String? = null
 )
 
+data class CallSettingsResponse(
+    val success: Boolean = false,
+    val message: String? = null,
+    @SerializedName("student_calls_enabled") val studentCallsEnabled: Boolean = true
+)
+
 data class ProfilePicResponse(
     val success: Boolean = false,
     val message: String? = null,

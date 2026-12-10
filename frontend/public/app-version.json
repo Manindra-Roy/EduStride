@@ -1,10 +1,10 @@
 {
-  "versionName": "3.7.0",
-  "versionCode": 14,
-  "apkFilename": "EduStride-v3.7.0.apk",
-  "downloadUrl": "https://edustride.in/EduStride-v3.7.0.apk",
+  "versionName": "3.7.1",
+  "versionCode": 15,
+  "apkFilename": "EduStride-v3.7.1.apk",
+  "downloadUrl": "https://edustride.in/EduStride-v3.7.1.apk",
   "fallbackDownloadUrl": "https://api.edustride.in/api/system/download-apk",
-  "releaseNotes": "Phase 2: Native Android WebRTC live voice calls! Start or join encrypted classroom and special batch audio calls natively (interoperable with web), with floating live call pill, mute, speaker/earpiece routing, and live participant roster.",
+  "releaseNotes": "v3.7.1: Students can now initiate voice calls with a live Admin/Teacher ON/OFF toggle, plus fixed minimized call pill mic/hangup overlap and Class Chats header overlap.",
   "forceUpdate": false,
   "minSupportedVersionCode": 1
 }

@@ -193,6 +193,11 @@ class AppViewModel : ViewModel() {
                 }
             }
             launch {
+                safeApiCall { api.getCallSettings() }.onSuccess { resp ->
+                    callManager.setStudentCallsEnabledState(resp.studentCallsEnabled)
+                }
+            }
+            launch {
                 safeApiCall { api.getInitStatus() }.onSuccess { resp ->
                     _state.update { it.copy(systemInitialized = resp.initialized) }
                 }
@@ -562,6 +567,16 @@ class AppViewModel : ViewModel() {
         return res.map {
             prefs.setSystemAccent(accent)
             _state.update { it.copy(systemAccent = accent) }
+        }
+    }
+
+    suspend fun setStudentCallsEnabled(enabled: Boolean): Result<Boolean> {
+        val res = safeApiCall("Failed to update student call setting") {
+            api.updateCallSettings(mapOf("student_calls_enabled" to enabled))
+        }
+        return res.map { resp ->
+            callManager.setStudentCallsEnabledState(resp.studentCallsEnabled)
+            resp.studentCallsEnabled
         }
     }
 

@@ -37,7 +37,8 @@ import {
   Eye,
   EyeOff,
   Menu,
-  Zap
+  Zap,
+  Minimize2
 } from 'lucide-react';
 
 // Custom Voice Message Audio Player Component (EduStride Styling)
@@ -153,6 +154,10 @@ const ClassChat = ({ setAppSidebarOpen }) => {
   const {
     activeCall,
     isMuted,
+    isCallMinimized,
+    setIsCallMinimized,
+    studentCallsEnabled,
+    toggleStudentCalls,
     incomingCall,
     setIncomingCall,
     activeRoomCall,
@@ -1445,18 +1450,32 @@ const ClassChat = ({ setAppSidebarOpen }) => {
 
               <div className="flex items-center gap-2 text-slate-400">
                 {user.role !== 'Student' && (
-                  <button 
-                    onClick={toggleStealthMode}
-                    className={`hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-semibold border transition cursor-pointer shrink-0 select-none ${
-                      isStealthMode 
-                        ? 'bg-slate-500/10 border-slate-500/20 text-slate-400 hover:bg-slate-500/20' 
-                        : 'bg-emerald-500/10 border-emerald-500/20 text-emerald-400 hover:bg-emerald-500/20'
-                    }`}
-                    title={isStealthMode ? "Stealth mode active: You are hidden from online roster" : "Active mode: You are visible in online roster"}
-                  >
-                    {isStealthMode ? <EyeOff size={13} /> : <Eye size={13} />}
-                    <span>{isStealthMode ? 'Stealth Mode (Hidden)' : 'Active Status'}</span>
-                  </button>
+                  <>
+                    <button 
+                      onClick={toggleStudentCalls}
+                      className={`hidden md:flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-semibold border transition cursor-pointer shrink-0 select-none ${
+                        studentCallsEnabled
+                          ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-400 hover:bg-emerald-500/20'
+                          : 'bg-rose-500/10 border-rose-500/25 text-rose-400 hover:bg-rose-500/20'
+                      }`}
+                      title={studentCallsEnabled ? 'Students can start voice calls (click to turn OFF)' : 'Student voice calls are OFF (click to turn ON)'}
+                    >
+                      {studentCallsEnabled ? <Phone size={12} /> : <PhoneOff size={12} />}
+                      <span>Student Calls: {studentCallsEnabled ? 'ON' : 'OFF'}</span>
+                    </button>
+                    <button 
+                      onClick={toggleStealthMode}
+                      className={`hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-semibold border transition cursor-pointer shrink-0 select-none ${
+                        isStealthMode 
+                          ? 'bg-slate-500/10 border-slate-500/20 text-slate-400 hover:bg-slate-500/20' 
+                          : 'bg-emerald-500/10 border-emerald-500/20 text-emerald-400 hover:bg-emerald-500/20'
+                      }`}
+                      title={isStealthMode ? "Stealth mode active: You are hidden from online roster" : "Active mode: You are visible in online roster"}
+                    >
+                      {isStealthMode ? <EyeOff size={13} /> : <Eye size={13} />}
+                      <span>{isStealthMode ? 'Stealth Mode (Hidden)' : 'Active Status'}</span>
+                    </button>
+                  </>
                 )}
 
                 <button 
@@ -1470,7 +1489,19 @@ const ClassChat = ({ setAppSidebarOpen }) => {
                   <Search size={16} />
                 </button>
                 {/* Voice Call button */}
-                {activeRoomCall ? (
+                {activeCall ? (
+                  <button
+                    onClick={() => setIsCallMinimized(false)}
+                    className="p-2 rounded-xl bg-emerald-500/15 text-emerald-400 hover:bg-emerald-500/25 transition cursor-pointer relative animate-pulse"
+                    title="Expand active voice call"
+                  >
+                    <Phone size={16} />
+                    <span className="absolute top-1 right-1 flex h-1.5 w-1.5">
+                      <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
+                      <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-emerald-500"></span>
+                    </span>
+                  </button>
+                ) : activeRoomCall ? (
                   <button 
                     onClick={() => handleStartCall(false)}
                     className="p-2 rounded-xl bg-emerald-500/10 text-emerald-400 hover:bg-emerald-500/20 hover:text-emerald-300 transition cursor-pointer relative animate-pulse"
@@ -1485,10 +1516,18 @@ const ClassChat = ({ setAppSidebarOpen }) => {
                 ) : (
                   <button 
                     onClick={() => handleStartCall(true)}
-                    className="p-2 rounded-xl hover:bg-dark-900/60 text-slate-400 hover:text-white transition cursor-pointer" 
-                    title="Start voice call"
+                    className={`p-2 rounded-xl transition cursor-pointer ${
+                      user.role === 'Student' && !studentCallsEnabled
+                        ? 'opacity-45 text-slate-500 hover:bg-dark-900/40'
+                        : 'hover:bg-dark-900/60 text-slate-400 hover:text-white'
+                    }`}
+                    title={
+                      user.role === 'Student' && !studentCallsEnabled
+                        ? 'Student voice calls are currently disabled by staff'
+                        : 'Start voice call'
+                    }
                   >
-                    <Phone size={16} />
+                    {user.role === 'Student' && !studentCallsEnabled ? <PhoneOff size={16} /> : <Phone size={16} />}
                   </button>
                 )}
                 <div className="relative inline-block">
@@ -1503,18 +1542,35 @@ const ClassChat = ({ setAppSidebarOpen }) => {
                     <MoreVertical size={16} />
                   </button>
                   {showHeaderMenu && (
-                    <div className="absolute right-0 top-full mt-2 w-56 bg-dark-900/95 border border-dark-800 backdrop-blur-md rounded-2xl shadow-2xl z-50 p-1.5 flex flex-col gap-1 text-xs animate-scaleUp">
+                    <div className="absolute right-0 top-full mt-2 w-60 bg-dark-900/95 border border-dark-800 backdrop-blur-md rounded-2xl shadow-2xl z-50 p-1.5 flex flex-col gap-1 text-xs animate-scaleUp">
                       {user.role !== 'Student' && (
-                        <button 
-                          onClick={() => {
-                            toggleStealthMode();
-                            setShowHeaderMenu(false);
-                          }}
-                          className="flex items-center gap-2 px-3 py-2 rounded-xl hover:bg-dark-800 text-slate-200 hover:text-white transition cursor-pointer"
-                        >
-                          {isStealthMode ? <Eye size={14} className="text-emerald-400" /> : <EyeOff size={14} className="text-slate-400" />}
-                          <span>{isStealthMode ? 'Show Active Status' : 'Hide Active Status (Stealth)'}</span>
-                        </button>
+                        <>
+                          <button 
+                            onClick={() => {
+                              toggleStudentCalls();
+                              setShowHeaderMenu(false);
+                            }}
+                            className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl hover:bg-dark-800 text-slate-200 hover:text-white transition cursor-pointer"
+                          >
+                            <span className="flex items-center gap-2">
+                              {studentCallsEnabled ? <Phone size={14} className="text-emerald-400" /> : <PhoneOff size={14} className="text-rose-400" />}
+                              <span>Student Calls</span>
+                            </span>
+                            <span className={`px-1.5 py-0.5 rounded-md text-[10px] font-bold ${studentCallsEnabled ? 'bg-emerald-500/20 text-emerald-400' : 'bg-rose-500/20 text-rose-400'}`}>
+                              {studentCallsEnabled ? 'ON' : 'OFF'}
+                            </span>
+                          </button>
+                          <button 
+                            onClick={() => {
+                              toggleStealthMode();
+                              setShowHeaderMenu(false);
+                            }}
+                            className="flex items-center gap-2 px-3 py-2 rounded-xl hover:bg-dark-800 text-slate-200 hover:text-white transition cursor-pointer"
+                          >
+                            {isStealthMode ? <Eye size={14} className="text-emerald-400" /> : <EyeOff size={14} className="text-slate-400" />}
+                            <span>{isStealthMode ? 'Show Active Status' : 'Hide Active Status (Stealth)'}</span>
+                          </button>
+                        </>
                       )}
                       <button 
                         onClick={() => {
@@ -2339,19 +2395,29 @@ const ClassChat = ({ setAppSidebarOpen }) => {
       )}
 
       {/* --- PREMIUM CALLING OVERLAY SCREEN --- */}
-      {activeCall && (
+      {activeCall && !isCallMinimized && (
         <div className="fixed inset-0 z-[120] bg-dark-950/98 backdrop-blur-lg flex flex-col justify-between p-6 animate-fadeIn text-slate-100 select-none">
           {/* Ambient Background Glow */}
           <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-96 h-96 rounded-full bg-primary-650/10 blur-[150px] pointer-events-none z-0" />
 
           {/* Call Header */}
-          <div className="flex justify-between items-center z-10">
-            <div className="flex items-center gap-2 bg-dark-900/80 border border-dark-800 px-3.5 py-2 rounded-xl text-[10px] text-emerald-400 font-extrabold tracking-wide font-outfit">
-              <span className="relative flex h-2 w-2">
-                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-                <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
-              </span>
-              🔒 SECURE INSTITUTIONAL AUDIO STREAM
+          <div className="flex justify-between items-center gap-3 z-10">
+            <div className="flex items-center gap-2">
+              <button
+                onClick={() => setIsCallMinimized(true)}
+                className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-dark-900/90 border border-dark-800 hover:bg-dark-800 text-slate-200 hover:text-white text-xs font-bold transition active:scale-95 cursor-pointer"
+                title="Minimize call and keep chatting"
+              >
+                <Minimize2 size={14} />
+                <span>Minimize</span>
+              </button>
+              <div className="hidden sm:flex items-center gap-2 bg-dark-900/80 border border-dark-800 px-3.5 py-2 rounded-xl text-[10px] text-emerald-400 font-extrabold tracking-wide font-outfit">
+                <span className="relative flex h-2 w-2">
+                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
+                  <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
+                </span>
+                🔒 SECURE INSTITUTIONAL AUDIO STREAM
+              </div>
             </div>
             
             <CallDurationBadge formatCallDuration={formatCallDuration} />
@@ -2394,7 +2460,7 @@ const ClassChat = ({ setAppSidebarOpen }) => {
               {isMuted ? <MicOff size={18} /> : <Mic size={18} />}
             </button>
 
-            {isCallHost ? (
+            {isCallHost || user.role !== 'Student' ? (
               <div className="flex items-center gap-3">
                 <button
                   onClick={() => handleEndCall(false)}

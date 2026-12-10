@@ -59,6 +59,8 @@ export const CallProvider = ({ children }) => {
 
   const [activeCall, setActiveCall] = useState(null); // { stream: MediaStream, room: string }
   const [isMuted, setIsMuted] = useState(false);
+  const [isCallMinimized, setIsCallMinimized] = useState(false);
+  const [studentCallsEnabled, setStudentCallsEnabled] = useState(true);
   const [callDuration, setCallDuration] = useState(0);
   const [incomingCall, setIncomingCall] = useState(null); // { caller_name, class_level, hostEmail }
   const [activeRoomCall, setActiveRoomCall] = useState(null); // { caller_name, class_level, hostEmail }
@@ -81,6 +83,11 @@ export const CallProvider = ({ children }) => {
   const pendingIceCandidatesRef = useRef(new Map()); // Map<socketId, RTCIceCandidateInit[]>
   const startingCallRef = useRef(false);
   const activeCallsMapRef = useRef(new Map()); // room -> callData
+  const studentCallsEnabledRef = useRef(true);
+
+  useEffect(() => {
+    studentCallsEnabledRef.current = studentCallsEnabled;
+  }, [studentCallsEnabled]);
 
   useEffect(() => {
     navigateRef.current = navigate;
@@ -216,7 +223,9 @@ export const CallProvider = ({ children }) => {
     }
 
     if (socket.connected && activeCallRef.current && callRoom) {
-      if (terminateForAll && isCallHostRef.current) {
+      const currentUser = userRef.current;
+      const isStaff = currentUser && currentUser.role !== 'Student';
+      if (terminateForAll && (isCallHostRef.current || isStaff)) {
         socket.emit('end_call', { class_level: callRoom });
         setActiveRoomCall(null);
       } else {
@@ -229,6 +238,7 @@ export const CallProvider = ({ children }) => {
     isCallHostRef.current = false;
     notifyNativeCallState(false);
     setActiveCall(null);
+    setIsCallMinimized(false);
     setCallDuration(0);
     setIsCallHost(false);
     setIsMuted(false);
@@ -519,6 +529,15 @@ export const CallProvider = ({ children }) => {
       }
     };
 
+    // Hydrate student voice-call permission setting from backend
+    axios.get('/api/system/call-settings')
+      .then((res) => {
+        if (!effectCancelled && typeof res.data?.student_calls_enabled === 'boolean') {
+          setStudentCallsEnabled(res.data.student_calls_enabled);
+        }
+      })
+      .catch(() => {});
+
     if (socket.connected) {
       joinClassrooms();
     } else {
@@ -643,6 +662,25 @@ export const CallProvider = ({ children }) => {
     const handleCallPeerLeft = (data) => {
       if (data?.socketId) {
         closePeerConnection(data.socketId);
+      }
+    };
+
+    const handleCallSettingsUpdated = (data) => {
+      if (typeof data?.student_calls_enabled === 'boolean') {
+        setStudentCallsEnabled(data.student_calls_enabled);
+      }
+    };
+
+    const handleCallError = (data) => {
+      if (data?.message) {
+        if (activeCallRef.current) {
+          handleEndCall(false);
+        }
+        addToast({
+          title: 'Voice Call Notice',
+          description: data.message,
+          type: 'notice'
+        });
       }
     };
 
@@ -793,6 +831,8 @@ export const CallProvider = ({ children }) => {
     socket.on('webrtc_answer', handleWebRtcAnswer);
     socket.on('webrtc_ice_candidate', handleWebRtcIceCandidate);
     socket.on('call_peer_left', handleCallPeerLeft);
+    socket.on('call_settings_updated', handleCallSettingsUpdated);
+    socket.on('call_error', handleCallError);
     socket.on('new_message', handleNewMessageGlobal);
     socket.on('new_study_material', handleNewStudyMaterialGlobal);
     socket.on('new_notice', handleNewNoticeGlobal);
@@ -809,6 +849,8 @@ export const CallProvider = ({ children }) => {
       socket.off('webrtc_answer', handleWebRtcAnswer);
       socket.off('webrtc_ice_candidate', handleWebRtcIceCandidate);
       socket.off('call_peer_left', handleCallPeerLeft);
+      socket.off('call_settings_updated', handleCallSettingsUpdated);
+      socket.off('call_error', handleCallError);
       socket.off('new_message', handleNewMessageGlobal);
       socket.off('new_study_material', handleNewStudyMaterialGlobal);
       socket.off('new_notice', handleNewNoticeGlobal);
@@ -834,6 +876,14 @@ export const CallProvider = ({ children }) => {
     const targetRoom = roomOverride || currentRoomRef.current;
     const currentUser = userRef.current;
     if (!targetRoom || !currentUser) return;
+    if (isHost && currentUser.role === 'Student' && !studentCallsEnabledRef.current) {
+      addToast({
+        title: 'Voice Calls Disabled',
+        description: 'Student voice calls are currently turned off by your teacher or admin.',
+        type: 'notice'
+      });
+      return;
+    }
     if (!socket.connected) {
       alert('Cannot start or join a call while disconnected. Please wait for reconnection.');
       return;
@@ -857,6 +907,7 @@ export const CallProvider = ({ children }) => {
       activeCallRoomRef.current = targetRoom;
       notifyNativeCallState(true);
       setActiveCall(callObj);
+      setIsCallMinimized(false);
       setIsMuted(false);
       setCallDuration(0);
 
@@ -892,7 +943,32 @@ export const CallProvider = ({ children }) => {
     } finally {
       startingCallRef.current = false;
     }
-  }, []);
+  }, [addToast]);
+
+  const toggleStudentCalls = useCallback(async () => {
+    const currentUser = userRef.current;
+    if (!currentUser || currentUser.role === 'Student') return;
+    const nextVal = !studentCallsEnabledRef.current;
+    try {
+      const res = await axios.put('/api/system/call-settings', { student_calls_enabled: nextVal });
+      if (res.data?.success) {
+        setStudentCallsEnabled(Boolean(res.data.student_calls_enabled));
+        addToast({
+          title: res.data.student_calls_enabled ? 'Student Calls Enabled' : 'Student Calls Disabled',
+          description: res.data.student_calls_enabled
+            ? 'Students can now start live voice calls in their rooms.'
+            : 'Only teachers and admins can start new voice calls.',
+          type: 'notice'
+        });
+      }
+    } catch (err) {
+      addToast({
+        title: 'Update Failed',
+        description: err?.response?.data?.message || 'Could not update student call permission.',
+        type: 'notice'
+      });
+    }
+  }, [addToast]);
 
   const joinCallInRoom = useCallback((room) => {
     if (!room) return;
@@ -920,6 +996,10 @@ export const CallProvider = ({ children }) => {
   const callContextValue = useMemo(() => ({
     activeCall,
     isMuted,
+    isCallMinimized,
+    setIsCallMinimized,
+    studentCallsEnabled,
+    toggleStudentCalls,
     incomingCall,
     setIncomingCall,
     activeRoomCall,
@@ -942,6 +1022,9 @@ export const CallProvider = ({ children }) => {
   }), [
     activeCall,
     isMuted,
+    isCallMinimized,
+    studentCallsEnabled,
+    toggleStudentCalls,
     incomingCall,
     activeRoomCall,
     isCallHost,
@@ -1093,10 +1176,18 @@ export const CallProvider = ({ children }) => {
         })}
       </div>
 
-      {/* Floating Call Control Widget (When active call and not on chat page) */}
-      {activeCall && location.pathname !== '/chats' && (
-        <div className="fixed bottom-4 sm:bottom-5 right-4 sm:right-5 z-[200] bg-dark-900/90 backdrop-blur-md border border-emerald-500/30 p-3 sm:p-3.5 rounded-2xl flex items-center justify-between sm:justify-start gap-3 sm:gap-4 shadow-2xl animate-scaleUp text-slate-100 select-none max-w-[calc(100vw-2rem)] sm:max-w-sm">
-          <div className="flex items-center gap-2.5 min-w-0">
+      {/* Floating Call Control Widget (When active call is minimized OR browsing another page) */}
+      {activeCall && (location.pathname !== '/chats' || isCallMinimized) && (
+        <div className="fixed bottom-4 sm:bottom-5 right-4 sm:right-5 z-[200] bg-dark-900/95 backdrop-blur-md border border-emerald-500/40 p-3 sm:p-3.5 rounded-2xl flex items-center justify-between sm:justify-start gap-3 sm:gap-4 shadow-2xl animate-scaleUp text-slate-100 select-none max-w-[calc(100vw-2rem)] sm:max-w-md">
+          <div
+            onClick={() => {
+              setIsCallMinimized(false);
+              if (location.pathname !== '/chats') {
+                navigate('/chats', { state: { targetRoom: activeCall.room || currentRoom } });
+              }
+            }}
+            className="flex items-center gap-2.5 min-w-0 cursor-pointer"
+          >
             <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-gradient-to-tr from-emerald-600 to-teal-500 flex items-center justify-center text-white relative shrink-0 shadow-lg shadow-emerald-950/20">
               <span className="absolute -top-0.5 -right-0.5 flex h-2.5 w-2.5">
                 <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
@@ -1121,7 +1212,7 @@ export const CallProvider = ({ children }) => {
               className={`p-2 rounded-lg border transition active:scale-95 cursor-pointer ${
                 isMuted 
                   ? 'bg-rose-500/15 border-rose-500/30 text-rose-400' 
-                  : 'bg-dark-955 border border-dark-850 hover:bg-dark-850 text-slate-350 hover:text-white'
+                  : 'bg-dark-950 border-dark-800 hover:bg-dark-800 text-slate-300 hover:text-white'
               }`}
               title={isMuted ? 'Unmute microphone' : 'Mute microphone'}
             >
@@ -1129,9 +1220,14 @@ export const CallProvider = ({ children }) => {
             </button>
             
             <button
-              onClick={() => navigate('/chats', { state: { targetRoom: activeCall.room || currentRoom } })}
-              className="p-2 rounded-lg bg-dark-955 border border-dark-850 hover:bg-dark-850 text-slate-350 hover:text-white transition active:scale-95 cursor-pointer"
-              title="Maximize call"
+              onClick={() => {
+                setIsCallMinimized(false);
+                if (location.pathname !== '/chats') {
+                  navigate('/chats', { state: { targetRoom: activeCall.room || currentRoom } });
+                }
+              }}
+              className="p-2 rounded-lg bg-dark-950 border border-dark-800 hover:bg-dark-800 text-slate-300 hover:text-white transition active:scale-95 cursor-pointer"
+              title="Expand call"
             >
               <Maximize2 size={14} />
             </button>

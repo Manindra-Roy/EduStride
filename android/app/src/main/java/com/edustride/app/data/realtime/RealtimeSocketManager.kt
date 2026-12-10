@@ -84,6 +84,8 @@ sealed class RealtimeEvent {
         val sdpMid: String,
         val sdpMLineIndex: Int
     ) : RealtimeEvent()
+    data class CallSettingsUpdated(val studentCallsEnabled: Boolean) : RealtimeEvent()
+    data class CallError(val message: String) : RealtimeEvent()
 }
 
 class RealtimeSocketManager(
@@ -503,6 +505,21 @@ class RealtimeSocketManager(
         s.on("call_ended") { args ->
             val obj = args.firstOrNull() as? JSONObject ?: return@on
             _events.tryEmit(RealtimeEvent.CallEnded(obj.optString("class_level")))
+        }
+
+        s.on("call_settings_updated") { args ->
+            val obj = args.firstOrNull() as? JSONObject ?: return@on
+            if (obj.has("student_calls_enabled")) {
+                _events.tryEmit(RealtimeEvent.CallSettingsUpdated(obj.optBoolean("student_calls_enabled", true)))
+            }
+        }
+
+        s.on("call_error") { args ->
+            val obj = args.firstOrNull() as? JSONObject ?: return@on
+            val msg = obj.optString("message").trim()
+            if (msg.isNotEmpty()) {
+                _events.tryEmit(RealtimeEvent.CallError(msg))
+            }
         }
 
         s.on("call_peers") { args ->

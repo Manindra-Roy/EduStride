@@ -58,7 +58,8 @@ private data class ChatRoomItem(val roomKey: String, val label: String, val isBa
 fun ClassChatScreen(
     initialRoom: String?,
     session: AppSessionState,
-    onStartOrJoinVoiceCall: (room: String, asHost: Boolean, roomLabel: String?) -> Unit = { _, _, _ -> }
+    onStartOrJoinVoiceCall: (room: String, asHost: Boolean, roomLabel: String?) -> Unit = { _, _, _ -> },
+    onToggleStudentCalls: (Boolean) -> Unit = {}
 ) {
     val c = LocalEduColors.current
     val context = LocalContext.current
@@ -376,6 +377,36 @@ fun ClassChatScreen(
                         )
                     }
                     if (user.isStaff) {
+                        val stCallsOn = callState.studentCallsEnabled
+                        Surface(
+                            onClick = { onToggleStudentCalls(!stCallsOn) },
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (stCallsOn) c.successBg else c.dangerBg,
+                            border = androidx.compose.foundation.BorderStroke(
+                                0.75.dp,
+                                if (stCallsOn) c.success.copy(alpha = 0.4f) else c.danger.copy(alpha = 0.4f)
+                            )
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    if (stCallsOn) Icons.Default.Call else Icons.Default.PhoneDisabled,
+                                    contentDescription = "Toggle Student Calls",
+                                    tint = if (stCallsOn) c.success else c.danger,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    if (stCallsOn) "Calls ON" else "Calls OFF",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (stCallsOn) c.success else c.danger,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                        Spacer(Modifier.width(4.dp))
                         IconButton(onClick = {
                             stealthMode = !stealthMode
                             app.prefs.setChatStealth(stealthMode)
@@ -398,30 +429,35 @@ fun ClassChatScreen(
                         ?: app.callManager.formatRoomLabel(normalizedActiveRoom)
                     val roomActiveCall = callState.activeRoomCalls[normalizedActiveRoom]
                     val isInThisCall = callState.isInCall && callState.room == normalizedActiveRoom
+                    val canStartCall = user.isStaff || callState.studentCallsEnabled
 
                     IconButton(onClick = {
                         when {
                             isInThisCall -> app.callManager.setExpanded(true)
                             roomActiveCall != null -> onStartOrJoinVoiceCall(normalizedActiveRoom, false, activeRoomLabel)
-                            user.isStaff -> onStartOrJoinVoiceCall(normalizedActiveRoom, true, activeRoomLabel)
+                            canStartCall -> onStartOrJoinVoiceCall(normalizedActiveRoom, true, activeRoomLabel)
                             else -> Toast.makeText(
                                 context,
-                                "No active voice call in this room. You'll be alerted when a teacher starts one.",
+                                "Student voice calls are currently disabled by staff.",
                                 Toast.LENGTH_SHORT
                             ).show()
                         }
                     }, modifier = Modifier.size(34.dp)) {
                         Icon(
-                            if (isInThisCall) Icons.Default.PhoneInTalk else Icons.Default.Call,
+                            when {
+                                isInThisCall -> Icons.Default.PhoneInTalk
+                                !canStartCall && roomActiveCall == null -> Icons.Default.PhoneDisabled
+                                else -> Icons.Default.Call
+                            },
                             contentDescription = when {
                                 isInThisCall -> "Open Active Call"
                                 roomActiveCall != null -> "Join Live Call"
-                                user.isStaff -> "Start Live Voice Call"
-                                else -> "Voice Call"
+                                canStartCall -> "Start Live Voice Call"
+                                else -> "Voice Calls Disabled"
                             },
                             tint = when {
                                 isInThisCall || roomActiveCall != null -> c.success
-                                user.isStaff -> c.accent
+                                canStartCall -> c.accent
                                 else -> c.textMuted
                             },
                             modifier = Modifier.size(19.dp)
@@ -479,6 +515,22 @@ fun ClassChatScreen(
                         }
                     }
                 }
+            }
+        }
+
+        // In-flow Minimized Active Voice Call Pill (zero overlap with room chips, online count, or message composer)
+        if (callState.isInCall && !callState.isExpanded) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
+            ) {
+                FloatingActiveCallPill(
+                    callState = callState,
+                    onExpand = { app.callManager.setExpanded(true) },
+                    onToggleMute = { app.callManager.toggleMute() },
+                    onEndCall = { app.callManager.leaveOrEndCall(terminateForAll = false) }
+                )
             }
         }
 

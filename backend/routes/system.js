@@ -4,6 +4,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { protect, authorize } from '../middleware/auth.js';
 import SystemSetting from '../models/SystemSetting.js';
+import { getStudentCallsEnabled, setStudentCallsEnabledCache } from '../config/socket.js';
 
 const router = express.Router();
 
@@ -176,6 +177,47 @@ router.put('/theme', protect, authorize('SuperAdmin', 'Teacher'), async (req, re
       success: true,
       message: 'Default system theme color updated successfully',
       theme_color: setting.value
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// @desc    Get voice call settings (whether students can initiate calls)
+// @route   GET /api/system/call-settings
+// @access  Public
+router.get('/call-settings', async (req, res, next) => {
+  try {
+    const enabled = await getStudentCallsEnabled();
+    res.json({ success: true, student_calls_enabled: enabled });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// @desc    Toggle student voice call initiation permission
+// @route   PUT /api/system/call-settings
+// @access  Private (SuperAdmin or Teacher)
+router.put('/call-settings', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+  try {
+    const { student_calls_enabled } = req.body || {};
+    if (typeof student_calls_enabled !== 'boolean') {
+      res.status(400);
+      throw new Error('student_calls_enabled boolean is required');
+    }
+
+    const setting = await SystemSetting.findOneAndUpdate(
+      { key: 'student_calls_enabled' },
+      { $set: { value: student_calls_enabled } },
+      { upsert: true, new: true }
+    );
+
+    setStudentCallsEnabledCache(Boolean(setting.value));
+
+    res.json({
+      success: true,
+      message: setting.value ? 'Student voice calls enabled' : 'Student voice calls disabled',
+      student_calls_enabled: Boolean(setting.value)
     });
   } catch (error) {
     next(error);

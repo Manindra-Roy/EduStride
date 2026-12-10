@@ -4,12 +4,33 @@ import ChatMessage from '../models/ChatMessage.js';
 import ClassLevel from '../models/ClassLevel.js';
 import User from '../models/User.js';
 import SpecialBatch from '../models/SpecialBatch.js';
+import SystemSetting from '../models/SystemSetting.js';
 import { isValidChatAttachmentContent } from '../utils/fileValidation.js';
 
 const activeCalls = new Map(); // normalizedRoom -> callDetails
 const callParticipants = new Map(); // normalizedRoom -> Map<socketId, { socketId, name, role, userId }>
 const roomMembers = new Map(); // normalizedRoom -> Map<socketId, { sender_id, sender_name, sender_role }>
 let ioInstance = null;
+let cachedStudentCallsEnabled = null; // null = not loaded from DB yet (defaults to true)
+
+export const getStudentCallsEnabled = async () => {
+  if (typeof cachedStudentCallsEnabled === 'boolean') return cachedStudentCallsEnabled;
+  try {
+    const setting = await SystemSetting.findOne({ key: 'student_calls_enabled' }).lean();
+    cachedStudentCallsEnabled = setting ? Boolean(setting.value) : true;
+  } catch (err) {
+    console.error('[CallSettings Read Error]:', err.message);
+    return true;
+  }
+  return cachedStudentCallsEnabled;
+};
+
+export const setStudentCallsEnabledCache = (enabled) => {
+  cachedStudentCallsEnabled = Boolean(enabled);
+  if (ioInstance) {
+    ioInstance.emit('call_settings_updated', { student_calls_enabled: cachedStudentCallsEnabled });
+  }
+};
 
 export const getIO = () => ioInstance;
 
@@ -234,6 +255,13 @@ export const initSocket = (server) => {
     if (socket.user?._id) {
       socket.join(`AUTH_USER_${String(socket.user._id)}`);
     }
+
+    // Immediately sync current student voice-call permission toggle to the newly connected client
+    getStudentCallsEnabled()
+      .then((enabled) => {
+        socket.emit('call_settings_updated', { student_calls_enabled: enabled });
+      })
+      .catch(() => {});
 
     // Listen for join_room (with strict RBAC authorization)
     socket.on('join_room', async (class_level) => {
@@ -504,11 +532,20 @@ export const initSocket = (server) => {
     // Real WebRTC Voice Call Signaling
     // =========================================================================
 
-    // Start a call (staff only)
+    // Start a call (staff always allowed; students allowed when student_calls_enabled is ON)
     socket.on('start_call', async (data) => {
       try {
-        if (!isStaffUser(socket.user)) return;
         if (!allowSocketEvent(socket, 'call_ctrl', 15, 10000)) return;
+        const staff = isStaffUser(socket.user);
+        if (!staff) {
+          const studentCallsAllowed = await getStudentCallsEnabled();
+          if (!studentCallsAllowed) {
+            socket.emit('call_error', {
+              message: 'Student voice calls are currently disabled by staff.'
+            });
+            return;
+          }
+        }
         const { class_level } = data || {};
         const room = normalizeRoom(class_level);
         if (!room || room === 'GATE_MONITOR' || room.startsWith('USER_') || !(await canJoinRoom(socket.user, room))) return;

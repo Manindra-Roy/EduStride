@@ -68,6 +68,12 @@ interface EduStrideApi {
     @PUT("api/system/theme")
     suspend fun updateSystemTheme(@Body body: Map<String, @JvmSuppressWildcards Any?>): ThemeResponse
 
+    @GET("api/system/call-settings")
+    suspend fun getCallSettings(): CallSettingsResponse
+
+    @PUT("api/system/call-settings")
+    suspend fun updateCallSettings(@Body body: Map<String, @JvmSuppressWildcards Any?>): CallSettingsResponse
+
     // ========================
     // CLASSES
     // ========================

@@ -65,6 +65,7 @@ data class VoiceCallState(
     val participants: List<CallParticipant> = emptyList(),
     val activeRoomCalls: Map<String, ActiveRoomCallInfo> = emptyMap(),
     val incomingBanner: ActiveRoomCallInfo? = null,
+    val studentCallsEnabled: Boolean = true,
     val errorMessage: String? = null
 )
 
@@ -155,6 +156,10 @@ class NativeVoiceCallManager(
         _state.update { it.copy(errorMessage = null) }
     }
 
+    fun setStudentCallsEnabledState(enabled: Boolean) {
+        _state.update { it.copy(studentCallsEnabled = enabled) }
+    }
+
     fun startOrJoinCall(
         room: String,
         asHost: Boolean,
@@ -169,14 +174,21 @@ class NativeVoiceCallManager(
         }
 
         val existingRoomCall = _state.value.activeRoomCalls[normalizedRoom]
-        val shouldBeHost = (asHost && currentUserIsStaff) ||
+        val studentAllowed = _state.value.studentCallsEnabled
+        val shouldBeHost = (asHost && (currentUserIsStaff || studentAllowed)) ||
             (existingRoomCall != null &&
                 currentUserEmail.isNotEmpty() &&
                 existingRoomCall.hostEmail.equals(currentUserEmail, ignoreCase = true))
 
         if (!shouldBeHost && existingRoomCall == null) {
             _state.update {
-                it.copy(errorMessage = "No active voice call in this room yet.")
+                it.copy(
+                    errorMessage = if (!currentUserIsStaff && !studentAllowed) {
+                        "Student voice calls are currently disabled by staff."
+                    } else {
+                        "No active voice call in this room yet."
+                    }
+                )
             }
             return
         }
@@ -312,6 +324,17 @@ class NativeVoiceCallManager(
                     is RealtimeEvent.WebRtcOffer -> webrtcExecutor.execute { handleWebRtcOfferLocked(ev) }
                     is RealtimeEvent.WebRtcAnswer -> webrtcExecutor.execute { handleWebRtcAnswerLocked(ev) }
                     is RealtimeEvent.WebRtcIceCandidate -> webrtcExecutor.execute { handleWebRtcIceLocked(ev) }
+                    is RealtimeEvent.CallSettingsUpdated -> {
+                        _state.update { it.copy(studentCallsEnabled = ev.studentCallsEnabled) }
+                    }
+                    is RealtimeEvent.CallError -> {
+                        webrtcExecutor.execute {
+                            if (isCallActiveInternal) {
+                                teardownCallLocked(notifyServer = false, terminateForAll = false)
+                            }
+                        }
+                        _state.update { it.copy(errorMessage = ev.message) }
+                    }
                     else -> Unit
                 }
             }
