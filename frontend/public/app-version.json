@@ -1,10 +1,10 @@
 {
-  "versionName": "3.7.1",
-  "versionCode": 15,
-  "apkFilename": "EduStride-v3.7.1.apk",
-  "downloadUrl": "https://edustride.in/EduStride-v3.7.1.apk",
+  "versionName": "3.8.0",
+  "versionCode": 16,
+  "apkFilename": "EduStride-v3.8.0.apk",
+  "downloadUrl": "https://edustride.in/EduStride-v3.8.0.apk",
   "fallbackDownloadUrl": "https://api.edustride.in/api/system/download-apk",
-  "releaseNotes": "v3.7.1: Students can now initiate voice calls with a live Admin/Teacher ON/OFF toggle, plus fixed minimized call pill mic/hangup overlap and Class Chats header overlap.",
+  "releaseNotes": "v3.8.0: Student Session Promotion 2.0 (top-down campus promotion, dry-run preview, per-student exceptions, arrears carry-forward & 1-click rollback), Prepaid & Postpaid tuition billing with per-student overrides, quick-swipe attendance fix, exam score edit/delete, and Render cold-start improvements.",
   "forceUpdate": false,
   "minSupportedVersionCode": 1
 }
