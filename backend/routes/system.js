@@ -5,6 +5,7 @@ import { fileURLToPath } from 'url';
 import { protect, authorize } from '../middleware/auth.js';
 import SystemSetting from '../models/SystemSetting.js';
 import { getStudentCallsEnabled, setStudentCallsEnabledCache } from '../config/socket.js';
+import { getCampusBillingMode, setCampusBillingMode } from '../services/billingService.js';
 
 const router = express.Router();
 
@@ -218,6 +219,34 @@ router.put('/call-settings', protect, authorize('SuperAdmin', 'Teacher'), async 
       success: true,
       message: setting.value ? 'Student voice calls enabled' : 'Student voice calls disabled',
       student_calls_enabled: Boolean(setting.value)
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// @desc    Get campus-wide default tuition fee billing mode ('prepaid' or 'postpaid')
+// @route   GET /api/system/billing-mode
+// @access  Private
+router.get('/billing-mode', protect, async (req, res, next) => {
+  try {
+    const billing_mode = await getCampusBillingMode();
+    res.json({ success: true, billing_mode });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// @desc    Update campus-wide default tuition fee billing mode
+// @route   PUT /api/system/billing-mode
+// @access  Private (SuperAdmin only)
+router.put('/billing-mode', protect, authorize('SuperAdmin'), async (req, res, next) => {
+  try {
+    const billing_mode = await setCampusBillingMode(req.body?.billing_mode);
+    res.json({
+      success: true,
+      billing_mode,
+      message: `Campus fee billing mode updated to ${billing_mode.toUpperCase()}`
     });
   } catch (error) {
     next(error);

@@ -21,6 +21,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.edustride.app.EduStrideApp
+import com.edustride.app.data.model.StudentDto
 import com.edustride.app.data.model.UserDto
 import com.edustride.app.data.remote.safeApiCall
 import com.edustride.app.ui.AppSessionState
@@ -87,6 +88,8 @@ fun ProvisionScreen(
     var showPwd by remember { mutableStateOf(false) }
     var selectedClass by remember { mutableStateOf(session.classes.firstOrNull() ?: "VII") }
     var rollNumber by remember { mutableStateOf("") }
+    var selectedStudentId by remember { mutableStateOf("") }
+    var classStudents by remember { mutableStateOf<List<StudentDto>>(emptyList()) }
     var submitting by remember { mutableStateOf(false) }
 
     // Filters
@@ -120,6 +123,13 @@ fun ProvisionScreen(
     }
 
     LaunchedEffect(user?.id) { loadAccounts() }
+    LaunchedEffect(role, selectedClass, isRootBootstrap) {
+        if (!isRootBootstrap && role == "Student" && selectedClass.isNotBlank()) {
+            selectedStudentId = ""
+            safeApiCall { api.getStudents(classLevel = selectedClass, limit = 500) }
+                .onSuccess { classStudents = it.data ?: emptyList() }
+        }
+    }
     LaunchedEffect(session.classes) {
         if (selectedClass !in session.classes && session.classes.isNotEmpty()) {
             selectedClass = session.classes.first()
@@ -264,14 +274,43 @@ fun ProvisionScreen(
                                     onSelect = { selectedClass = it },
                                     labelMapper = { "Class $it" }
                                 )
-                                Spacer(Modifier.height(10.dp))
-                                OutlinedTextField(
-                                    value = rollNumber,
-                                    onValueChange = { rollNumber = it },
-                                    label = { Text("Student Roll Number (e.g. 01)") },
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
+                                val linkedIds = remember(studentAccounts) {
+                                    studentAccounts.map { it.studentProfileId() }.filter { it.isNotBlank() }.toSet()
+                                }
+                                val unlinkedStudents = remember(classStudents, linkedIds) {
+                                    classStudents.filter { it.id !in linkedIds }
+                                }
+                                if (unlinkedStudents.isNotEmpty()) {
+                                    Spacer(Modifier.height(10.dp))
+                                    Text("Select Unlinked Student (${unlinkedStudents.size})", style = MaterialTheme.typography.labelMedium, color = c.textSecondary)
+                                    Spacer(Modifier.height(6.dp))
+                                    FilterChipRow(
+                                        items = listOf("") + unlinkedStudents.map { it.id },
+                                        selected = selectedStudentId,
+                                        onSelect = { chosenId ->
+                                            selectedStudentId = chosenId
+                                            val matched = unlinkedStudents.firstOrNull { it.id == chosenId }
+                                            if (matched != null) rollNumber = matched.rollNumber
+                                        },
+                                        labelMapper = { sid ->
+                                            if (sid.isBlank()) "Enter Roll Manually"
+                                            else {
+                                                val st = unlinkedStudents.firstOrNull { it.id == sid }
+                                                if (st != null) "#${st.rollNumber} ${st.name}" else sid
+                                            }
+                                        }
+                                    )
+                                }
+                                if (selectedStudentId.isBlank()) {
+                                    Spacer(Modifier.height(10.dp))
+                                    OutlinedTextField(
+                                        value = rollNumber,
+                                        onValueChange = { rollNumber = it },
+                                        label = { Text("Student Roll Number (e.g. 01)") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
                             }
 
                             Spacer(Modifier.height(16.dp))
@@ -286,6 +325,7 @@ fun ProvisionScreen(
                                             role = if (isRootBootstrap) "SuperAdmin" else role,
                                             classLevel = selectedClass,
                                             rollNumber = rollNumber,
+                                            studentId = selectedStudentId.ifBlank { null },
                                             autoLoginIfRoot = isRootBootstrap
                                         )
                                         res.onSuccess {
@@ -293,6 +333,7 @@ fun ProvisionScreen(
                                             email = ""
                                             password = ""
                                             rollNumber = ""
+                                            selectedStudentId = ""
                                             loadAccounts()
                                         }.onFailure {
                                             feedback = false to (it.message ?: "Failed to create account")

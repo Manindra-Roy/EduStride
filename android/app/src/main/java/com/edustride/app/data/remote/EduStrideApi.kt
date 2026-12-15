@@ -103,6 +103,8 @@ interface EduStrideApi {
         @Query("class_level") classLevel: String? = null,
         @Query("search") search: String? = null,
         @Query("fee_status") feeStatus: String? = null,
+        @Query("status") status: String? = null,
+        @Query("include_graduated") includeGraduated: String? = null,
         @Query("page") page: Int = 1,
         @Query("limit") limit: Int = 500
     ): ApiDataResponse<List<StudentDto>>
@@ -132,8 +134,17 @@ interface EduStrideApi {
     @POST("api/students/attendance/bulk")
     suspend fun saveBulkAttendance(@Body body: Map<String, @JvmSuppressWildcards Any?>): ApiMessageResponse
 
+    @PATCH("api/students/{id}/attendance")
+    suspend fun patchStudentAttendance(
+        @Path("id") id: String,
+        @Body body: Map<String, @JvmSuppressWildcards Any?>
+    ): ApiMessageResponse
+
     @GET("api/students/{id}/attendance")
-    suspend fun getStudentAttendance(@Path("id") id: String): ApiDataResponse<List<DailyAttendanceLogDto>>
+    suspend fun getStudentAttendance(
+        @Path("id") id: String,
+        @Query("scope") scope: String? = null
+    ): ApiDataResponse<List<DailyAttendanceLogDto>>
 
     @POST("api/students/{id}/test-scores")
     suspend fun addSchoolTestScore(
@@ -141,11 +152,46 @@ interface EduStrideApi {
         @Body body: Map<String, @JvmSuppressWildcards Any?>
     ): ApiDataResponse<StudentDto>
 
+    @PUT("api/students/{id}/test-scores/{scoreId}")
+    suspend fun updateSchoolTestScore(
+        @Path("id") id: String,
+        @Path("scoreId") scoreId: String,
+        @Body body: Map<String, @JvmSuppressWildcards Any?>
+    ): ApiDataResponse<StudentDto>
+
+    @DELETE("api/students/{id}/test-scores/{scoreId}")
+    suspend fun deleteSchoolTestScore(
+        @Path("id") id: String,
+        @Path("scoreId") scoreId: String
+    ): ApiDataResponse<StudentDto>
+
     @POST("api/students/{id}/tuition-test-scores")
     suspend fun addTuitionTestScore(
         @Path("id") id: String,
         @Body body: Map<String, @JvmSuppressWildcards Any?>
     ): ApiDataResponse<StudentDto>
+
+    @PUT("api/students/{id}/tuition-test-scores/{scoreId}")
+    suspend fun updateTuitionTestScore(
+        @Path("id") id: String,
+        @Path("scoreId") scoreId: String,
+        @Body body: Map<String, @JvmSuppressWildcards Any?>
+    ): ApiDataResponse<StudentDto>
+
+    @DELETE("api/students/{id}/tuition-test-scores/{scoreId}")
+    suspend fun deleteTuitionTestScore(
+        @Path("id") id: String,
+        @Path("scoreId") scoreId: String
+    ): ApiDataResponse<StudentDto>
+
+    @POST("api/students/promote/preview")
+    suspend fun previewPromotion(@Body body: Map<String, @JvmSuppressWildcards Any?>): ApiDataResponse<PromotePreviewDataDto>
+
+    @GET("api/students/promote/batches")
+    suspend fun getPromotionBatches(): ApiDataResponse<List<PromoteBatchHistoryItemDto>>
+
+    @POST("api/students/promote/rollback")
+    suspend fun rollbackPromotion(@Body body: Map<String, @JvmSuppressWildcards Any?>): PromoteRollbackResponse
 
     @POST("api/students/promote")
     suspend fun promoteStudents(@Body body: Map<String, @JvmSuppressWildcards Any?>): PromoteResponse
@@ -213,6 +259,9 @@ interface EduStrideApi {
 
     @PUT("api/fees/manual")
     suspend fun updateManualFee(@Body body: Map<String, @JvmSuppressWildcards Any?>): ApiDataResponse<FeeLedgerDto>
+
+    @PUT("api/fees/arrears")
+    suspend fun updateFeeArrears(@Body body: Map<String, @JvmSuppressWildcards Any?>): ApiDataResponse<FeeLedgerDto>
 
     // ========================
     // SPECIAL BATCHES
@@ -388,4 +437,12 @@ interface EduStrideApi {
     suspend fun sendCustomEmail(
         @Body body: Map<String, @JvmSuppressWildcards Any?>
     ): ApiDataResponse<List<EmailRecipientDto>>
+
+    @GET("api/system/billing-mode")
+    suspend fun getBillingMode(): BillingModeResponse
+
+    @PUT("api/system/billing-mode")
+    suspend fun updateBillingMode(
+        @Body body: Map<String, @JvmSuppressWildcards Any?>
+    ): BillingModeResponse
 }

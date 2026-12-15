@@ -1,4 +1,6 @@
 import express from 'express';
+import crypto from 'crypto';
+import mongoose from 'mongoose';
 import Student from '../models/Student.js';
 import FeeLedger from '../models/FeeLedger.js';
 import User from '../models/User.js';
@@ -7,18 +9,33 @@ import Timetable from '../models/Timetable.js';
 import ClassLevel from '../models/ClassLevel.js';
 import SpecialBatch from '../models/SpecialBatch.js';
 import GateEntryLog from '../models/GateEntryLog.js';
+import FingerprintTemplate from '../models/FingerprintTemplate.js';
 import { protect, authorize } from '../middleware/auth.js';
 import { deleteFromCloud } from '../services/cloudStorage.js';
-import { disconnectUserSockets } from '../config/socket.js';
+import { getIO, disconnectUserSockets } from '../config/socket.js';
 import {
   getISTParts,
   makeSheetLockKey,
   withSheetLock,
+  resolveActiveSessionForClass,
   recalculateRollNumbers,
   recalculateMonthlyAttendance,
   emitAttendanceUpdated
 } from '../services/attendanceSync.js';
+import {
+  computeOutgoingFeeArrears,
+  isAlreadyPromotedForYear,
+  sortPromotionMappingsTopDown,
+  resolveStudentPromotionAction,
+  buildGraduatedRollNumber,
+  startOfDayUTC
+} from '../services/promotionService.js';
 import { enqueueHardwareDeletesForStudent } from './biometric.js';
+import {
+  getCampusBillingMode,
+  evaluateStudentCurrentFeeStatus,
+  VALID_STUDENT_BILLING_MODES
+} from '../services/billingService.js';
 
 const router = express.Router();
 const DAYS_OF_WEEK_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
@@ -39,50 +56,49 @@ const parseValidDateString = (rawDate) => {
   return { cleanDateStr, normalizedDate };
 };
 
+const buildEmptyMonths = () => MONTH_NAMES.map(m => ({
+  month_name: m,
+  status: 'Unpaid',
+  amount_paid: 0,
+  payment_date: null,
+  receipt_id: null,
+  transaction_method: null,
+  transactions: []
+}));
+
 // Helper to initialize 12-month ledger for a student (queries unique student_id, uses IST year)
 const initializeFeeLedger = async (studentId, year = Number(getISTParts().dateStr.slice(0, 4))) => {
-  const months = MONTH_NAMES.map(m => ({
-    month_name: m,
-    status: 'Unpaid',
-    amount_paid: 0,
-    payment_date: null,
-    receipt_id: null,
-    transaction_method: null
-  }));
-
   const exists = await FeeLedger.findOne({ student_id: studentId });
   if (!exists) {
     await FeeLedger.create({
       student_id: studentId,
       year,
-      months
+      months: buildEmptyMonths()
     });
   }
 };
 
-// Helper to reset an existing fee ledger or create it if missing (avoids unique student_id violations)
-const resetOrCreateFeeLedger = async (studentId, year) => {
-  const months = MONTH_NAMES.map(m => ({
-    month_name: m,
-    status: 'Unpaid',
-    amount_paid: 0,
-    payment_date: null,
-    receipt_id: null,
-    transaction_method: null
-  }));
-
-  const ledger = await FeeLedger.findOne({ student_id: studentId });
-  if (ledger) {
-    ledger.year = Number(year);
-    ledger.months = months;
-    await ledger.save();
-  } else {
-    await FeeLedger.create({
-      student_id: studentId,
-      year: Number(year),
-      months
-    });
+const runWithOptionalTransaction = async (work) => {
+  let session = null;
+  try {
+    session = await mongoose.startSession();
+    return await session.withTransaction(async () => work(session));
+  } catch (txErr) {
+    const isStandaloneUnsupported =
+      txErr?.code === 20 ||
+      /Transaction numbers are only allowed on a replica set/i.test(txErr?.message || '');
+    if (!isStandaloneUnsupported) throw txErr;
+    return await work(null);
+  } finally {
+    if (session) {
+      await session.endSession().catch(() => {});
+    }
   }
+};
+
+const computePendingArrears = (ledger) => {
+  if (!ledger || ledger.arrears_status !== 'Pending') return 0;
+  return Math.max(0, (Number(ledger.arrears_balance) || 0) - (Number(ledger.arrears_paid) || 0));
 };
 
 // @desc    Get all students (with search, filter, pagination)
@@ -90,12 +106,13 @@ const resetOrCreateFeeLedger = async (studentId, year) => {
 // @access  Private
 router.get('/', protect, async (req, res, next) => {
   try {
-    const { class_level, search, fee_status, page = 1, limit = 10 } = req.query;
+    const { class_level, search, fee_status, status, include_graduated, page = 1, limit = 10 } = req.query;
     const cleanSearch = typeof search === 'string' && search.trim() ? search.trim() : '';
     const cleanClassLevel = typeof class_level === 'string' && class_level.trim() ? class_level.trim().toUpperCase() : '';
-    const cleanFeeStatus = typeof fee_status === 'string' && ['Paid', 'Unpaid', 'Partial/Pending'].includes(fee_status)
+    const cleanFeeStatus = typeof fee_status === 'string' && ['Paid', 'Unpaid', 'Partial/Pending', 'Not Due Yet'].includes(fee_status)
       ? fee_status
       : '';
+    const cleanStatus = typeof status === 'string' && status.trim() ? status.trim() : '';
 
     const query = {};
 
@@ -120,8 +137,14 @@ router.get('/', protect, async (req, res, next) => {
       }
     } else {
       // Admin/Teacher filtering
+      if (cleanStatus === 'Active' || cleanStatus === 'Inactive') {
+        query.status = cleanStatus;
+      }
       if (cleanClassLevel && cleanClassLevel !== 'ALL') {
         query.class_level = cleanClassLevel;
+      } else if (include_graduated !== 'true' && cleanStatus !== 'Inactive' && cleanStatus !== 'ALL') {
+        // Keep active campus rosters and fee ledgers free of historical GRADUATED alumni
+        query.class_level = { $ne: 'GRADUATED' };
       }
       if (cleanSearch) {
         const escapedSearch = cleanSearch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -132,49 +155,58 @@ router.get('/', protect, async (req, res, next) => {
       }
     }
 
-    const ist = getISTParts();
-    const currentMonthName = MONTH_NAMES[Number(ist.dateStr.slice(5, 7)) - 1];
-
-    // Handle fee status filter (Only for Admin/Teacher)
-    if (cleanFeeStatus && req.user.role !== 'Student') {
-      const ledgers = await FeeLedger.find({
-        months: {
-          $elemMatch: {
-            month_name: currentMonthName,
-            status: cleanFeeStatus
-          }
-        }
-      }).select('student_id').lean();
-      const studentIds = ledgers.map(l => l.student_id);
-      query._id = { $in: studentIds };
-      if (cleanFeeStatus === 'Unpaid') {
-        query.is_free_tier = { $ne: true };
-      }
-    }
+    const [ist, campusBillingMode] = [getISTParts(), await getCampusBillingMode()];
 
     const pageNum = Math.max(1, parseInt(page, 10) || 1);
-    const limitNum = Math.min(1000, Math.max(1, parseInt(limit, 10) || 10));
-    const count = await Student.countDocuments(query);
-    const pages = Math.max(1, Math.ceil(count / limitNum));
-    const skip = (pageNum - 1) * limitNum;
-
-    const students = await Student.find(query)
-      .sort({ class_level: 1, roll_number: 1 })
-      .skip(skip)
-      .limit(limitNum)
-      .lean();
-
-    // Batch-fetch all required FeeLedgers in ONE MongoDB query
+    const limitNum = Math.min(5000, Math.max(1, parseInt(limit, 10) || 10));
     const isStudent = req.user.role === 'Student';
     const selfIdStr = req.user.studentProfile?.toString() || '';
-    const ledgerTargetIds = students
-      .filter(s => !s.is_free_tier && (!isStudent || s._id.toString() === selfIdStr))
-      .map(s => s._id);
 
+    let students;
+    let count;
+    let pages;
     const ledgerMap = new Map();
-    if (ledgerTargetIds.length > 0) {
-      const ledgers = await FeeLedger.find({ student_id: { $in: ledgerTargetIds } }).lean();
-      ledgers.forEach(l => ledgerMap.set(l.student_id.toString(), l));
+
+    if (cleanFeeStatus && req.user.role !== 'Student') {
+      // Mixed Prepaid + Postpaid campuses can evaluate different target months per student,
+      // so compute effective status across candidate students before paginating.
+      if (cleanFeeStatus === 'Unpaid' || cleanFeeStatus === 'Not Due Yet' || cleanFeeStatus === 'Partial/Pending') {
+        query.is_free_tier = { $ne: true };
+      }
+      const candidates = await Student.find(query)
+        .sort({ class_level: 1, roll_number: 1 })
+        .lean();
+      const candIds = candidates.filter(s => !s.is_free_tier).map(s => s._id);
+      if (candIds.length > 0) {
+        const ledgers = await FeeLedger.find({ student_id: { $in: candIds } }).lean();
+        ledgers.forEach(l => ledgerMap.set(l.student_id.toString(), l));
+      }
+      const matched = candidates.filter(s => {
+        const l = ledgerMap.get(s._id.toString()) || null;
+        return evaluateStudentCurrentFeeStatus(s, l, campusBillingMode, ist).feeStatus === cleanFeeStatus;
+      });
+      count = matched.length;
+      pages = Math.max(1, Math.ceil(count / limitNum));
+      const skip = (pageNum - 1) * limitNum;
+      students = matched.slice(skip, skip + limitNum);
+    } else {
+      count = await Student.countDocuments(query);
+      pages = Math.max(1, Math.ceil(count / limitNum));
+      const skip = (pageNum - 1) * limitNum;
+      students = await Student.find(query)
+        .sort({ class_level: 1, roll_number: 1 })
+        .skip(skip)
+        .limit(limitNum)
+        .lean();
+
+      const ledgerTargetIds = students
+        .filter(s => !s.is_free_tier && (!isStudent || s._id.toString() === selfIdStr))
+        .map(s => s._id);
+
+      if (ledgerTargetIds.length > 0) {
+        const ledgers = await FeeLedger.find({ student_id: { $in: ledgerTargetIds } }).lean();
+        ledgers.forEach(l => ledgerMap.set(l.student_id.toString(), l));
+      }
     }
 
     // Attach fee status to results for tables, with role-based redactions
@@ -183,27 +215,34 @@ router.get('/', protect, async (req, res, next) => {
 
       let ledger = null;
       let currentFeeStatus = 'Hidden';
+      let arrearsBalance = 0;
+      let effectiveBillingMode = null;
+      let activeBillingMonth = null;
 
       if (isStudent && !isSelf) {
         currentFeeStatus = 'Hidden';
-      } else if (student.is_free_tier) {
-        currentFeeStatus = 'Exempt';
       } else {
-        ledger = ledgerMap.get(student._id.toString()) || null;
-        const monthEntry = ledger?.months?.find(m => m.month_name === currentMonthName);
-        currentFeeStatus = monthEntry?.status || 'Unpaid';
+        if (!student.is_free_tier) {
+          ledger = ledgerMap.get(student._id.toString()) || null;
+          arrearsBalance = computePendingArrears(ledger);
+        }
+        const evalFee = evaluateStudentCurrentFeeStatus(student, ledger, campusBillingMode, ist);
+        currentFeeStatus = evalFee.feeStatus;
+        effectiveBillingMode = evalFee.effectiveBillingMode;
+        activeBillingMonth = evalFee.activeBillingMonth;
       }
 
       const studentObj = { ...student };
 
       if (isStudent && !isSelf) {
-        // Redact classmate sensitive data (including scholarship/free-tier status)
+        // Redact classmate sensitive data (including scholarship/free-tier & billing metadata)
         studentObj.primary_contact = 'Private';
         studentObj.secondary_contact = 'Private';
         studentObj.parent_name = 'Private';
         studentObj.parent_email = 'Private';
         studentObj.monthly_fee = 0;
         studentObj.is_free_tier = false;
+        studentObj.fee_billing_mode = 'inherit';
         studentObj.test_scores = [];
         studentObj.tuition_test_scores = [];
         studentObj.attendance_history = [];
@@ -213,15 +252,76 @@ router.get('/', protect, async (req, res, next) => {
       return {
         ...studentObj,
         fee_status: currentFeeStatus,
+        effective_billing_mode: effectiveBillingMode,
+        active_billing_month: activeBillingMonth,
+        arrears_balance: arrearsBalance,
         ledger
       };
     });
 
     res.json({
       success: true,
+      campus_billing_mode: campusBillingMode,
       count,
       pages,
       data: studentDataWithFees
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// @desc    Get recent promotion batch runs for audit & rollback
+// @route   GET /api/students/promote/batches
+// @access  Private (SuperAdmin only)
+router.get('/promote/batches', protect, authorize('SuperAdmin'), async (req, res, next) => {
+  try {
+    const batches = await Student.aggregate([
+      { $match: { 'academic_history.promotion_batch_id': { $exists: true, $ne: '' } } },
+      { $unwind: '$academic_history' },
+      { $match: { 'academic_history.promotion_batch_id': { $exists: true, $ne: '' } } },
+      {
+        $group: {
+          _id: '$academic_history.promotion_batch_id',
+          promoted_at: { $max: '$academic_history.promoted_at' },
+          academic_year: { $first: '$academic_history.academic_year' },
+          promoted_to_year: { $first: '$academic_history.promoted_to_year' },
+          totalStudents: { $sum: 1 },
+          promotedCount: {
+            $sum: { $cond: [{ $eq: ['$academic_history.promotion_status', 'Promoted'] }, 1, 0] }
+          },
+          retainedCount: {
+            $sum: { $cond: [{ $eq: ['$academic_history.promotion_status', 'Retained'] }, 1, 0] }
+          },
+          graduatedCount: {
+            $sum: { $cond: [{ $eq: ['$academic_history.promotion_status', 'Graduated'] }, 1, 0] }
+          },
+          totalArrearsCarried: {
+            $sum: { $ifNull: ['$academic_history.arrears_carried_forward', 0] }
+          },
+          sourceClasses: { $addToSet: '$academic_history.class_level' },
+          targetClasses: { $addToSet: '$academic_history.target_class_level' }
+        }
+      },
+      { $sort: { promoted_at: -1 } },
+      { $limit: 10 }
+    ]);
+
+    res.json({
+      success: true,
+      data: batches.map(b => ({
+        promotionBatchId: b._id,
+        promotedAt: b.promoted_at,
+        academicYear: b.academic_year,
+        promotedToYear: b.promoted_to_year,
+        totalStudents: b.totalStudents,
+        promotedCount: b.promotedCount,
+        retainedCount: b.retainedCount,
+        graduatedCount: b.graduatedCount,
+        totalArrearsCarried: b.totalArrearsCarried,
+        sourceClasses: (b.sourceClasses || []).filter(Boolean).sort(),
+        targetClasses: (b.targetClasses || []).filter(Boolean).sort()
+      }))
     });
   } catch (error) {
     next(error);
@@ -245,12 +345,21 @@ router.get('/:id', protect, async (req, res, next) => {
       throw new Error('Student not found');
     }
 
-    const ledger = await FeeLedger.findOne({ student_id: student._id });
+    const [ledger, campusBillingMode] = await Promise.all([
+      FeeLedger.findOne({ student_id: student._id }),
+      getCampusBillingMode()
+    ]);
+    const evalFee = evaluateStudentCurrentFeeStatus(student, ledger, campusBillingMode);
 
     res.json({
       success: true,
       data: {
         ...student.toObject(),
+        fee_status: evalFee.feeStatus,
+        effective_billing_mode: evalFee.effectiveBillingMode,
+        active_billing_month: evalFee.activeBillingMonth,
+        campus_billing_mode: campusBillingMode,
+        arrears_balance: computePendingArrears(ledger),
         ledger
       }
     });
@@ -274,7 +383,8 @@ router.post('/', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, n
       status,
       joining_date,
       monthly_fee,
-      is_free_tier
+      is_free_tier,
+      fee_billing_mode
     } = req.body || {};
 
     if (typeof class_level !== 'string' || !class_level.trim()) {
@@ -299,6 +409,14 @@ router.post('/', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, n
       throw new Error('monthly_fee must be a non-negative finite number');
     }
     const feeVal = freeTier ? 0 : parsedFee;
+    let cleanBillingMode = 'inherit';
+    if (fee_billing_mode !== undefined && fee_billing_mode !== null && fee_billing_mode !== '') {
+      cleanBillingMode = String(fee_billing_mode).trim().toLowerCase();
+      if (!VALID_STUDENT_BILLING_MODES.includes(cleanBillingMode)) {
+        res.status(400);
+        throw new Error('fee_billing_mode must be inherit, prepaid, or postpaid');
+      }
+    }
 
     let parsedJoiningDate = new Date();
     if (joining_date !== undefined && joining_date !== null && joining_date !== '') {
@@ -320,8 +438,10 @@ router.post('/', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, n
       secondary_contact: secondary_contact || primary_contact,
       status: status || 'Active',
       joining_date: parsedJoiningDate,
+      current_session_start: parsedJoiningDate,
       monthly_fee: feeVal,
-      is_free_tier: freeTier
+      is_free_tier: freeTier,
+      fee_billing_mode: cleanBillingMode
     });
 
     // Auto-create FeeLedger
@@ -365,7 +485,8 @@ router.put('/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, res,
       status,
       joining_date,
       monthly_fee,
-      is_free_tier
+      is_free_tier,
+      fee_billing_mode
     } = req.body || {};
 
     const updateFields = {};
@@ -427,6 +548,14 @@ router.put('/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, res,
         throw new Error('monthly_fee must be a non-negative number');
       }
       updateFields.monthly_fee = student.is_free_tier ? 0 : parsedFee;
+    }
+    if (fee_billing_mode !== undefined && fee_billing_mode !== null && fee_billing_mode !== '') {
+      const normalizedBillingMode = String(fee_billing_mode).trim().toLowerCase();
+      if (!VALID_STUDENT_BILLING_MODES.includes(normalizedBillingMode)) {
+        res.status(400);
+        throw new Error('fee_billing_mode must be inherit, prepaid, or postpaid');
+      }
+      updateFields.fee_billing_mode = normalizedBillingMode;
     }
 
     const updatedStudent = await Student.findByIdAndUpdate(
@@ -677,24 +806,34 @@ router.post('/attendance/bulk', protect, authorize('SuperAdmin', 'Teacher'), asy
 
     // Serialize manual attendance save with concurrent biometric gate scans on the same sheet
     const lockKey = makeSheetLockKey(cleanClassLevel, cleanDateStr, cleanSession);
+    const partialMerge = req.body?.partial_merge === true;
     await withSheetLock(lockKey, async () => {
-      // Preserve any existing biometric entry/exit remarks when teachers save manual attendance
+      // Preserve any existing biometric entry/exit remarks (and unmentioned classmates if partial_merge)
       const existingSheet = await Attendance.findOne({
         class_level: cleanClassLevel,
         date: normalizedDate,
         session_name: cleanSession
       }).lean();
       const existingRemarksByStudent = new Map();
+      const dedupedRecords = new Map();
       if (existingSheet && Array.isArray(existingSheet.records)) {
         existingSheet.records.forEach(r => {
-          if (r.student && r.remarks) {
-            existingRemarksByStudent.set(r.student.toString(), r.remarks);
+          if (!r.student) return;
+          const sid = r.student.toString();
+          if (r.remarks) {
+            existingRemarksByStudent.set(sid, r.remarks);
+          }
+          if (partialMerge) {
+            dedupedRecords.set(sid, {
+              student: sid,
+              status: r.status || 'Absent',
+              remarks: r.remarks || ''
+            });
           }
         });
       }
 
       // Deduplicate by student_id & guard against null entries (last-write-wins prevents >100% monthly tally)
-      const dedupedRecords = new Map();
       for (const record of attendance_list) {
         if (!record || !record.student_id) continue;
         const sid = String(record.student_id).trim();
@@ -739,6 +878,116 @@ router.post('/attendance/bulk', protect, authorize('SuperAdmin', 'Teacher'), asy
   }
 });
 
+// @desc    Merge single-student attendance update (e.g. Android quick swipe) without overwriting classmates
+// @route   PATCH /api/students/:id/attendance
+// @access  Private (Admin/Teacher)
+router.patch('/:id/attendance', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+  try {
+    const student = await Student.findById(req.params.id).select('_id name class_level status').lean();
+    if (!student) {
+      res.status(404);
+      throw new Error('Student not found');
+    }
+
+    const { date, status = 'Present', session_name, remarks } = req.body || {};
+    if (typeof status !== 'string' || !ALLOWED_ATTENDANCE_STATUSES.includes(status)) {
+      res.status(400);
+      throw new Error(`Invalid attendance status. Must be one of: ${ALLOWED_ATTENDANCE_STATUSES.join(', ')}`);
+    }
+
+    const istNow = getISTParts();
+    const rawDate = (typeof date === 'string' && date.trim()) ? date.trim() : istNow.dateStr;
+    const parsedDate = parseValidDateString(rawDate);
+    if (!parsedDate) {
+      res.status(400);
+      throw new Error('Invalid date format. Expected YYYY-MM-DD');
+    }
+
+    const { cleanDateStr, normalizedDate } = parsedDate;
+    const trackingMonth = cleanDateStr.substring(0, 7);
+    const cleanClassLevel = String(student.class_level || '').trim().toUpperCase();
+    const cleanSession = (typeof session_name === 'string' && session_name.trim() && session_name.trim() !== 'General Session')
+      ? session_name.trim()
+      : await resolveActiveSessionForClass(cleanClassLevel, cleanDateStr, istNow.totalMinutes);
+
+    const lockKey = makeSheetLockKey(cleanClassLevel, cleanDateStr, cleanSession);
+    await withSheetLock(lockKey, async () => {
+      const applyUpdate = async () => {
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const sheet = await Attendance.findOne({
+            class_level: cleanClassLevel,
+            date: normalizedDate,
+            session_name: cleanSession
+          });
+          if (!sheet) return false;
+
+          const rec = sheet.records.find(r => r.student && r.student.toString() === String(student._id));
+          if (rec) {
+            rec.status = status;
+            if (remarks !== undefined) rec.remarks = String(remarks);
+          } else {
+            sheet.records.push({
+              student: student._id,
+              status,
+              remarks: remarks !== undefined ? String(remarks) : ''
+            });
+          }
+
+          try {
+            await sheet.save();
+            return true;
+          } catch (saveErr) {
+            if (saveErr?.name === 'VersionError' && attempt < 2) continue;
+            throw saveErr;
+          }
+        }
+        return false;
+      };
+
+      const updated = await applyUpdate();
+      if (!updated) {
+        try {
+          await Attendance.create({
+            class_level: cleanClassLevel,
+            date: normalizedDate,
+            session_name: cleanSession,
+            records: [{
+              student: student._id,
+              status,
+              remarks: remarks !== undefined ? String(remarks) : ''
+            }]
+          });
+        } catch (createErr) {
+          if (createErr?.code === 11000) {
+            await applyUpdate();
+          } else {
+            throw createErr;
+          }
+        }
+      }
+    });
+
+    await recalculateMonthlyAttendance(cleanClassLevel, trackingMonth);
+    emitAttendanceUpdated({
+      class_level: cleanClassLevel,
+      date: cleanDateStr,
+      session_name: cleanSession,
+      student_id: student._id,
+      student_name: student.name,
+      source: 'quick_swipe'
+    });
+
+    res.json({
+      success: true,
+      session_name: cleanSession,
+      status,
+      message: `Marked ${student.name} ${status} (${cleanSession})`
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
 // @desc    Get detailed daily attendance history for a student
 // @route   GET /api/students/:id/attendance
 // @access  Private
@@ -751,8 +1000,26 @@ router.get('/:id/attendance', protect, async (req, res, next) => {
       throw new Error('Not authorized to access other student attendance records');
     }
 
+    const student = await Student.findById(studentId).select('class_level current_session_start').lean();
+    if (!student) {
+      res.status(404);
+      throw new Error('Student not found');
+    }
+
+    const scope = String(req.query.scope || 'current').trim().toLowerCase();
+    const filter = { 'records.student': studentId };
+    if (scope !== 'all') {
+      filter.class_level = student.class_level;
+      if (student.current_session_start) {
+        const sessionStart = startOfDayUTC(student.current_session_start);
+        if (sessionStart) {
+          filter.date = { $gte: sessionStart };
+        }
+      }
+    }
+
     const attendanceSheets = await Attendance.find(
-      { 'records.student': studentId },
+      filter,
       { class_level: 1, date: 1, session_name: 1, createdAt: 1, records: { $elemMatch: { student: studentId } } }
     )
       .sort({ date: -1, createdAt: -1 })
@@ -761,6 +1028,7 @@ router.get('/:id/attendance', protect, async (req, res, next) => {
     const history = attendanceSheets.map(sheet => {
       const record = Array.isArray(sheet.records) ? sheet.records[0] : null;
       return {
+        class_level: sheet.class_level,
         date: sheet.date,
         session_name: sheet.session_name || 'Session 1',
         status: record ? record.status : 'Absent',
@@ -922,154 +1190,840 @@ router.post('/:id/tuition-test-scores', protect, authorize('SuperAdmin', 'Teache
   }
 });
 
-// @desc    Promote students to next class level (batch or single)
+// Shared validator & updater for school / tuition exam score edits and deletions
+const handleScoreUpdate = (scoreArrayField, recalcRolls) => async (req, res, next) => {
+  try {
+    const { subject, test_name, marks_obtained, total_marks, date } = req.body || {};
+    const student = await Student.findById(req.params.id);
+    if (!student) {
+      res.status(404);
+      throw new Error('Student not found');
+    }
+
+    const scoreDoc = student[scoreArrayField]?.id(req.params.scoreId);
+    if (!scoreDoc) {
+      res.status(404);
+      throw new Error('Test score record not found');
+    }
+
+    const nextMarks = marks_obtained !== undefined ? Number(marks_obtained) : Number(scoreDoc.marks_obtained);
+    const nextTotal = total_marks !== undefined ? Number(total_marks) : Number(scoreDoc.total_marks);
+    if (!Number.isFinite(nextMarks) || !Number.isFinite(nextTotal)) {
+      res.status(400);
+      throw new Error('Marks obtained and total marks must be valid numbers');
+    }
+    if (nextMarks < 0 || nextTotal <= 0 || nextMarks > nextTotal) {
+      res.status(400);
+      throw new Error(`Marks obtained must be between 0 and ${nextTotal} (with total marks > 0)`);
+    }
+
+    if (typeof subject === 'string' && subject.trim()) scoreDoc.subject = subject.trim();
+    if (typeof test_name === 'string' && test_name.trim()) scoreDoc.test_name = test_name.trim();
+    scoreDoc.marks_obtained = nextMarks;
+    scoreDoc.total_marks = nextTotal;
+
+    if (date !== undefined && date !== null && date !== '') {
+      const candidate = new Date(date);
+      if (isNaN(candidate.getTime())) {
+        res.status(400);
+        throw new Error('Invalid test date provided');
+      }
+      scoreDoc.date = candidate;
+    }
+
+    await student.save();
+    if (recalcRolls) {
+      await recalculateRollNumbers(student.class_level);
+    }
+
+    const finalStudent = await Student.findById(req.params.id);
+    res.json({ success: true, data: finalStudent });
+  } catch (error) {
+    next(error);
+  }
+};
+
+const handleScoreDelete = (scoreArrayField, recalcRolls) => async (req, res, next) => {
+  try {
+    const student = await Student.findById(req.params.id);
+    if (!student) {
+      res.status(404);
+      throw new Error('Student not found');
+    }
+
+    const scoreDoc = student[scoreArrayField]?.id(req.params.scoreId);
+    if (!scoreDoc) {
+      res.status(404);
+      throw new Error('Test score record not found');
+    }
+
+    scoreDoc.deleteOne();
+    await student.save();
+    if (recalcRolls) {
+      await recalculateRollNumbers(student.class_level);
+    }
+
+    const finalStudent = await Student.findById(req.params.id);
+    res.json({ success: true, data: finalStudent });
+  } catch (error) {
+    next(error);
+  }
+};
+
+router.put('/:id/test-scores/:scoreId', protect, authorize('SuperAdmin', 'Teacher'), handleScoreUpdate('test_scores', true));
+router.delete('/:id/test-scores/:scoreId', protect, authorize('SuperAdmin', 'Teacher'), handleScoreDelete('test_scores', true));
+router.put('/:id/tuition-test-scores/:scoreId', protect, authorize('SuperAdmin', 'Teacher'), handleScoreUpdate('tuition_test_scores', false));
+router.delete('/:id/tuition-test-scores/:scoreId', protect, authorize('SuperAdmin', 'Teacher'), handleScoreDelete('tuition_test_scores', false));
+
+// Shared planner for promotion preview & execution (supports single-class, studentIds, and multi-class top-down runs)
+const buildPromotionPlan = async (body = {}) => {
+  const {
+    studentIds,
+    sourceClass,
+    targetClass,
+    promotionStatus = 'Promoted',
+    classMappings,
+    perStudentDecisions,
+    newAcademicYear,
+    newMonthlyFee,
+    carryForwardArrears = true
+  } = body;
+
+  const parsedYear = Number(newAcademicYear);
+  if (!newAcademicYear || !Number.isInteger(parsedYear) || parsedYear < 2000 || parsedYear > 2100) {
+    const err = new Error('Please specify a valid new academic year');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const allClasses = await ClassLevel.find().lean();
+  const classOrderMap = new Map();
+  const validClassNames = new Set();
+  for (const cls of allClasses) {
+    const clean = String(cls.name || '').trim().toUpperCase();
+    if (!clean) continue;
+    validClassNames.add(clean);
+    classOrderMap.set(clean, cls.order ?? 0);
+  }
+
+  let orderedMappings = [];
+  let explicitStudentIds = null;
+
+  if (Array.isArray(classMappings) && classMappings.length > 0) {
+    orderedMappings = sortPromotionMappingsTopDown(classMappings, classOrderMap);
+    for (const m of orderedMappings) {
+      if (!validClassNames.has(m.sourceClass)) {
+        const err = new Error(`Source class level '${m.sourceClass}' does not exist`);
+        err.statusCode = 400;
+        throw err;
+      }
+      if (m.targetClass !== 'GRADUATED' && !validClassNames.has(m.targetClass)) {
+        const err = new Error(`Target class level '${m.targetClass}' does not exist`);
+        err.statusCode = 400;
+        throw err;
+      }
+    }
+  } else {
+    if (typeof targetClass !== 'string' || !targetClass.trim()) {
+      const err = new Error('Please specify target class level');
+      err.statusCode = 400;
+      throw err;
+    }
+    if (typeof promotionStatus !== 'string' || !ALLOWED_PROMOTION_STATUSES.includes(promotionStatus)) {
+      const err = new Error(`Invalid promotionStatus. Must be one of: ${ALLOWED_PROMOTION_STATUSES.join(', ')}`);
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const cleanTargetClass = targetClass.toUpperCase().trim();
+    if (cleanTargetClass !== 'GRADUATED' && !validClassNames.has(cleanTargetClass)) {
+      const err = new Error(`Target class level '${cleanTargetClass}' does not exist`);
+      err.statusCode = 400;
+      throw err;
+    }
+
+    let parsedNewFee = null;
+    if (newMonthlyFee !== undefined && newMonthlyFee !== null && newMonthlyFee !== '') {
+      const f = Number(newMonthlyFee);
+      if (!Number.isFinite(f) || f < 0) {
+        const err = new Error('newMonthlyFee must be a non-negative finite number');
+        err.statusCode = 400;
+        throw err;
+      }
+      parsedNewFee = f;
+    }
+
+    if (Array.isArray(studentIds) && studentIds.length > 0) {
+      if (!studentIds.every(id => typeof id === 'string' && id.trim())) {
+        const err = new Error('studentIds must be an array of valid student IDs');
+        err.statusCode = 400;
+        throw err;
+      }
+      explicitStudentIds = studentIds.map(id => id.trim());
+      orderedMappings = [{
+        sourceClass: '*',
+        targetClass: cleanTargetClass,
+        promotionStatus,
+        newMonthlyFee: parsedNewFee
+      }];
+    } else if (typeof sourceClass === 'string' && sourceClass.trim()) {
+      const cleanSourceClass = sourceClass.toUpperCase().trim();
+      orderedMappings = [{
+        sourceClass: cleanSourceClass,
+        targetClass: cleanTargetClass,
+        promotionStatus,
+        newMonthlyFee: parsedNewFee
+      }];
+    } else {
+      const err = new Error('Please specify studentIds, sourceClass, or classMappings for promotion');
+      err.statusCode = 400;
+      throw err;
+    }
+  }
+
+  // Fetch matching students across all mappings in one query
+  let studentQuery;
+  if (explicitStudentIds) {
+    studentQuery = { _id: { $in: explicitStudentIds } };
+  } else {
+    studentQuery = {
+      class_level: { $in: orderedMappings.map(m => m.sourceClass) },
+      status: 'Active'
+    };
+  }
+
+  const fetchedStudents = await Student.find(studentQuery).lean();
+  if (fetchedStudents.length === 0) {
+    const err = new Error('No students found for promotion matching the criteria');
+    err.statusCode = 404;
+    throw err;
+  }
+
+  const studentIdsList = fetchedStudents.map(s => s._id);
+  const [existingLedgers, fpCountsAgg, activeBatches] = await Promise.all([
+    FeeLedger.find({ student_id: { $in: studentIdsList } }).lean(),
+    FingerprintTemplate.aggregate([
+      { $match: { student: { $in: studentIdsList } } },
+      { $group: { _id: '$student', count: { $sum: 1 } } }
+    ]),
+    SpecialBatch.find({ status: 'Active', students: { $in: studentIdsList } })
+      .select('_id students')
+      .lean()
+  ]);
+
+  const ledgerByStudentId = new Map(existingLedgers.map(l => [String(l.student_id), l]));
+  const fpCountByStudentId = new Map(fpCountsAgg.map(x => [String(x._id), x.count]));
+  const batchIdsByStudentId = new Map();
+  for (const batch of activeBatches) {
+    for (const sid of (batch.students || [])) {
+      const key = String(sid);
+      if (!batchIdsByStudentId.has(key)) batchIdsByStudentId.set(key, []);
+      batchIdsByStudentId.get(key).push(batch._id);
+    }
+  }
+
+  // Group fetched students in strict top-down mapping order
+  const studentsBySource = new Map();
+  for (const s of fetchedStudents) {
+    const key = explicitStudentIds ? '*' : String(s.class_level || '').trim().toUpperCase();
+    if (!studentsBySource.has(key)) studentsBySource.set(key, []);
+    studentsBySource.get(key).push(s);
+  }
+
+  const plannedActions = [];
+  const skippedStudents = [];
+  const affectedClasses = new Set();
+  const seenStudentIds = new Set();
+
+  for (const mapping of orderedMappings) {
+    const bucket = studentsBySource.get(mapping.sourceClass) || [];
+    for (const student of bucket) {
+      const sid = String(student._id);
+      if (seenStudentIds.has(sid)) continue;
+      seenStudentIds.add(sid);
+
+      const currentLedger = ledgerByStudentId.get(sid) || null;
+      if (isAlreadyPromotedForYear(student, currentLedger, parsedYear)) {
+        skippedStudents.push({
+          _id: student._id,
+          name: student.name,
+          class_level: student.class_level,
+          roll_number: student.roll_number,
+          reason: `Already promoted for academic year ${parsedYear}`
+        });
+        continue;
+      }
+
+      const { effectiveStatus, effectiveTargetClass } = resolveStudentPromotionAction({
+        student,
+        defaultTargetClass: mapping.targetClass,
+        defaultStatus: mapping.promotionStatus,
+        perStudentDecisions
+      });
+
+      const outgoingArrears = computeOutgoingFeeArrears(student, currentLedger);
+      const carriedArrears = carryForwardArrears !== false ? outgoingArrears : 0;
+      const oldClass = String(student.class_level || '').trim().toUpperCase();
+      affectedClasses.add(oldClass);
+      if (effectiveTargetClass !== 'GRADUATED') {
+        affectedClasses.add(effectiveTargetClass);
+      }
+
+      const testScores = Array.isArray(student.test_scores) ? student.test_scores : [];
+      const validTests = testScores.filter(t => Number(t.total_marks) > 0);
+      const examAvgPct = validTests.length > 0
+        ? Math.round(validTests.reduce((sum, t) => sum + ((t.marks_obtained / t.total_marks) * 100), 0) / validTests.length)
+        : null;
+
+      let totalAttClasses = 0;
+      let totalAttended = 0;
+      for (const h of (student.attendance_history || [])) {
+        totalAttClasses += Number(h.total_classes) || 0;
+        totalAttended += Number(h.attended) || 0;
+      }
+      const attendancePct = totalAttClasses > 0 ? Math.round((totalAttended / totalAttClasses) * 100) : null;
+
+      const updatedMonthlyFee = (!student.is_free_tier && mapping.newMonthlyFee !== null && effectiveStatus !== 'Graduated')
+        ? mapping.newMonthlyFee
+        : student.monthly_fee;
+
+      plannedActions.push({
+        student,
+        currentLedger,
+        oldClass,
+        effectiveStatus,
+        effectiveTargetClass,
+        outgoingArrears,
+        carriedArrears,
+        updatedMonthlyFee,
+        examAvgPct,
+        attendancePct,
+        biometricSlotsCount: effectiveStatus === 'Graduated' ? (fpCountByStudentId.get(sid) || 0) : 0,
+        removedBatchIds: effectiveStatus === 'Graduated' ? (batchIdsByStudentId.get(sid) || []) : []
+      });
+    }
+  }
+
+  const summary = {
+    newAcademicYear: parsedYear,
+    eligibleCount: plannedActions.length,
+    skippedCount: skippedStudents.length,
+    promotedCount: plannedActions.filter(a => a.effectiveStatus === 'Promoted').length,
+    retainedCount: plannedActions.filter(a => a.effectiveStatus === 'Retained').length,
+    graduatedCount: plannedActions.filter(a => a.effectiveStatus === 'Graduated').length,
+    defaultersCount: plannedActions.filter(a => a.outgoingArrears > 0).length,
+    totalOutgoingDues: Math.round(plannedActions.reduce((s, a) => s + a.outgoingArrears, 0) * 100) / 100,
+    totalArrearsToCarry: Math.round(plannedActions.reduce((s, a) => s + a.carriedArrears, 0) * 100) / 100,
+    biometricSlotsToFree: plannedActions.reduce((s, a) => s + a.biometricSlotsCount, 0),
+    specialBatchRemovals: plannedActions.reduce((s, a) => s + a.removedBatchIds.length, 0)
+  };
+
+  return {
+    parsedYear,
+    carryForwardArrears: carryForwardArrears !== false,
+    plannedActions,
+    skippedStudents,
+    affectedClasses,
+    summary
+  };
+};
+
+// @desc    Dry-run preview of Student Session Promotion impact
+// @route   POST /api/students/promote/preview
+// @access  Private (SuperAdmin only)
+router.post('/promote/preview', protect, authorize('SuperAdmin'), async (req, res, next) => {
+  try {
+    const plan = await buildPromotionPlan(req.body || {});
+    res.json({
+      success: true,
+      data: {
+        summary: plan.summary,
+        skippedStudents: plan.skippedStudents,
+        students: plan.plannedActions.map(a => ({
+          _id: a.student._id,
+          name: a.student.name,
+          roll_number: a.student.roll_number,
+          oldClass: a.oldClass,
+          newClass: a.effectiveTargetClass,
+          promotionStatus: a.effectiveStatus,
+          examAvgPct: a.examAvgPct,
+          attendancePct: a.attendancePct,
+          outgoingArrears: a.outgoingArrears,
+          carriedArrears: a.carriedArrears,
+          currentMonthlyFee: a.student.monthly_fee,
+          newMonthlyFee: a.updatedMonthlyFee,
+          isFreeTier: Boolean(a.student.is_free_tier),
+          biometricSlotsCount: a.biometricSlotsCount,
+          specialBatchCount: a.removedBatchIds.length
+        }))
+      }
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// @desc    Promote students to next class level (transactional top-down batch, checklist, or single)
 // @route   POST /api/students/promote
 // @access  Private (SuperAdmin only)
 router.post('/promote', protect, authorize('SuperAdmin'), async (req, res, next) => {
   try {
-    const { studentIds, sourceClass, targetClass, promotionStatus = 'Promoted', newAcademicYear } = req.body || {};
+    const body = req.body || {};
+    const clearGraduatedBiometrics = body.clearGraduatedBiometrics !== false;
+    const removeGraduatedFromBatches = body.removeGraduatedFromBatches !== false;
 
-    if (typeof targetClass !== 'string' || !targetClass.trim()) {
-      res.status(400);
-      throw new Error('Please specify target class level');
+    const plan = await buildPromotionPlan(body);
+    const { parsedYear, carryForwardArrears, plannedActions, skippedStudents, affectedClasses, summary } = plan;
+
+    if (plannedActions.length === 0) {
+      return res.json({
+        success: true,
+        promotionBatchId: null,
+        message: `All ${skippedStudents.length} matching student(s) were already promoted for academic year ${parsedYear}.`,
+        skippedCount: skippedStudents.length,
+        summary,
+        data: []
+      });
     }
 
-    if (typeof promotionStatus !== 'string' || !ALLOWED_PROMOTION_STATUSES.includes(promotionStatus)) {
-      res.status(400);
-      throw new Error(`Invalid promotionStatus. Must be one of: ${ALLOWED_PROMOTION_STATUSES.join(', ')}`);
-    }
+    const promotionBatchId = crypto.randomUUID();
+    const now = new Date();
+    const timestampNonce = Date.now();
+    const emptyMonths = buildEmptyMonths();
 
-    const cleanTargetClass = targetClass.toUpperCase().trim();
-    if (cleanTargetClass !== 'GRADUATED') {
-      const targetExists = await ClassLevel.findOne({ name: cleanTargetClass });
-      if (!targetExists) {
-        res.status(400);
-        throw new Error(`Target class level '${cleanTargetClass}' does not exist`);
-      }
-    }
-
-    const parsedYear = Number(newAcademicYear);
-    if (!newAcademicYear || !Number.isInteger(parsedYear) || parsedYear < 2000 || parsedYear > 2100) {
-      res.status(400);
-      throw new Error('Please specify a valid new academic year');
-    }
-
-    let query = {};
-    let cleanSourceClass = '';
-    if (Array.isArray(studentIds) && studentIds.length > 0) {
-      if (!studentIds.every(id => typeof id === 'string' && id.trim())) {
-        res.status(400);
-        throw new Error('studentIds must be an array of valid student IDs');
-      }
-      query = { _id: { $in: studentIds } };
-    } else if (typeof sourceClass === 'string' && sourceClass.trim()) {
-      cleanSourceClass = sourceClass.toUpperCase().trim();
-      query = { class_level: cleanSourceClass, status: 'Active' };
-    } else {
-      res.status(400);
-      throw new Error('Please specify studentIds or sourceClass for promotion');
-    }
-
-    const students = await Student.find(query);
-    if (students.length === 0) {
-      res.status(404);
-      throw new Error('No students found for promotion matching the criteria');
-    }
-
+    const studentBulkOps = [];
+    const ledgerBulkOps = [];
+    const gradStudentsForBiometrics = [];
+    const gradStudentIdsForBatches = [];
+    const movedActiveStudentIds = [];
+    const graduatedStudentIds = [];
     const processedStudents = [];
-    const skippedAlreadyPromoted = [];
-    const affectedClasses = new Set();
-    if (cleanSourceClass) affectedClasses.add(cleanSourceClass);
-    affectedClasses.add(cleanTargetClass);
 
-    // Batch-fetch all fee ledgers in 1 query instead of N sequential queries
-    const existingLedgers = await FeeLedger.find({
-      student_id: { $in: students.map(s => s._id) }
-    }).lean();
-    const ledgerByStudentId = new Map(existingLedgers.map(l => [String(l.student_id), l]));
+    for (const action of plannedActions) {
+      const {
+        student,
+        currentLedger,
+        oldClass,
+        effectiveStatus,
+        effectiveTargetClass,
+        outgoingArrears,
+        carriedArrears,
+        updatedMonthlyFee,
+        removedBatchIds
+      } = action;
 
-    try {
-      for (const student of students) {
-        const currentLedger = ledgerByStudentId.get(String(student._id)) || null;
-        const ledgerMonths = currentLedger ? currentLedger.months : [];
-        const archivedYear = currentLedger?.year ?? (parsedYear - 1);
+      const ledgerMonths = currentLedger ? currentLedger.months : [];
+      const archivedYear = currentLedger?.year ?? (parsedYear - 1);
+      const isGraduated = effectiveStatus === 'Graduated' || effectiveTargetClass === 'GRADUATED';
 
-        // Idempotency guard: if ledger is already on target year and an archive exists for previous/target year, skip
-        const alreadyPromotedForYear =
-          Number(currentLedger?.year) === parsedYear &&
-          Array.isArray(student.academic_history) &&
-          student.academic_history.some(
-            h => Number(h.academic_year) === parsedYear - 1 || Number(h.academic_year) === parsedYear
-          );
-        if (alreadyPromotedForYear) {
-          skippedAlreadyPromoted.push(String(student._id));
-          continue;
+      const archiveRecord = {
+        class_level: student.class_level,
+        academic_year: archivedYear,
+        roll_number: student.roll_number,
+        attendance_history: student.attendance_history || [],
+        test_scores: student.test_scores || [],
+        tuition_test_scores: student.tuition_test_scores || [],
+        fee_ledger: ledgerMonths,
+        promotion_status: effectiveStatus,
+        promoted_at: now,
+        promotion_batch_id: promotionBatchId,
+        target_class_level: effectiveTargetClass,
+        promoted_to_year: parsedYear,
+        monthly_fee_snapshot: Number(student.monthly_fee) || 0,
+        is_free_tier_snapshot: Boolean(student.is_free_tier),
+        previous_session_start: student.current_session_start || student.joining_date || null,
+        previous_ledger_year: currentLedger?.year ?? null,
+        previous_arrears_snapshot: currentLedger ? {
+          arrears_balance: currentLedger.arrears_balance || 0,
+          arrears_paid: currentLedger.arrears_paid || 0,
+          arrears_status: currentLedger.arrears_status || 'None',
+          arrears_receipt_id: currentLedger.arrears_receipt_id || null,
+          arrears_payment_date: currentLedger.arrears_payment_date || null,
+          arrears_transaction_method: currentLedger.arrears_transaction_method || null
+        } : null,
+        arrears_carried_forward: carriedArrears,
+        removed_special_batch_ids: isGraduated && removeGraduatedFromBatches ? removedBatchIds : []
+      };
+
+      const nextRoll = isGraduated
+        ? buildGraduatedRollNumber(archivedYear, student.roll_number, student._id)
+        : `TEMP_PROMOTE_${timestampNonce}_${student._id}`;
+
+      const studentSet = {
+        class_level: effectiveTargetClass,
+        roll_number: nextRoll,
+        test_scores: [],
+        attendance_history: [],
+        tuition_test_scores: [],
+        current_session_start: now
+      };
+      if (isGraduated) {
+        studentSet.status = 'Inactive';
+        studentSet.graduation_year = archivedYear;
+        gradStudentsForBiometrics.push({ _id: student._id, name: student.name });
+        graduatedStudentIds.push(student._id);
+        if (removeGraduatedFromBatches && removedBatchIds.length > 0) {
+          gradStudentIdsForBatches.push(student._id);
         }
+      } else {
+        studentSet.monthly_fee = updatedMonthlyFee;
+        movedActiveStudentIds.push({ studentId: student._id, newClass: effectiveTargetClass, oldClass });
+      }
 
-        // 1. Archive current academic and fee data
-        const archiveRecord = {
-          class_level: student.class_level,
-          academic_year: archivedYear,
-          roll_number: student.roll_number,
-          attendance_history: student.attendance_history || [],
-          test_scores: student.test_scores || [],
-          tuition_test_scores: student.tuition_test_scores || [],
-          fee_ledger: ledgerMonths,
-          promotion_status: promotionStatus,
-          promoted_at: new Date()
-        };
-
-        student.academic_history = student.academic_history || [];
-        student.academic_history.push(archiveRecord);
-
-        // 2. Clear current session data
-        student.test_scores = [];
-        student.attendance_history = [];
-        student.tuition_test_scores = [];
-
-        // 3. Move to target class
-        const oldClass = student.class_level;
-        affectedClasses.add(oldClass);
-        student.class_level = cleanTargetClass;
-
-        if (promotionStatus === 'Graduated' || cleanTargetClass === 'GRADUATED') {
-          student.status = 'Inactive';
+      studentBulkOps.push({
+        updateOne: {
+          filter: { _id: student._id },
+          update: {
+            $set: studentSet,
+            $push: { academic_history: archiveRecord }
+          }
         }
+      });
 
-        // 4. Temporary roll number to avoid index collision during batch update
-        student.roll_number = `TEMP_PROMOTE_${Date.now()}_${student._id}`;
+      if (!isGraduated) {
+        const nextArrearsStatus = carriedArrears > 0
+          ? 'Pending'
+          : (outgoingArrears > 0 && !carryForwardArrears ? 'Waived' : 'None');
 
-        await student.save();
-
-        // 5. Update/Reset Fee Ledger for the new academic year
-        await resetOrCreateFeeLedger(student._id, parsedYear);
-
-        // Disconnect live sockets so moved/graduated student re-authenticates into new class
-        const linkedUsers = await User.find({ studentProfile: student._id }).select('_id').lean();
-        for (const u of linkedUsers) {
-          disconnectUserSockets(u._id);
-        }
-
-        processedStudents.push({
-          _id: student._id,
-          name: student.name,
-          oldClass,
-          newClass: student.class_level,
-          status: student.status
+        ledgerBulkOps.push({
+          updateOne: {
+            filter: { student_id: student._id },
+            update: {
+              $set: {
+                year: parsedYear,
+                months: emptyMonths,
+                arrears_balance: carriedArrears,
+                arrears_paid: 0,
+                arrears_status: nextArrearsStatus,
+                arrears_receipt_id: null,
+                arrears_payment_date: null,
+                arrears_transaction_method: null
+              },
+              $setOnInsert: {
+                student_id: student._id
+              }
+            },
+            upsert: true
+          }
+        });
+      } else if (currentLedger && !carryForwardArrears && outgoingArrears > 0) {
+        ledgerBulkOps.push({
+          updateOne: {
+            filter: { student_id: student._id },
+            update: {
+              $set: {
+                arrears_status: 'Waived',
+                arrears_balance: 0,
+                arrears_paid: 0
+              }
+            }
+          }
         });
       }
+
+      processedStudents.push({
+        _id: student._id,
+        name: student.name,
+        oldClass,
+        newClass: effectiveTargetClass,
+        status: isGraduated ? 'Inactive' : 'Active',
+        promotionStatus: effectiveStatus,
+        arrearsCarriedForward: carriedArrears
+      });
+    }
+
+    try {
+      await runWithOptionalTransaction(async (session) => {
+        const opts = session ? { session } : {};
+        if (studentBulkOps.length > 0) {
+          await Student.bulkWrite(studentBulkOps, { ordered: true, ...opts });
+        }
+        if (ledgerBulkOps.length > 0) {
+          await FeeLedger.bulkWrite(ledgerBulkOps, { ordered: false, ...opts });
+        }
+        if (gradStudentIdsForBatches.length > 0) {
+          await SpecialBatch.updateMany(
+            { status: 'Active', students: { $in: gradStudentIdsForBatches } },
+            { $pull: { students: { $in: gradStudentIdsForBatches } } },
+            opts
+          );
+        }
+      });
     } finally {
-      // 6. Always recalculate roll numbers for all affected classes so no student stays on TEMP_PROMOTE_*
+      // Always recalculate roll numbers for affected non-GRADUATED classes so no student stays on TEMP_PROMOTE_*
       for (const cls of affectedClasses) {
-        await recalculateRollNumbers(cls);
+        if (cls !== 'GRADUATED') {
+          await recalculateRollNumbers(cls);
+        }
+      }
+    }
+
+    // Post-commit side effects: biometric hardware cleanup & real-time client notifications
+    if (clearGraduatedBiometrics && gradStudentsForBiometrics.length > 0) {
+      for (const gs of gradStudentsForBiometrics) {
+        await enqueueHardwareDeletesForStudent(gs._id, gs.name).catch(err => {
+          console.error(`[Promotion Biometric Cleanup Error] ${gs.name}:`, err.message);
+        });
+      }
+    }
+
+    const allAffectedStudentIds = plannedActions.map(a => a.student._id);
+    const linkedUsers = await User.find({ studentProfile: { $in: allAffectedStudentIds } })
+      .select('_id studentProfile')
+      .lean();
+    const userIdsByStudentId = new Map();
+    for (const u of linkedUsers) {
+      const key = String(u.studentProfile);
+      if (!userIdsByStudentId.has(key)) userIdsByStudentId.set(key, []);
+      userIdsByStudentId.get(key).push(u._id);
+    }
+
+    const io = getIO();
+    if (io) {
+      io.to('GATE_MONITOR').emit('session_promoted', {
+        promotionBatchId,
+        academicYear: parsedYear,
+        count: processedStudents.length
+      });
+      for (const moved of movedActiveStudentIds) {
+        const payload = {
+          student_id: String(moved.studentId),
+          oldClass: moved.oldClass,
+          newClass: moved.newClass,
+          academicYear: parsedYear
+        };
+        io.to(`USER_${moved.studentId}`).emit('session_promoted', payload);
+        for (const uid of (userIdsByStudentId.get(String(moved.studentId)) || [])) {
+          io.to(`AUTH_USER_${uid}`).emit('session_promoted', payload);
+        }
+      }
+    }
+
+    for (const gradId of graduatedStudentIds) {
+      for (const uid of (userIdsByStudentId.get(String(gradId)) || [])) {
+        disconnectUserSockets(uid);
+      }
+    }
+    if (movedActiveStudentIds.length > 0) {
+      const movedUserIds = movedActiveStudentIds.flatMap(m => userIdsByStudentId.get(String(m.studentId)) || []);
+      if (movedUserIds.length > 0) {
+        const timer = setTimeout(() => {
+          for (const uid of movedUserIds) {
+            disconnectUserSockets(uid);
+          }
+        }, 300);
+        if (typeof timer.unref === 'function') timer.unref();
       }
     }
 
     res.json({
       success: true,
-      message: `Successfully processed promotion for ${processedStudents.length} student(s) to Class ${cleanTargetClass}`,
-      skippedCount: skippedAlreadyPromoted.length,
+      promotionBatchId,
+      message: `Successfully processed promotion for ${processedStudents.length} student(s) for Academic Year ${parsedYear}${skippedStudents.length > 0 ? ` (${skippedStudents.length} already promoted and skipped)` : ''}`,
+      skippedCount: skippedStudents.length,
+      summary,
       data: processedStudents
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// @desc    Rollback a session promotion batch (or single student's latest promotion)
+// @route   POST /api/students/promote/rollback
+// @access  Private (SuperAdmin only)
+router.post('/promote/rollback', protect, authorize('SuperAdmin'), async (req, res, next) => {
+  try {
+    const { promotionBatchId, studentId, force = false } = req.body || {};
+    const cleanBatchId = typeof promotionBatchId === 'string' ? promotionBatchId.trim() : '';
+    const cleanStudentId = typeof studentId === 'string' ? studentId.trim() : '';
+
+    if (!cleanBatchId && !cleanStudentId) {
+      res.status(400);
+      throw new Error('Please provide promotionBatchId or studentId to rollback');
+    }
+
+    const query = cleanBatchId
+      ? { 'academic_history.promotion_batch_id': cleanBatchId }
+      : { _id: cleanStudentId };
+
+    const students = await Student.find(query).lean();
+    if (students.length === 0) {
+      res.status(404);
+      throw new Error('No students found matching this promotion batch or student ID');
+    }
+
+    const rollbackPlans = [];
+    const affectedClasses = new Set();
+    const conflicts = [];
+
+    for (const student of students) {
+      const history = Array.isArray(student.academic_history) ? student.academic_history : [];
+      if (history.length === 0) {
+        if (cleanStudentId) {
+          res.status(400);
+          throw new Error('Student has no academic history to rollback');
+        }
+        continue;
+      }
+
+      const lastEntry = history[history.length - 1];
+      if (cleanBatchId && lastEntry.promotion_batch_id !== cleanBatchId) {
+        conflicts.push(`${student.name} has a newer promotion record`);
+        continue;
+      }
+
+      const hasNewSessionScores =
+        (Array.isArray(student.test_scores) && student.test_scores.length > 0) ||
+        (Array.isArray(student.tuition_test_scores) && student.tuition_test_scores.length > 0);
+      if (hasNewSessionScores && force !== true) {
+        conflicts.push(`${student.name} already has logged exam scores in the new session`);
+        continue;
+      }
+
+      const currentClass = String(student.class_level || '').trim().toUpperCase();
+      const restoredClass = String(lastEntry.class_level || '').trim().toUpperCase();
+      if (currentClass && currentClass !== 'GRADUATED') affectedClasses.add(currentClass);
+      if (restoredClass && restoredClass !== 'GRADUATED') affectedClasses.add(restoredClass);
+
+      rollbackPlans.push({ student, lastEntry, restoredClass, currentClass });
+    }
+
+    if (conflicts.length > 0 && force !== true) {
+      res.status(409);
+      throw new Error(`Rollback blocked: ${conflicts.slice(0, 3).join('; ')}. Pass force=true to override.`);
+    }
+
+    if (rollbackPlans.length === 0) {
+      res.status(404);
+      throw new Error('No eligible promotion records found to rollback');
+    }
+
+    const timestampNonce = Date.now();
+    const studentBulkOps = [];
+    const ledgerBulkOps = [];
+    const batchRestores = [];
+    let restoredGraduatedCount = 0;
+
+    for (const { student, lastEntry, restoredClass } of rollbackPlans) {
+      if (lastEntry.promotion_status === 'Graduated' || student.class_level === 'GRADUATED') {
+        restoredGraduatedCount++;
+      }
+
+      const studentSet = {
+        class_level: restoredClass,
+        status: 'Active',
+        graduation_year: null,
+        roll_number: `TEMP_ROLLBACK_${timestampNonce}_${student._id}`,
+        attendance_history: lastEntry.attendance_history || [],
+        test_scores: lastEntry.test_scores || [],
+        tuition_test_scores: lastEntry.tuition_test_scores || [],
+        current_session_start: lastEntry.previous_session_start || student.joining_date || null
+      };
+      if (lastEntry.monthly_fee_snapshot !== null && lastEntry.monthly_fee_snapshot !== undefined) {
+        studentSet.monthly_fee = lastEntry.monthly_fee_snapshot;
+      }
+      if (lastEntry.is_free_tier_snapshot !== undefined) {
+        studentSet.is_free_tier = Boolean(lastEntry.is_free_tier_snapshot);
+      }
+
+      studentBulkOps.push({
+        updateOne: {
+          filter: { _id: student._id },
+          update: {
+            $set: studentSet,
+            $pop: { academic_history: 1 }
+          }
+        }
+      });
+
+      const restoredYear = lastEntry.previous_ledger_year || lastEntry.academic_year;
+      const prevArrears = lastEntry.previous_arrears_snapshot || {};
+      if (Array.isArray(lastEntry.fee_ledger) && lastEntry.fee_ledger.length > 0) {
+        ledgerBulkOps.push({
+          updateOne: {
+            filter: { student_id: student._id },
+            update: {
+              $set: {
+                year: restoredYear,
+                months: lastEntry.fee_ledger,
+                arrears_balance: prevArrears.arrears_balance ?? 0,
+                arrears_paid: prevArrears.arrears_paid ?? 0,
+                arrears_status: prevArrears.arrears_status ?? 'None',
+                arrears_receipt_id: prevArrears.arrears_receipt_id ?? null,
+                arrears_payment_date: prevArrears.arrears_payment_date ?? null,
+                arrears_transaction_method: prevArrears.arrears_transaction_method ?? null
+              }
+            }
+          }
+        });
+      }
+
+      if (Array.isArray(lastEntry.removed_special_batch_ids) && lastEntry.removed_special_batch_ids.length > 0) {
+        for (const batchId of lastEntry.removed_special_batch_ids) {
+          batchRestores.push({ batchId, studentId: student._id });
+        }
+      }
+    }
+
+    try {
+      await runWithOptionalTransaction(async (session) => {
+        const opts = session ? { session } : {};
+        if (studentBulkOps.length > 0) {
+          await Student.bulkWrite(studentBulkOps, { ordered: true, ...opts });
+        }
+        if (ledgerBulkOps.length > 0) {
+          await FeeLedger.bulkWrite(ledgerBulkOps, { ordered: false, ...opts });
+        }
+        if (batchRestores.length > 0) {
+          const studentsByBatch = new Map();
+          for (const item of batchRestores) {
+            const k = String(item.batchId);
+            if (!studentsByBatch.has(k)) studentsByBatch.set(k, []);
+            studentsByBatch.get(k).push(item.studentId);
+          }
+          for (const [bId, sIds] of studentsByBatch.entries()) {
+            await SpecialBatch.updateOne(
+              { _id: bId },
+              { $addToSet: { students: { $each: sIds } } },
+              opts
+            );
+          }
+        }
+      });
+    } finally {
+      for (const cls of affectedClasses) {
+        if (cls !== 'GRADUATED') {
+          await recalculateRollNumbers(cls);
+        }
+      }
+    }
+
+    const rolledIds = rollbackPlans.map(p => p.student._id);
+    const linkedUsers = await User.find({ studentProfile: { $in: rolledIds } }).select('_id studentProfile').lean();
+    const io = getIO();
+    if (io) {
+      io.to('GATE_MONITOR').emit('session_promoted', { rollback: true, promotionBatchId: cleanBatchId || null });
+      for (const u of linkedUsers) {
+        io.to(`USER_${u.studentProfile}`).emit('session_promoted', { rollback: true });
+        io.to(`AUTH_USER_${u._id}`).emit('session_promoted', { rollback: true });
+      }
+    }
+
+    const timer = setTimeout(() => {
+      for (const u of linkedUsers) {
+        disconnectUserSockets(u._id);
+      }
+    }, 300);
+    if (typeof timer.unref === 'function') timer.unref();
+
+    res.json({
+      success: true,
+      restoredCount: rollbackPlans.length,
+      biometricNotice: restoredGraduatedCount > 0
+        ? `${restoredGraduatedCount} graduated student(s) were restored to Active status; re-enroll fingerprints on the gate scanner if hardware slots were already erased.`
+        : '',
+      message: `Rolled back promotion for ${rollbackPlans.length} student(s) successfully.`
     });
   } catch (error) {
     next(error);

@@ -121,6 +121,13 @@ const Dashboard = () => {
   const [syllabusProgress, setSyllabusProgress] = useState([]);
 
   const [mySpecialBatches, setMySpecialBatches] = useState([]);
+  const [refreshTick, setRefreshTick] = useState(0);
+
+  useEffect(() => {
+    const handleSessionPromoted = () => setRefreshTick(t => t + 1);
+    window.addEventListener('sessionPromoted', handleSessionPromoted);
+    return () => window.removeEventListener('sessionPromoted', handleSessionPromoted);
+  }, []);
 
   useEffect(() => {
     const fetchData = async () => {
@@ -268,7 +275,7 @@ const Dashboard = () => {
     };
 
     fetchData();
-  }, [user]);
+  }, [user, refreshTick]);
 
   // Live Socket.IO attendance sync on Dashboard (updates Student gauge/logs & Admin low-attendance KPI live)
   useEffect(() => {

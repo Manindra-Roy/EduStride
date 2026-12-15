@@ -139,6 +139,36 @@ class AppViewModel : ViewModel() {
                             showBanner("Gate $evType", "$stName$clsSuffix $verb", "biometric-gate")
                         }
                     }
+                    is RealtimeEvent.SessionPromoted -> {
+                        launch {
+                            cache.cacheStudentsForClass("ALL", emptyList())
+                            val refreshedClasses = refreshClasses()
+                            safeApiCall { api.getMe() }.onSuccess { auth ->
+                                auth.user?.let { freshUser ->
+                                    cache.saveObject("current_user", freshUser)
+                                    _state.update { s -> s.copy(user = freshUser) }
+                                    connectRealtimeForUser(freshUser, refreshedClasses, _state.value.enrolledBatchIds)
+                                }
+                            }
+                        }
+                        when {
+                            ev.rollback -> showBanner(
+                                "Session Rollback",
+                                "An academic session promotion was rolled back.",
+                                if (me.isStaff) "classes" else "dashboard"
+                            )
+                            ev.newClass.isNotBlank() -> showBanner(
+                                "Session Promoted",
+                                "Promoted from Class ${ev.oldClass} to Class ${ev.newClass} (${ev.academicYear}).",
+                                "dashboard"
+                            )
+                            else -> showBanner(
+                                "Session Promotion Complete",
+                                "Processed ${ev.count} student(s) for Academic Year ${ev.academicYear}.",
+                                "classes"
+                            )
+                        }
+                    }
                     is RealtimeEvent.IncomingCall -> Unit
                     else -> Unit
                 }
@@ -251,6 +281,7 @@ class AppViewModel : ViewModel() {
         role: String,
         classLevel: String? = null,
         rollNumber: String? = null,
+        studentId: String? = null,
         autoLoginIfRoot: Boolean = false
     ): Result<UserDto> {
         val body = mutableMapOf<String, Any?>(
@@ -259,8 +290,12 @@ class AppViewModel : ViewModel() {
             "role" to role
         )
         if (role == "Student") {
-            body["class_level"] = classLevel?.trim().orEmpty()
-            body["roll_number"] = rollNumber?.trim().orEmpty()
+            if (!studentId.isNullOrBlank()) {
+                body["student_id"] = studentId.trim()
+            } else {
+                body["class_level"] = classLevel?.trim().orEmpty()
+                body["roll_number"] = rollNumber?.trim().orEmpty()
+            }
         }
         val res = safeApiCall("Account creation failed") { api.register(body) }
         return res.fold(

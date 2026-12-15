@@ -21,6 +21,8 @@ const Register = () => {
   const [role, setRole] = useState('Student');
   const [classLevel, setClassLevel] = useState('');
   const [rollNumber, setRollNumber] = useState('');
+  const [selectedStudentId, setSelectedStudentId] = useState('');
+  const [classProfiles, setClassProfiles] = useState([]);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -306,6 +308,32 @@ const Register = () => {
     }
   }, [user?.id, user?.role]);
 
+  useEffect(() => {
+    if (!user || role !== 'Student' || !classLevel) {
+      setClassProfiles([]);
+      setSelectedStudentId('');
+      return;
+    }
+    let cancelled = false;
+    axios.get('/api/students', { params: { class_level: classLevel, status: 'Active', limit: 1000 } })
+      .then((res) => {
+        if (cancelled || !res.data?.success) return;
+        const claimedIds = new Set(
+          students.map(u => String(u.studentProfile?._id || u.studentProfile || '')).filter(Boolean)
+        );
+        const unlinked = (res.data.data || []).filter(p => !claimedIds.has(String(p._id)));
+        setClassProfiles(unlinked);
+        if (unlinked.length > 0) {
+          setSelectedStudentId(unlinked[0]._id);
+          setRollNumber(unlinked[0].roll_number || '');
+        } else {
+          setSelectedStudentId('');
+        }
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [user?.id, role, classLevel, students]);
+
   const handleUpdateStudentEmail = async (e, studentUserId) => {
     e.preventDefault();
     if (!editStudentEmail.trim()) return;
@@ -362,6 +390,9 @@ const Register = () => {
     if (role === 'Student') {
       payload.class_level = classLevel;
       payload.roll_number = rollNumber;
+      if (selectedStudentId) {
+        payload.student_id = selectedStudentId;
+      }
     }
 
     try {
@@ -373,6 +404,7 @@ const Register = () => {
           setEmail('');
           setPassword('');
           setRollNumber('');
+          setSelectedStudentId('');
           if (role === 'Teacher' && user.role === 'SuperAdmin') {
             fetchTeachers();
           } else if (role === 'Student') {
@@ -1193,18 +1225,41 @@ const Register = () => {
                           </div>
                         </div>
                         <div>
-                          <label className="block text-xs font-semibold uppercase tracking-wider text-slate-400 mb-2">Roll Number</label>
-                          <input
-                            type="text"
-                            required
-                            value={rollNumber}
-                            onChange={(e) => setRollNumber(e.target.value)}
-                            className="w-full px-3 py-2.5 rounded-lg bg-dark-900 border border-dark-800 focus:border-primary-500 text-white placeholder-slate-600 text-sm outline-none"
-                          />
+                          <label className="block text-xs font-semibold uppercase tracking-wider text-slate-400 mb-2">
+                            {classProfiles.length > 0 ? 'Select Student Profile' : 'Roll Number'}
+                          </label>
+                          {classProfiles.length > 0 ? (
+                            <select
+                              value={selectedStudentId}
+                              onChange={(e) => {
+                                const sid = e.target.value;
+                                setSelectedStudentId(sid);
+                                const found = classProfiles.find(p => p._id === sid);
+                                if (found) setRollNumber(found.roll_number || '');
+                              }}
+                              className="w-full px-3 py-2.5 rounded-lg bg-dark-900 border border-dark-800 focus:border-primary-500 text-white text-sm outline-none cursor-pointer"
+                            >
+                              {classProfiles.map(p => (
+                                <option key={p._id} value={p._id}>
+                                  {p.name} (Roll #{p.roll_number})
+                                </option>
+                              ))}
+                            </select>
+                          ) : (
+                            <input
+                              type="text"
+                              required
+                              value={rollNumber}
+                              onChange={(e) => setRollNumber(e.target.value)}
+                              className="w-full px-3 py-2.5 rounded-lg bg-dark-900 border border-dark-800 focus:border-primary-500 text-white placeholder-slate-600 text-sm outline-none"
+                            />
+                          )}
                         </div>
                       </div>
                       <span className="text-[10px] text-slate-500 leading-relaxed block mt-1">
-                        Enter your current progress-based roll number. Roll numbers automatically adjust as classroom progress changes.
+                        {classProfiles.length > 0
+                          ? 'Bound directly by immutable Student Profile ID so dynamic merit roll updates never cause misbinding.'
+                          : 'Enter the current progress-based roll number (or add the student profile in the class roster first).'}
                       </span>
                     </div>
                   )}

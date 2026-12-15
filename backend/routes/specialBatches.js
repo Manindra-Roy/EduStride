@@ -11,7 +11,7 @@ import ChatMessage from '../models/ChatMessage.js';
 import { protect, authorize } from '../middleware/auth.js';
 import { uploadToCloud, deleteFromCloud } from '../services/cloudStorage.js';
 import { getIO } from '../config/socket.js';
-import { sendEmail } from '../services/mailService.js';
+import { sendEmail, buildMailFrom } from '../services/mailService.js';
 import { getISTParts } from '../services/attendanceSync.js';
 import { escapeHtml } from '../utils/html.js';
 import { verifyFileMagicBytes } from '../utils/fileValidation.js';
@@ -1002,7 +1002,7 @@ router.post('/:id/trigger-report', protect, authorize('SuperAdmin', 'Teacher'), 
 
       try {
         await sendEmail({
-          from: '"EduStride Special Batches" <no-reply@edustride.edu>',
+          from: buildMailFrom('EduStride Special Batches'),
           to: targetEmail,
           subject: `Academic Progress Update: ${student.name} - ${batch.name}`,
           html: reportHtml

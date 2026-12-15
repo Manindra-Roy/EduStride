@@ -12,6 +12,14 @@ import { invalidateTimetableCache } from '../services/attendanceSync.js';
 
 const router = express.Router();
 
+const RESERVED_CLASS_NAMES = new Set(['GRADUATED', 'ALL', 'GATE_MONITOR']);
+const RESERVED_CLASS_PREFIXES = ['BATCH_', 'USER_', 'AUTH_USER_'];
+
+const isReservedClassName = (name) => {
+  const upper = String(name || '').trim().toUpperCase();
+  return RESERVED_CLASS_NAMES.has(upper) || RESERVED_CLASS_PREFIXES.some(p => upper.startsWith(p));
+};
+
 // Safe idempotent seeding if collection is empty (race-free via upsert)
 const seedDefaultClasses = async () => {
   const count = await ClassLevel.countDocuments();
@@ -85,6 +93,10 @@ router.post('/', protect, authorize('SuperAdmin'), async (req, res, next) => {
     }
 
     const cleanName = name.toUpperCase().trim();
+    if (isReservedClassName(cleanName)) {
+      res.status(400);
+      throw new Error(`Class name '${cleanName}' is reserved by system routing`);
+    }
     const exists = await ClassLevel.findOne({ name: cleanName });
     if (exists) {
       res.status(400);
@@ -142,6 +154,10 @@ router.put('/:name', protect, authorize('SuperAdmin'), async (req, res, next) =>
     }
 
     const cleanNewName = newName.toUpperCase().trim();
+    if (isReservedClassName(cleanNewName)) {
+      res.status(400);
+      throw new Error(`Class name '${cleanNewName}' is reserved by system routing`);
+    }
     if (oldName === cleanNewName) {
       return res.json({ success: true, message: 'Class name is already the same.' });
     }

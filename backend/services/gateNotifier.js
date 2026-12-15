@@ -1,6 +1,6 @@
 import User from '../models/User.js';
 import GateEntryLog from '../models/GateEntryLog.js';
-import { sendEmail } from './mailService.js';
+import { sendEmail, buildMailFrom } from './mailService.js';
 import { getIO } from '../config/socket.js';
 import { recordLogBroadcast } from './biometricRealtimeSync.js';
 import { escapeHtml } from '../utils/html.js';
@@ -120,7 +120,7 @@ export const dispatchGateNotification = async ({ logDoc, student, time12Str, dat
       const safeDuration = escapeHtml(formatDuration(logDoc.duration_minutes));
 
       await sendEmail({
-        from: '"EduStride Gate Security" <admin@edustride.com>',
+        from: buildMailFrom('EduStride Gate Security'),
         to: emailTo,
         subject,
         text: `${plainMessage}\n\nMonitor live attendance & schedules at https://edustride.in\n\nBest regards,\nEduStride Administration`,

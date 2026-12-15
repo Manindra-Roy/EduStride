@@ -151,6 +151,19 @@ export const AuthProvider = ({ children }) => {
     setUser(prev => prev ? { ...prev, theme_color } : null);
   }, []);
 
+  const reloadUser = useCallback(async () => {
+    try {
+      const response = await axios.get('/api/auth/me');
+      if (response.data?.success && response.data.user) {
+        setUser(response.data.user);
+        return response.data.user;
+      }
+    } catch {
+      // non-fatal
+    }
+    return null;
+  }, []);
+
   const contextValue = useMemo(() => ({
     user,
     token,
@@ -159,9 +172,10 @@ export const AuthProvider = ({ children }) => {
     register,
     logout,
     refreshToken,
+    reloadUser,
     updateUserProfilePic,
     updateUserThemeColor
-  }), [user, token, loading, login, register, logout, refreshToken, updateUserProfilePic, updateUserThemeColor]);
+  }), [user, token, loading, login, register, logout, refreshToken, reloadUser, updateUserProfilePic, updateUserThemeColor]);
 
   return (
     <AuthContext.Provider value={contextValue}>

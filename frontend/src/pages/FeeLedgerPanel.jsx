@@ -27,6 +27,35 @@ import {
   Tooltip 
 } from 'recharts';
 
+const BILLING_MONTHS = [
+  'January', 'February', 'March', 'April', 'May', 'June',
+  'July', 'August', 'September', 'October', 'November', 'December'
+];
+
+const getMonthDisplayState = (monthEntry, effectiveMode = 'prepaid', ledgerYear = null) => {
+  if (monthEntry?.status === 'Paid') return 'Paid';
+  if (monthEntry?.status === 'Partial/Pending') return 'Partial/Pending';
+
+  const istNow = new Date(Date.now() + 5.5 * 60 * 60 * 1000);
+  const currentYear = istNow.getUTCFullYear();
+  const currentMonthIdx = istNow.getUTCMonth();
+  const mIdx = BILLING_MONTHS.indexOf(monthEntry?.month_name);
+  if (mIdx < 0) return 'Unpaid';
+
+  const rawYear = Number(ledgerYear) > 0 ? Number(ledgerYear) : currentYear;
+  const mYear = (rawYear === currentYear - 1 && currentMonthIdx <= 2 && mIdx <= 2) ? rawYear + 1 : rawYear;
+  const isCurrent = mYear === currentYear && mIdx === currentMonthIdx;
+  const isFuture = mYear > currentYear || (mYear === currentYear && mIdx > currentMonthIdx);
+
+  if (effectiveMode === 'postpaid') {
+    if (isCurrent) return 'Running';
+    if (isFuture) return 'Upcoming';
+    return 'Unpaid';
+  }
+  if (isFuture) return 'Upcoming';
+  return 'Unpaid';
+};
+
 const CustomFeeTooltip = ({ active, payload, chartTab }) => {
   if (active && payload && payload.length) {
     const data = payload[0].payload;
@@ -58,6 +87,11 @@ const FeeLedgerPanel = () => {
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedClassFilter, setSelectedClassFilter] = useState('All');
+  const [rosterScope, setRosterScope] = useState('active'); // 'active' | 'alumni'
+  const [settlingArrears, setSettlingArrears] = useState(false);
+  const [campusBillingMode, setCampusBillingMode] = useState('prepaid');
+  const [studentBillingMeta, setStudentBillingMeta] = useState(null);
+  const [updatingBillingMode, setUpdatingBillingMode] = useState(false);
   
   const [selectedLedger, setSelectedLedger] = useState(null);
   const [chartTab, setChartTab] = useState('revenue'); // 'revenue' or 'breakdown'
@@ -93,17 +127,21 @@ const FeeLedgerPanel = () => {
   // Compute stats for single selected student ledger
   const selectedLedgerStats = useMemo(() => {
     if (!selectedLedger) return null;
+    const effMode = selectedLedger.student_id?.effective_billing_mode || campusBillingMode;
     let paid = 0;
     let unpaid = 0;
     let pending = 0;
+    let notDue = 0;
     selectedLedger.months.forEach(m => {
-      if (m.status === 'Paid') paid++;
-      else if (m.status === 'Unpaid') unpaid++;
-      else if (m.status === 'Partial/Pending') pending++;
+      const mState = getMonthDisplayState(m, effMode, selectedLedger.year);
+      if (mState === 'Paid') paid++;
+      else if (mState === 'Partial/Pending') pending++;
+      else if (mState === 'Running' || mState === 'Upcoming') notDue++;
+      else unpaid++;
     });
     const monthlyFee = selectedLedger.student_id?.is_free_tier ? 0 : (selectedLedger.student_id?.monthly_fee || 0);
-    return { paid, unpaid, pending, monthlyFee };
-  }, [selectedLedger]);
+    return { paid, unpaid, pending, notDue, monthlyFee };
+  }, [selectedLedger, campusBillingMode]);
 
   // Fetch data
   const fetchData = async () => {
@@ -116,17 +154,33 @@ const FeeLedgerPanel = () => {
           setSelectedLedger(null);
           return;
         }
-        const res = await axios.get(`/api/fees/ledger/${studentId}`);
+        const [res, modeRes] = await Promise.all([
+          axios.get(`/api/fees/ledger/${studentId}`),
+          axios.get('/api/system/billing-mode').catch(() => null)
+        ]);
+        if (modeRes?.data?.billing_mode) {
+          setCampusBillingMode(modeRes.data.billing_mode);
+        } else if (res.data.billing_meta?.campus_billing_mode) {
+          setCampusBillingMode(res.data.billing_meta.campus_billing_mode);
+        }
         if (res.data.success) {
           setSelectedLedger(res.data.data);
+          setStudentBillingMeta(res.data.billing_meta || null);
         }
       } else {
-        // Admin/Teacher fetches all ledgers and global stats in parallel
-        const [studentsRes, statsRes] = await Promise.all([
-          axios.get('/api/students?limit=1000'),
-          user?.role === 'SuperAdmin' ? axios.get('/api/fees/stats') : Promise.resolve(null)
+        // Admin/Teacher fetches all ledgers, billing mode, and global stats in parallel
+        const studentParams = rosterScope === 'alumni'
+          ? 'limit=2000&status=Inactive&include_graduated=true'
+          : 'limit=2000&status=Active';
+        const [studentsRes, statsRes, modeRes] = await Promise.all([
+          axios.get(`/api/students?${studentParams}`),
+          user?.role === 'SuperAdmin' ? axios.get('/api/fees/stats') : Promise.resolve(null),
+          axios.get('/api/system/billing-mode').catch(() => null)
         ]);
-        
+
+        const resolvedMode = modeRes?.data?.billing_mode || studentsRes.data?.campus_billing_mode || 'prepaid';
+        setCampusBillingMode(resolvedMode);
+
         const studentList = studentsRes.data.data || [];
         // Map ledgers from student profiles and attach student profile details onto student_id
         const mappedLedgers = studentList.map(s => {
@@ -139,13 +193,22 @@ const FeeLedgerPanel = () => {
                 roll_number: s.roll_number,
                 class_level: s.class_level,
                 monthly_fee: s.monthly_fee,
-                is_free_tier: s.is_free_tier
+                is_free_tier: s.is_free_tier,
+                fee_billing_mode: s.fee_billing_mode || 'inherit',
+                effective_billing_mode: s.effective_billing_mode || (s.fee_billing_mode && s.fee_billing_mode !== 'inherit' ? s.fee_billing_mode : resolvedMode),
+                active_billing_month: s.active_billing_month || null,
+                fee_status: s.fee_status || null
               }
             };
           }
           return null;
         }).filter(Boolean);
         setLedgers(mappedLedgers);
+        setSelectedLedger(prev => {
+          if (!prev) return null;
+          const sid = prev.student_id?._id || prev.student_id;
+          return mappedLedgers.find(l => (l.student_id?._id || l.student_id) === sid) || prev;
+        });
 
         if (statsRes?.data?.success) {
           setStats(statsRes.data.data);
@@ -185,7 +248,67 @@ const FeeLedgerPanel = () => {
 
   useEffect(() => {
     fetchData();
-  }, [user?.id, user?.role, user?.studentProfile]);
+  }, [user?.id, user?.role, user?.studentProfile, rosterScope]);
+
+  const handleUpdateCampusBillingMode = async (mode) => {
+    if (updatingBillingMode || mode === campusBillingMode) return;
+    setUpdatingBillingMode(true);
+    try {
+      const res = await axios.put('/api/system/billing-mode', { billing_mode: mode });
+      if (res.data?.success) {
+        setCampusBillingMode(res.data.billing_mode);
+        await fetchData();
+      }
+    } catch (err) {
+      alert(err.response?.data?.message || 'Failed to update campus billing mode');
+    } finally {
+      setUpdatingBillingMode(false);
+    }
+  };
+
+  const handleUpdateStudentBillingMode = async (studentId, nextMode) => {
+    if (!studentId || updatingBillingMode) return;
+    setUpdatingBillingMode(true);
+    try {
+      const res = await axios.put(`/api/students/${studentId}`, { fee_billing_mode: nextMode });
+      if (res.data?.success) {
+        await fetchData();
+      }
+    } catch (err) {
+      alert(err.response?.data?.message || 'Failed to update student billing mode');
+    } finally {
+      setUpdatingBillingMode(false);
+    }
+  };
+
+  const handleArrearsAction = async (action, amountOverride = null) => {
+    if (!selectedLedger) return;
+    const studentId = selectedLedger.student_id?._id || selectedLedger.student_id;
+    setSettlingArrears(true);
+    try {
+      const res = await axios.put('/api/fees/arrears', {
+        student_id: studentId,
+        action,
+        amount: amountOverride
+      });
+      if (res.data.success && res.data.data) {
+        const updatedLedger = res.data.data;
+        const mergedStudent = {
+          ...(selectedLedger?.student_id && typeof selectedLedger.student_id === 'object' ? selectedLedger.student_id : {}),
+          ...(typeof updatedLedger.student_id === 'object' && updatedLedger.student_id ? updatedLedger.student_id : {})
+        };
+        setSelectedLedger({
+          ...updatedLedger,
+          student_id: Object.keys(mergedStudent).length > 0 ? mergedStudent : updatedLedger.student_id
+        });
+        fetchData();
+      }
+    } catch (err) {
+      alert(err.response?.data?.message || 'Failed to update prior-session arrears');
+    } finally {
+      setSettlingArrears(false);
+    }
+  };
 
   // Dynamic class list extraction
   const classLevelsList = useMemo(() => {
@@ -231,12 +354,17 @@ const FeeLedgerPanel = () => {
       if (res.data.success) {
         setShowManualModal(false);
         fetchData();
-        // Refresh selected details while preserving populated student_id metadata
+        // Refresh selected details while preserving computed billing_mode metadata
         const updatedLedger = res.data.data;
-        if (updatedLedger && typeof updatedLedger.student_id !== 'object' && selectedLedger?.student_id) {
-          setSelectedLedger({ ...updatedLedger, student_id: selectedLedger.student_id });
-        } else {
-          setSelectedLedger(updatedLedger);
+        if (updatedLedger) {
+          const mergedStudent = {
+            ...(selectedLedger?.student_id && typeof selectedLedger.student_id === 'object' ? selectedLedger.student_id : {}),
+            ...(typeof updatedLedger.student_id === 'object' && updatedLedger.student_id ? updatedLedger.student_id : {})
+          };
+          setSelectedLedger({
+            ...updatedLedger,
+            student_id: Object.keys(mergedStudent).length > 0 ? mergedStudent : updatedLedger.student_id
+          });
         }
       }
     } catch (err) {
@@ -265,14 +393,51 @@ const FeeLedgerPanel = () => {
         <div className="absolute top-0 right-0 p-8 opacity-10 pointer-events-none">
           <DollarSign size={160} className="text-primary-500" />
         </div>
-        <div className="relative z-10 space-y-2">
-          <span className="px-2.5 py-1 rounded-md text-[10px] font-extrabold uppercase tracking-widest bg-primary-500/10 text-primary-400 border border-primary-500/20">
-            Accounting Panel
-          </span>
-          <h1 className="text-3xl font-extrabold tracking-tight text-white font-outfit mt-1">Tuition Fees Ledger Suite</h1>
-          <p className="text-slate-400 text-xs sm:text-sm max-w-2xl">
-            Audit school transactions, provision adjustments, manage billing compliance, and review student accounting statements.
-          </p>
+        <div className="relative z-10 flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+          <div className="space-y-2">
+            <span className="px-2.5 py-1 rounded-md text-[10px] font-extrabold uppercase tracking-widest bg-primary-500/10 text-primary-400 border border-primary-500/20">
+              Accounting Panel
+            </span>
+            <h1 className="text-3xl font-extrabold tracking-tight text-white font-outfit mt-1">Tuition Fees Ledger Suite</h1>
+            <p className="text-slate-400 text-xs sm:text-sm max-w-2xl">
+              Audit school transactions, switch Prepaid or Postpaid billing cycles, and manage student fee ledgers.
+            </p>
+          </div>
+          <div className="glass-panel px-4 py-3 rounded-xl border border-dark-800/90 bg-dark-950/60 flex flex-col gap-2 shrink-0">
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Campus Billing Cycle</span>
+              <span className={`px-2 py-0.5 rounded text-[9px] font-extrabold uppercase border ${
+                campusBillingMode === 'postpaid'
+                  ? 'bg-sky-500/15 text-sky-300 border-sky-500/30'
+                  : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+              }`}>
+                {campusBillingMode}
+              </span>
+            </div>
+            {user.role === 'SuperAdmin' ? (
+              <div className="flex gap-1.5 bg-dark-900 p-1 rounded-lg border border-dark-800">
+                {['prepaid', 'postpaid'].map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    disabled={updatingBillingMode}
+                    onClick={() => handleUpdateCampusBillingMode(m)}
+                    className={`flex-1 px-3 py-1.5 rounded-md text-[10px] font-extrabold uppercase tracking-wider transition ${
+                      campusBillingMode === m
+                        ? 'bg-primary-600 text-white shadow-sm'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {m}
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <p className="text-[10px] text-slate-400">
+                {campusBillingMode === 'postpaid' ? 'Billed after month completion' : 'Billed in advance each month'}
+              </p>
+            )}
+          </div>
         </div>
       </div>
 
@@ -308,7 +473,11 @@ const FeeLedgerPanel = () => {
                   <span className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Outstanding Balance</span>
                   <div className="mt-4">
                     <p className="text-3xl font-extrabold text-rose-400 font-outfit font-mono">₹{stats.outstandingBalance.toLocaleString()}</p>
-                    <span className="text-[10px] text-rose-500 font-semibold block mt-1">Defaulter notification list</span>
+                    <span className="text-[10px] text-rose-500 font-semibold block mt-1">
+                      {stats.dueNowCount !== undefined
+                        ? `${stats.dueNowCount} student${stats.dueNowCount === 1 ? '' : 's'} due now${stats.notDueYetCount > 0 ? ` • ${stats.notDueYetCount} not due yet` : ''}`
+                        : 'Defaulter notification list'}
+                    </span>
                   </div>
                 </div>
               </div>
@@ -421,25 +590,44 @@ const FeeLedgerPanel = () => {
                   )}
                 </div>
 
-                {/* Class-Wise Student List filter tabs */}
-                {classLevelsList.length > 1 && (
-                  <div className="flex gap-1.5 overflow-x-auto pb-1 select-none scrollbar-none shrink-0">
-                    {classLevelsList.map((cls) => (
-                      <button
-                        key={cls}
-                        type="button"
-                        onClick={() => setSelectedClassFilter(cls)}
-                        className={`px-3 py-1.5 rounded-xl text-[10px] font-bold uppercase tracking-wider transition shrink-0 cursor-pointer ${
-                          selectedClassFilter === cls
-                            ? 'bg-primary-600 text-white shadow-md shadow-primary-500/15 border border-primary-500/30'
-                            : 'bg-dark-900/40 hover:bg-dark-900 text-slate-400 border border-dark-800'
-                        }`}
-                      >
-                        {cls === 'All' ? 'All Classes' : `Class ${cls}`}
-                      </button>
-                    ))}
+                {/* Class-Wise Student List filter tabs + Active/Alumni Toggle */}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  {classLevelsList.length > 1 ? (
+                    <div className="flex gap-1.5 overflow-x-auto pb-1 select-none scrollbar-none shrink-0">
+                      {classLevelsList.map((cls) => (
+                        <button
+                          key={cls}
+                          type="button"
+                          onClick={() => setSelectedClassFilter(cls)}
+                          className={`px-3 py-1.5 rounded-xl text-[10px] font-bold uppercase tracking-wider transition shrink-0 cursor-pointer ${
+                            selectedClassFilter === cls
+                              ? 'bg-primary-600 text-white shadow-md shadow-primary-500/15 border border-primary-500/30'
+                              : 'bg-dark-900/40 hover:bg-dark-900 text-slate-400 border border-dark-800'
+                          }`}
+                        >
+                          {cls === 'All' ? 'All Classes' : `Class ${cls}`}
+                        </button>
+                      ))}
+                    </div>
+                  ) : <div />}
+
+                  <div className="flex gap-1 bg-dark-900 p-1 rounded-xl border border-dark-850 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => { setRosterScope('active'); setSelectedClassFilter('All'); setSelectedLedger(null); }}
+                      className={`px-2.5 py-1 rounded-lg text-[10px] font-bold uppercase ${rosterScope === 'active' ? 'bg-primary-600 text-white' : 'text-slate-400 hover:text-white'}`}
+                    >
+                      Active Campus
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { setRosterScope('alumni'); setSelectedClassFilter('All'); setSelectedLedger(null); }}
+                      className={`px-2.5 py-1 rounded-lg text-[10px] font-bold uppercase ${rosterScope === 'alumni' ? 'bg-amber-600 text-white' : 'text-slate-400 hover:text-white'}`}
+                    >
+                      Graduated / Alumni
+                    </button>
                   </div>
-                )}
+                </div>
               </div>
 
               {loading ? (
@@ -480,10 +668,18 @@ const FeeLedgerPanel = () => {
                                     {(ledger.student_id?.name || '?')[0]}
                                   </div>
                                   <div>
-                                    <div className="font-semibold text-white group-hover:text-primary-400 transition flex items-center gap-1.5">
+                                    <div className="font-semibold text-white group-hover:text-primary-400 transition flex items-center gap-1.5 flex-wrap">
                                       <span>{ledger.student_id?.name || 'Unknown Student'}</span>
-                                      {ledger.student_id?.is_free_tier && (
+                                      {ledger.student_id?.is_free_tier ? (
                                         <span className="px-1.5 py-0.5 rounded text-[8px] font-extrabold bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">Free Tier</span>
+                                      ) : (
+                                        <span className={`px-1.5 py-0.5 rounded text-[8px] font-extrabold uppercase border ${
+                                          (ledger.student_id?.effective_billing_mode || campusBillingMode) === 'postpaid'
+                                            ? 'bg-sky-500/15 text-sky-300 border-sky-500/25'
+                                            : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/25'
+                                        }`}>
+                                          {ledger.student_id?.effective_billing_mode || campusBillingMode}
+                                        </span>
                                       )}
                                     </div>
                                   </div>
@@ -496,21 +692,32 @@ const FeeLedgerPanel = () => {
                               </td>
                               <td className="py-4 px-4 text-right">
                                 <div className="flex gap-1.5 justify-end flex-wrap">
-                                  {ledger.months.map((m) => (
+                                  {ledger.months.map((m) => {
+                                    const mState = getMonthDisplayState(
+                                      m,
+                                      ledger.student_id?.effective_billing_mode || campusBillingMode,
+                                      ledger.year
+                                    );
+                                    return (
                                     <span 
                                       key={m.month_name} 
-                                      title={`${m.month_name}: ${m.status}`}
+                                      title={`${m.month_name}: ${mState}`}
                                       className={`w-3.5 h-3.5 rounded-full flex items-center justify-center text-[7px] font-bold transition duration-150 hover:scale-110 ${
-                                        m.status === 'Paid' 
+                                        mState === 'Paid' 
                                           ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20' 
-                                          : m.status === 'Partial/Pending'
+                                          : mState === 'Partial/Pending'
                                             ? 'bg-amber-500/10 text-amber-400 border border-amber-500/20'
-                                            : 'bg-rose-500/10 text-rose-400 border border-rose-500/20'
+                                            : mState === 'Running'
+                                              ? 'bg-sky-500/15 text-sky-300 border border-sky-500/30'
+                                              : mState === 'Upcoming'
+                                                ? 'bg-dark-900/80 text-slate-400 border border-dark-800'
+                                                : 'bg-rose-500/10 text-rose-400 border border-rose-500/20'
                                       }`}
                                     >
                                       {m.month_name[0]}
                                     </span>
-                                  ))}
+                                    );
+                                  })}
                                 </div>
                               </td>
                             </tr>
@@ -524,13 +731,15 @@ const FeeLedgerPanel = () => {
                   <div className="grid grid-cols-1 gap-3 md:hidden">
                     {filteredLedgers.map((ledger) => {
                       const isSelected = selectedLedger?._id === ledger._id;
+                      const effMode = ledger.student_id?.effective_billing_mode || campusBillingMode;
                       let paidCount = 0;
                       let unpaidCount = 0;
                       let pendingCount = 0;
                       ledger.months.forEach(m => {
-                        if (m.status === 'Paid') paidCount++;
-                        else if (m.status === 'Unpaid') unpaidCount++;
-                        else if (m.status === 'Partial/Pending') pendingCount++;
+                        const mState = getMonthDisplayState(m, effMode, ledger.year);
+                        if (mState === 'Paid') paidCount++;
+                        else if (mState === 'Partial/Pending') pendingCount++;
+                        else if (mState === 'Unpaid') unpaidCount++;
                       });
 
                       return (
@@ -583,21 +792,32 @@ const FeeLedgerPanel = () => {
                           <div className="space-y-1.5">
                             <span className="text-[8px] font-black uppercase tracking-widest text-slate-500 font-mono">12-Month Matrix</span>
                             <div className="grid grid-cols-6 gap-1">
-                              {ledger.months.map((m) => (
+                              {ledger.months.map((m) => {
+                                const mState = getMonthDisplayState(
+                                  m,
+                                  ledger.student_id?.effective_billing_mode || campusBillingMode,
+                                  ledger.year
+                                );
+                                return (
                                 <span
                                   key={m.month_name}
-                                  title={`${m.month_name}: ${m.status}`}
+                                  title={`${m.month_name}: ${mState}`}
                                   className={`h-5 rounded flex items-center justify-center text-[7.5px] font-extrabold transition duration-150 ${
-                                    m.status === 'Paid'
+                                    mState === 'Paid'
                                       ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
-                                      : m.status === 'Partial/Pending'
+                                      : mState === 'Partial/Pending'
                                         ? 'bg-amber-500/10 text-amber-400 border border-amber-500/20'
-                                        : 'bg-rose-500/10 text-rose-400 border border-rose-500/20'
+                                        : mState === 'Running'
+                                          ? 'bg-sky-500/15 text-sky-300 border border-sky-500/30'
+                                          : mState === 'Upcoming'
+                                            ? 'bg-dark-900/80 text-slate-400 border border-dark-800'
+                                            : 'bg-rose-500/10 text-rose-400 border border-rose-500/20'
                                   }`}
                                 >
                                   {m.month_name.substring(0, 3)}
                                 </span>
-                              ))}
+                                );
+                              })}
                             </div>
                           </div>
                           </>
@@ -640,14 +860,47 @@ const FeeLedgerPanel = () => {
                     </button>
                   </div>
 
-                  {/* Student Stats Summary Strip */}
+                  {/* Student Stats Summary Strip & Billing Mode Selector */}
+                  {!selectedLedger.student_id?.is_free_tier && (
+                    <div className="p-3 rounded-xl bg-dark-900/60 border border-dark-800 space-y-2 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Student Billing Mode</span>
+                        <span className="text-[10px] font-mono text-sky-300">
+                          Effective: {(selectedLedger.student_id?.effective_billing_mode || campusBillingMode).toUpperCase()}
+                          {selectedLedger.student_id?.active_billing_month ? ` (${selectedLedger.student_id.active_billing_month})` : ''}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-3 gap-1.5 bg-dark-950/80 p-1 rounded-lg border border-dark-850">
+                        {[
+                          { val: 'inherit', label: 'Campus Default' },
+                          { val: 'prepaid', label: 'Prepaid' },
+                          { val: 'postpaid', label: 'Postpaid' }
+                        ].map(opt => (
+                          <button
+                            key={opt.val}
+                            type="button"
+                            disabled={updatingBillingMode}
+                            onClick={() => handleUpdateStudentBillingMode(selectedLedger.student_id?._id, opt.val)}
+                            className={`flex items-center justify-center whitespace-nowrap py-1.5 px-2 rounded text-[9px] font-extrabold uppercase tracking-wide transition ${
+                              (selectedLedger.student_id?.fee_billing_mode || 'inherit') === opt.val
+                                ? 'bg-primary-600 text-white shadow-sm'
+                                : 'text-slate-400 hover:text-white'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
                   {selectedLedger.student_id?.is_free_tier ? (
                     <div className="p-3.5 rounded-xl bg-indigo-500/10 border border-indigo-500/20 text-center select-none font-outfit shrink-0">
                       <span className="text-[10px] text-indigo-300 block uppercase font-bold tracking-wider">Fee Exemption Status</span>
                       <span className="text-xs font-extrabold text-indigo-200 mt-0.5 block">Free Tier Student — Exempt from monthly tuition fee</span>
                     </div>
                   ) : selectedLedgerStats && (
-                    <div className="grid grid-cols-3 gap-2.5 p-3 rounded-xl bg-dark-900/50 border border-dark-800 text-center select-none font-outfit shrink-0">
+                    <div className={`grid ${selectedLedgerStats.notDue > 0 ? 'grid-cols-4' : 'grid-cols-3'} gap-2 p-3 rounded-xl bg-dark-900/50 border border-dark-800 text-center select-none font-outfit shrink-0`}>
                       <div className="border-r border-dark-800/80">
                         <span className="text-[10px] text-slate-500 block uppercase font-bold tracking-wider">Paid</span>
                         <span className="text-sm font-extrabold text-emerald-400 mt-0.5 block">{selectedLedgerStats.paid} / 12</span>
@@ -656,10 +909,59 @@ const FeeLedgerPanel = () => {
                         <span className="text-[10px] text-slate-500 block uppercase font-bold tracking-wider">Pending</span>
                         <span className="text-sm font-extrabold text-amber-400 mt-0.5 block">{selectedLedgerStats.pending} / 12</span>
                       </div>
-                      <div>
-                        <span className="text-[10px] text-slate-500 block uppercase font-bold tracking-wider">Unpaid</span>
+                      <div className={selectedLedgerStats.notDue > 0 ? 'border-r border-dark-800/80' : ''}>
+                        <span className="text-[10px] text-slate-500 block uppercase font-bold tracking-wider">{selectedLedgerStats.notDue > 0 ? 'Due' : 'Unpaid'}</span>
                         <span className="text-sm font-extrabold text-rose-400 mt-0.5 block">{selectedLedgerStats.unpaid} / 12</span>
                       </div>
+                      {selectedLedgerStats.notDue > 0 && (
+                        <div>
+                          <span className="text-[10px] text-slate-500 block uppercase font-bold tracking-wider">Running</span>
+                          <span className="text-sm font-extrabold text-sky-400 mt-0.5 block">{selectedLedgerStats.notDue} / 12</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Prior Session Arrears Card (Staff) */}
+                  {(selectedLedger.arrears_balance > 0 || selectedLedger.arrears_status === 'Pending' || selectedLedger.arrears_status === 'Cleared') && (
+                    <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/25 space-y-2.5 text-xs">
+                      <div className="flex items-center justify-between">
+                        <span className="font-bold text-amber-300 uppercase tracking-wider text-[10px]">Prior Session Arrears</span>
+                        <span className={`px-2 py-0.5 rounded text-[9px] font-extrabold uppercase ${
+                          selectedLedger.arrears_status === 'Cleared'
+                            ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                            : 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
+                        }`}>
+                          {selectedLedger.arrears_status}
+                        </span>
+                      </div>
+                      <div className="flex justify-between font-mono text-[11px]">
+                        <span className="text-slate-300">Total: ₹{(selectedLedger.arrears_balance || 0).toLocaleString()}</span>
+                        <span className="text-emerald-400">Paid: ₹{(selectedLedger.arrears_paid || 0).toLocaleString()}</span>
+                        <span className="text-rose-400 font-bold">
+                          Due: ₹{Math.max(0, (selectedLedger.arrears_balance || 0) - (selectedLedger.arrears_paid || 0)).toLocaleString()}
+                        </span>
+                      </div>
+                      {selectedLedger.arrears_status === 'Pending' && (
+                        <div className="flex gap-2 pt-1">
+                          <button
+                            type="button"
+                            disabled={settlingArrears}
+                            onClick={() => handleArrearsAction('pay')}
+                            className="flex-1 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[10px] uppercase disabled:opacity-50"
+                          >
+                            Settle Full Due
+                          </button>
+                          <button
+                            type="button"
+                            disabled={settlingArrears}
+                            onClick={() => handleArrearsAction('waive')}
+                            className="px-3 py-1.5 rounded-lg bg-dark-900 border border-dark-700 hover:text-white text-slate-300 font-bold text-[10px] uppercase disabled:opacity-50"
+                          >
+                            Waive
+                          </button>
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -673,11 +975,17 @@ const FeeLedgerPanel = () => {
                       </div>
                     ) : (
                       selectedLedger.months.map((m) => {
-                        const indicatorBorder = m.status === 'Paid'
+                        const effMode = selectedLedger.student_id?.effective_billing_mode || campusBillingMode;
+                        const mState = getMonthDisplayState(m, effMode, selectedLedger.year);
+                        const indicatorBorder = mState === 'Paid'
                           ? 'border-l-2 border-l-emerald-500/60'
-                          : m.status === 'Partial/Pending'
+                          : mState === 'Partial/Pending'
                             ? 'border-l-2 border-l-amber-500/60'
-                            : 'border-l-2 border-l-rose-500/60';
+                            : mState === 'Running'
+                              ? 'border-l-2 border-l-sky-500/60'
+                              : mState === 'Upcoming'
+                                ? 'border-l-2 border-l-slate-700/60'
+                                : 'border-l-2 border-l-rose-500/60';
                         return (
                           <div key={m.month_name} className={`flex justify-between items-center p-3 rounded-xl bg-dark-900/50 border border-dark-900/80 transition hover:border-dark-750 ${indicatorBorder}`}>
                             <div>
@@ -688,13 +996,17 @@ const FeeLedgerPanel = () => {
                             </div>
                             <div className="flex items-center gap-2.5">
                               <span className={`px-2 py-0.5 rounded text-[9px] font-extrabold tracking-wide uppercase ${
-                                m.status === 'Paid' 
+                                mState === 'Paid' 
                                   ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20' 
-                                  : m.status === 'Partial/Pending'
+                                  : mState === 'Partial/Pending'
                                     ? 'bg-amber-500/10 text-amber-400 border border-amber-500/20'
-                                    : 'bg-rose-500/10 text-rose-400 border border-rose-500/20'
+                                    : mState === 'Running'
+                                      ? 'bg-sky-500/10 text-sky-300 border border-sky-500/25'
+                                      : mState === 'Upcoming'
+                                        ? 'bg-dark-900/80 text-slate-400 border border-dark-800'
+                                        : 'bg-rose-500/10 text-rose-400 border border-rose-500/20'
                               }`}>
-                                {m.status}
+                                {mState === 'Running' ? 'Running (Postpaid)' : mState}
                               </span>
                               <button
                                 onClick={() => {
@@ -760,15 +1072,55 @@ const FeeLedgerPanel = () => {
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
           {/* Left Column (12 Month Grid Cards) */}
           <div className="lg:col-span-2 space-y-4">
-            <h2 className="text-white text-base font-bold font-outfit mb-2">Rolling Tuition Calendar Ledger</h2>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-2">
+              <h2 className="text-white text-base font-bold font-outfit">Rolling Tuition Calendar Ledger</h2>
+              {studentBillingMeta && (
+                <span className={`px-2.5 py-1 rounded-lg text-[10px] font-extrabold uppercase tracking-wider border w-fit ${
+                  studentBillingMeta.effective_billing_mode === 'postpaid'
+                    ? 'bg-sky-500/15 text-sky-300 border-sky-500/25'
+                    : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/25'
+                }`}>
+                  {studentBillingMeta.effective_billing_mode === 'postpaid'
+                    ? `Postpaid Cycle • Active Bill: ${studentBillingMeta.active_billing_month}`
+                    : `Prepaid Cycle • Active Bill: ${studentBillingMeta.active_billing_month}`}
+                </span>
+              )}
+            </div>
+
+            {(selectedLedger.arrears_balance > 0 || selectedLedger.arrears_status === 'Pending' || selectedLedger.arrears_status === 'Cleared') && (
+              <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/25 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                <div>
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-amber-300 block">Prior Session Arrears Carry-Forward</span>
+                  <span className="font-mono text-white font-bold">
+                    Remaining Due: ₹{Math.max(0, (selectedLedger.arrears_balance || 0) - (selectedLedger.arrears_paid || 0)).toLocaleString()}
+                  </span>
+                  <span className="text-[10px] text-slate-400 ml-2 font-mono">
+                    (Total ₹{(selectedLedger.arrears_balance || 0).toLocaleString()} • Paid ₹{(selectedLedger.arrears_paid || 0).toLocaleString()})
+                  </span>
+                </div>
+                <span className={`px-2.5 py-1 rounded-lg text-[10px] font-extrabold uppercase w-fit ${
+                  selectedLedger.arrears_status === 'Cleared'
+                    ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                    : 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
+                }`}>
+                  {selectedLedger.arrears_status}
+                </span>
+              </div>
+            )}
             
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               {selectedLedger.months.map((m) => {
-                const statusBorder = m.status === 'Paid'
+                const effMode = studentBillingMeta?.effective_billing_mode || campusBillingMode;
+                const mState = getMonthDisplayState(m, effMode, selectedLedger.year);
+                const statusBorder = mState === 'Paid'
                   ? 'border-l-4 border-l-emerald-500 shadow-emerald-950/5'
-                  : m.status === 'Partial/Pending'
+                  : mState === 'Partial/Pending'
                     ? 'border-l-4 border-l-amber-500 shadow-amber-950/5'
-                    : 'border-l-4 border-l-rose-500 shadow-rose-950/5';
+                    : mState === 'Running'
+                      ? 'border-l-4 border-l-sky-500 shadow-sky-950/5'
+                      : mState === 'Upcoming'
+                        ? 'border-l-4 border-l-slate-700 shadow-slate-950/5'
+                        : 'border-l-4 border-l-rose-500 shadow-rose-950/5';
                 return (
                   <div key={m.month_name} className={`glass-panel p-5 rounded-2xl border border-dark-800 flex justify-between items-center relative overflow-hidden transition-all duration-300 hover:border-dark-700 hover:scale-[1.01] hover:shadow-xl ${statusBorder}`}>
                     <div className="space-y-2">
@@ -776,13 +1128,17 @@ const FeeLedgerPanel = () => {
                       <div>
                         <span className="text-[9px] text-slate-450 block uppercase tracking-wider font-bold">Payment Status</span>
                         <span className={`px-2 py-0.5 rounded text-[9px] font-extrabold tracking-wide uppercase inline-block mt-1 ${
-                          m.status === 'Paid' 
+                          mState === 'Paid' 
                             ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20' 
-                            : m.status === 'Partial/Pending'
+                            : mState === 'Partial/Pending'
                               ? 'bg-amber-500/10 text-amber-400 border border-amber-500/20'
-                              : 'bg-rose-500/10 text-rose-400 border border-rose-500/20'
+                              : mState === 'Running'
+                                ? 'bg-sky-500/15 text-sky-300 border border-sky-500/25'
+                                : mState === 'Upcoming'
+                                  ? 'bg-dark-900/80 text-slate-400 border border-dark-800'
+                                  : 'bg-rose-500/10 text-rose-400 border border-rose-500/20'
                         }`}>
-                          {m.status}
+                          {mState === 'Running' ? 'Running (Postpaid)' : mState}
                         </span>
                       </div>
                     </div>

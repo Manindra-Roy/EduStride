@@ -30,6 +30,13 @@ sealed class RealtimeEvent {
     data class NewNotice(val subject: String, val body: String, val classLevel: String) : RealtimeEvent()
     data class AttendanceUpdated(val classLevel: String, val date: String, val sessionName: String, val source: String) : RealtimeEvent()
     data class GateScan(val log: GateEntryLogDto) : RealtimeEvent()
+    data class SessionPromoted(
+        val oldClass: String = "",
+        val newClass: String = "",
+        val academicYear: Int = 0,
+        val count: Int = 0,
+        val rollback: Boolean = false
+    ) : RealtimeEvent()
     data class GateDeviceUpdated(val device: BiometricDeviceDto) : RealtimeEvent()
     data class GateCommandUpdate(
         val deviceId: String,
@@ -442,6 +449,19 @@ class RealtimeSocketManager(
                     date = obj.optString("date"),
                     sessionName = obj.optString("session_name"),
                     source = obj.optString("source")
+                )
+            )
+        }
+
+        s.on("session_promoted") { args ->
+            val obj = args.firstOrNull() as? JSONObject ?: return@on
+            _events.tryEmit(
+                RealtimeEvent.SessionPromoted(
+                    oldClass = obj.optString("oldClass"),
+                    newClass = obj.optString("newClass"),
+                    academicYear = obj.optInt("academicYear", 0),
+                    count = obj.optInt("count", 0),
+                    rollback = obj.optBoolean("rollback", false)
                 )
             )
         }

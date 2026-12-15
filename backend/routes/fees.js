@@ -3,6 +3,13 @@ import crypto from 'crypto';
 import FeeLedger from '../models/FeeLedger.js';
 import Student from '../models/Student.js';
 import { protect, authorize } from '../middleware/auth.js';
+import {
+  getCampusBillingMode,
+  resolveEffectiveBillingMode,
+  evaluateStudentCurrentFeeStatus,
+  classifyLedgerMonthBillingState
+} from '../services/billingService.js';
+import { getISTParts } from '../services/attendanceSync.js';
 
 const router = express.Router();
 
@@ -30,30 +37,68 @@ const verifyWebhookSignature = (rawBody, providedSig, secret) => {
 
 router.get('/stats', protect, authorize('SuperAdmin'), async (req, res, next) => {
   try {
-    const [ledgers, activeStudents] = await Promise.all([
+    const ist = getISTParts();
+    const [ledgers, activeStudents, campusBillingMode] = await Promise.all([
       FeeLedger.find()
-        .select('student_id months')
-        .populate('student_id', 'status is_free_tier monthly_fee')
+        .select('student_id year months arrears_balance arrears_paid arrears_status')
+        .populate('student_id', 'status is_free_tier monthly_fee fee_billing_mode joining_date current_session_start')
         .lean(),
       Student.find({ status: 'Active' })
-        .select('is_free_tier monthly_fee')
-        .lean()
+        .select('is_free_tier monthly_fee fee_billing_mode')
+        .lean(),
+      getCampusBillingMode()
     ]);
-    const totalExpectedRevenue = activeStudents.reduce((sum, s) => sum + ((s.is_free_tier ? 0 : (s.monthly_fee || 0)) * 12), 0);
+    let totalExpectedRevenue = activeStudents.reduce((sum, s) => sum + ((s.is_free_tier ? 0 : (s.monthly_fee || 0)) * 12), 0);
+
+    let prepaidStudentsCount = 0;
+    let postpaidStudentsCount = 0;
+    for (const s of activeStudents) {
+      if (s.is_free_tier) continue;
+      if (resolveEffectiveBillingMode(s, campusBillingMode) === 'postpaid') {
+        postpaidStudentsCount++;
+      } else {
+        prepaidStudentsCount++;
+      }
+    }
 
     let actualCollectedRevenue = 0;
     let paidMonthsCount = 0;
     let unpaidMonthsCount = 0;
     let partialMonthsCount = 0;
+    let notDueMonthsCount = 0;
+    let totalArrearsDue = 0;
+    let dueNowCount = 0;
+    let notDueYetCount = 0;
 
     ledgers.forEach(ledger => {
       if (ledger.student_id && ledger.student_id.status === 'Active') {
+        if (ledger.arrears_status === 'Pending' || ledger.arrears_status === 'Cleared') {
+          const arrearTotal = Number(ledger.arrears_balance) || 0;
+          const arrearPaid = Number(ledger.arrears_paid) || 0;
+          totalExpectedRevenue += arrearTotal;
+          actualCollectedRevenue += arrearPaid;
+          if (ledger.arrears_status === 'Pending') {
+            totalArrearsDue += Math.max(0, arrearTotal - arrearPaid);
+          }
+        }
+
         if (ledger.student_id.is_free_tier) return;
+
+        const effMode = resolveEffectiveBillingMode(ledger.student_id, campusBillingMode);
+        const evalRes = evaluateStudentCurrentFeeStatus(ledger.student_id, ledger, campusBillingMode, ist);
+        if (!evalRes.isBillableNow) {
+          notDueYetCount++;
+        } else if (evalRes.feeStatus === 'Unpaid' || evalRes.feeStatus === 'Partial/Pending') {
+          dueNowCount++;
+        }
+
         (ledger.months || []).forEach(m => {
           actualCollectedRevenue += m.amount_paid || 0;
-          if (m.status === 'Paid') paidMonthsCount++;
-          else if (m.status === 'Unpaid') unpaidMonthsCount++;
-          else if (m.status === 'Partial/Pending') partialMonthsCount++;
+          const mState = classifyLedgerMonthBillingState(m.month_name, m, effMode, ledger.year, ledger.student_id, ist);
+          if (mState === 'Paid') paidMonthsCount++;
+          else if (mState === 'Partial/Pending') partialMonthsCount++;
+          else if (mState === 'Running' || mState === 'Upcoming' || mState === 'Not Applicable') notDueMonthsCount++;
+          else unpaidMonthsCount++;
         });
       }
     });
@@ -66,10 +111,18 @@ router.get('/stats', protect, authorize('SuperAdmin'), async (req, res, next) =>
         totalExpectedRevenue,
         actualCollectedRevenue,
         outstandingBalance,
+        totalArrearsDue,
+        campusBillingMode,
+        prepaidStudentsCount,
+        postpaidStudentsCount,
+        dueNowCount,
+        notDueYetCount,
         breakdown: {
           paid_months: paidMonthsCount,
           unpaid_months: unpaidMonthsCount,
-          partial_months: partialMonthsCount
+          partial_months: partialMonthsCount,
+          not_due_months: notDueMonthsCount,
+          arrears_due: totalArrearsDue
         }
       }
     });
@@ -88,13 +141,29 @@ router.get('/ledger/:student_id', protect, async (req, res, next) => {
       throw new Error('Not authorized to access other student fee records');
     }
 
-    const ledger = await FeeLedger.findOne({ student_id: req.params.student_id }).populate('student_id');
+    const [ledger, campusBillingMode] = await Promise.all([
+      FeeLedger.findOne({ student_id: req.params.student_id }).populate('student_id'),
+      getCampusBillingMode()
+    ]);
     if (!ledger) {
       res.status(404);
       throw new Error('Fee ledger not found for this student');
     }
 
-    res.json({ success: true, data: ledger });
+    const evalRes = evaluateStudentCurrentFeeStatus(ledger.student_id, ledger, campusBillingMode);
+
+    res.json({
+      success: true,
+      data: ledger,
+      billing_meta: {
+        campus_billing_mode: campusBillingMode,
+        student_billing_mode: ledger.student_id?.fee_billing_mode || 'inherit',
+        effective_billing_mode: evalRes.effectiveBillingMode,
+        active_billing_month: evalRes.activeBillingMonth,
+        active_billing_year: evalRes.activeBillingYear,
+        fee_status: evalRes.feeStatus
+      }
+    });
   } catch (error) {
     next(error);
   }
@@ -169,6 +238,78 @@ router.put('/manual', protect, authorize('SuperAdmin', 'Teacher'), async (req, r
       { new: true }
     ).populate('student_id');
 
+    res.json({ success: true, data: populatedLedger });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// @desc    Pay, adjust, or waive carried-forward prior-session arrears
+// @route   PUT /api/fees/arrears
+// @access  Private (SuperAdmin/Teacher)
+router.put('/arrears', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+  try {
+    const { student_id, action = 'pay', amount, transaction_method, receipt_id } = req.body || {};
+
+    if (typeof student_id !== 'string' || !student_id.trim()) {
+      res.status(400);
+      throw new Error('Valid student_id is required');
+    }
+
+    if (!['pay', 'waive', 'adjust'].includes(action)) {
+      res.status(400);
+      throw new Error('action must be one of: pay, waive, adjust');
+    }
+
+    const ledger = await FeeLedger.findOne({ student_id: student_id.trim() });
+    if (!ledger) {
+      res.status(404);
+      throw new Error('Fee ledger not found for this student');
+    }
+
+    if (action === 'waive') {
+      ledger.arrears_status = 'Waived';
+      ledger.arrears_balance = 0;
+      ledger.arrears_paid = 0;
+      ledger.arrears_payment_date = new Date();
+      ledger.arrears_transaction_method = 'Waived by Admin';
+    } else if (action === 'adjust') {
+      const parsedAmount = Number(amount);
+      if (!Number.isFinite(parsedAmount) || parsedAmount < 0) {
+        res.status(400);
+        throw new Error('amount must be a non-negative finite number');
+      }
+      ledger.arrears_balance = parsedAmount;
+      const alreadyPaid = Number(ledger.arrears_paid) || 0;
+      if (parsedAmount === 0) {
+        ledger.arrears_status = 'None';
+        ledger.arrears_paid = 0;
+      } else {
+        ledger.arrears_status = alreadyPaid >= parsedAmount ? 'Cleared' : 'Pending';
+      }
+    } else {
+      const currentBalance = Number(ledger.arrears_balance) || 0;
+      const currentPaid = Number(ledger.arrears_paid) || 0;
+      const remaining = Math.max(0, currentBalance - currentPaid);
+      const parsedAmount = amount === undefined || amount === null || amount === ''
+        ? remaining
+        : Number(amount);
+
+      if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+        res.status(400);
+        throw new Error('Payment amount must be a positive finite number');
+      }
+
+      const nextPaid = Math.min(currentBalance, currentPaid + parsedAmount);
+      ledger.arrears_paid = nextPaid;
+      ledger.arrears_status = nextPaid >= currentBalance ? 'Cleared' : 'Pending';
+      ledger.arrears_payment_date = new Date();
+      ledger.arrears_receipt_id = receipt_id ? String(receipt_id).trim() : (ledger.arrears_receipt_id || generateReceiptId('ARR'));
+      ledger.arrears_transaction_method = transaction_method ? String(transaction_method).trim() : (ledger.arrears_transaction_method || 'Manual Cash/Bank');
+    }
+
+    await ledger.save();
+    const populatedLedger = await FeeLedger.findById(ledger._id).populate('student_id');
     res.json({ success: true, data: populatedLedger });
   } catch (error) {
     next(error);

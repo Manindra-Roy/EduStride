@@ -53,7 +53,7 @@ const RemoteAudioPlayer = ({ stream }) => {
 };
 
 export const CallProvider = ({ children }) => {
-  const { user, loading: authLoading, logout } = useAuth();
+  const { user, loading: authLoading, logout, reloadUser } = useAuth();
   const location = useLocation();
   const navigate = useNavigate();
 
@@ -821,9 +821,27 @@ export const CallProvider = ({ children }) => {
       }
     };
 
+    const handleSessionPromoted = async (data) => {
+      await reloadUser();
+      window.dispatchEvent(new CustomEvent('sessionPromoted', { detail: data || {} }));
+      const currentUser = userRef.current;
+      if (currentUser?.role === 'Student' && data?.newClass) {
+        addToast({
+          id: `promo-${Date.now()}`,
+          title: data.rollback ? 'Session Assignment Updated' : 'Academic Session Promoted!',
+          description: data.rollback
+            ? 'Your class enrollment was updated by administration.'
+            : `Welcome to Class ${data.newClass} (${data.academicYear || ''}).`,
+          type: 'notice',
+          link: '/'
+        });
+      }
+    };
+
     socket.on('connect', handleConnect);
     socket.on('connect_error', handleConnectError);
     socket.on('disconnect', handleDisconnect);
+    socket.on('session_promoted', handleSessionPromoted);
     socket.on('incoming_call', handleGlobalIncomingCall);
     socket.on('call_ended', handleGlobalCallEnded);
     socket.on('call_peers', handleCallPeers);
@@ -842,6 +860,7 @@ export const CallProvider = ({ children }) => {
       socket.off('connect', handleConnect);
       socket.off('connect_error', handleConnectError);
       socket.off('disconnect', handleDisconnect);
+      socket.off('session_promoted', handleSessionPromoted);
       socket.off('incoming_call', handleGlobalIncomingCall);
       socket.off('call_ended', handleGlobalCallEnded);
       socket.off('call_peers', handleCallPeers);
@@ -862,6 +881,7 @@ export const CallProvider = ({ children }) => {
     studentProfileId,
     studentClassLevel,
     logout,
+    reloadUser,
     addToast,
     clearAllToasts,
     sendBrowserNotification,

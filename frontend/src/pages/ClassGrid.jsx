@@ -82,7 +82,8 @@ const ClassGrid = () => {
     secondary_contact: '',
     status: 'Active',
     monthly_fee: 0,
-    is_free_tier: false
+    is_free_tier: false,
+    fee_billing_mode: 'inherit'
   });
   
   const [testForm, setTestForm] = useState({
@@ -93,6 +94,8 @@ const ClassGrid = () => {
     total_marks: '',
     date: getTodayIST()
   });
+  const [editingScoreId, setEditingScoreId] = useState(null);
+  const [expandedArchiveIdx, setExpandedArchiveIdx] = useState(null);
 
   const [performanceTab, setPerformanceTab] = useState('school'); // 'school' or 'tuition'
 
@@ -274,6 +277,15 @@ const ClassGrid = () => {
   useEffect(() => {
     fetchStudents();
     setSelectedStudent(null);
+    setExpandedArchiveIdx(null);
+  }, [class_level]);
+
+  useEffect(() => {
+    const handlePromoted = () => {
+      fetchStudents(true);
+    };
+    window.addEventListener('sessionPromoted', handlePromoted);
+    return () => window.removeEventListener('sessionPromoted', handlePromoted);
   }, [class_level]);
 
   // Live Socket.IO attendance updates (no manual refresh needed on biometric or manual updates)
@@ -426,7 +438,8 @@ const ClassGrid = () => {
           secondary_contact: '',
           status: 'Active',
           monthly_fee: 0,
-          is_free_tier: false
+          is_free_tier: false,
+          fee_billing_mode: 'inherit'
         });
         fetchStudents();
       }
@@ -449,7 +462,8 @@ const ClassGrid = () => {
       secondary_contact: student.secondary_contact || '',
       status: student.status,
       monthly_fee: student.is_free_tier ? 0 : (student.monthly_fee !== undefined ? student.monthly_fee : 0),
-      is_free_tier: Boolean(student.is_free_tier)
+      is_free_tier: Boolean(student.is_free_tier),
+      fee_billing_mode: student.fee_billing_mode || 'inherit'
     });
     setSelectedStudent(student);
     setShowEditModal(true);
@@ -499,6 +513,7 @@ const ClassGrid = () => {
   // Open Add Test Marks Modal
   const openTestModal = (student) => {
     setSubmitError('');
+    setEditingScoreId(null);
     setSelectedStudent(student);
     setTestForm({
       type: 'school',
@@ -511,7 +526,23 @@ const ClassGrid = () => {
     setShowTestModal(true);
   };
 
-  // Inject Test Score
+  const openEditScoreModal = (student, score, type) => {
+    setSubmitError('');
+    setEditingScoreId(score._id);
+    setSelectedStudent(student);
+    const isoDate = score.date ? new Date(score.date).toISOString().slice(0, 10) : getTodayIST();
+    setTestForm({
+      type,
+      subject: score.subject || subjects[0] || '',
+      test_name: score.test_name || '',
+      marks_obtained: String(score.marks_obtained ?? ''),
+      total_marks: String(score.total_marks ?? ''),
+      date: isoDate
+    });
+    setShowTestModal(true);
+  };
+
+  // Inject or Update Test Score
   const handleAddTestScore = async (e) => {
     e.preventDefault();
     setSubmitError('');
@@ -527,14 +558,14 @@ const ClassGrid = () => {
     }
     setSubmitting(true);
     try {
-      const endpoint = testForm.type === 'tuition'
-        ? `/api/students/${selectedStudent._id}/tuition-test-scores`
-        : `/api/students/${selectedStudent._id}/test-scores`;
-      const res = await axios.post(endpoint, testForm);
+      const baseSegment = testForm.type === 'tuition' ? 'tuition-test-scores' : 'test-scores';
+      const res = editingScoreId
+        ? await axios.put(`/api/students/${selectedStudent._id}/${baseSegment}/${editingScoreId}`, testForm)
+        : await axios.post(`/api/students/${selectedStudent._id}/${baseSegment}`, testForm);
       if (res.data.success) {
         setShowTestModal(false);
+        setEditingScoreId(null);
         fetchStudents();
-        // Refresh selected student details while preserving fee_status & ledger
         const detailsRes = await axios.get(`/api/students/${selectedStudent._id}`);
         if (detailsRes.data?.data) {
           setSelectedStudent(prev => prev ? {
@@ -546,9 +577,33 @@ const ClassGrid = () => {
         }
       }
     } catch (err) {
-      setSubmitError(err.response?.data?.message || 'Failed to add test score');
+      setSubmitError(err.response?.data?.message || 'Failed to save test score');
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleDeleteTestScore = async (student, scoreId, type) => {
+    if (!window.confirm('Delete this exam score record? Class merit rankings will recalculate automatically.')) {
+      return;
+    }
+    try {
+      const baseSegment = type === 'tuition' ? 'tuition-test-scores' : 'test-scores';
+      const res = await axios.delete(`/api/students/${student._id}/${baseSegment}/${scoreId}`);
+      if (res.data.success) {
+        fetchStudents();
+        const detailsRes = await axios.get(`/api/students/${student._id}`);
+        if (detailsRes.data?.data) {
+          setSelectedStudent(prev => prev ? {
+            ...prev,
+            ...detailsRes.data.data,
+            fee_status: detailsRes.data.data.fee_status ?? prev.fee_status,
+            ledger: detailsRes.data.data.ledger ?? prev.ledger
+          } : detailsRes.data.data);
+        }
+      }
+    } catch (err) {
+      alert(err.response?.data?.message || 'Failed to delete test score');
     }
   };
 
@@ -869,12 +924,23 @@ const ClassGrid = () => {
                               ? 'bg-emerald-500/15 text-emerald-400' 
                               : selectedStudent.fee_status === 'Partial/Pending' 
                                 ? 'bg-amber-500/15 text-amber-400' 
-                                : 'bg-rose-500/15 text-rose-400'
+                                : selectedStudent.fee_status === 'Not Due Yet'
+                                  ? 'bg-sky-500/15 text-sky-300'
+                                  : 'bg-rose-500/15 text-rose-400'
                           }`}>
                             {selectedStudent.fee_status}
                           </span>
                         )}
                       </div>
+                      {!selectedStudent.is_free_tier && selectedStudent.effective_billing_mode && (
+                        <div className="flex justify-between items-center">
+                          <span className="text-slate-500">Billing Cycle</span>
+                          <span className="px-2 py-0.5 rounded text-[10px] font-bold uppercase bg-sky-500/10 text-sky-300 border border-sky-500/20">
+                            {selectedStudent.effective_billing_mode}
+                            {selectedStudent.fee_billing_mode && selectedStudent.fee_billing_mode !== 'inherit' ? ' (Override)' : ' (Campus)'}
+                          </span>
+                        </div>
+                      )}
                     </div>
 
                     {/* Performance curve chart */}
@@ -1009,11 +1075,15 @@ const ClassGrid = () => {
                           <History size={14} className="text-primary-500" />
                           <span>Session Archives (Academic History)</span>
                         </h3>
-                        <div className="space-y-2.5 max-h-48 overflow-y-auto pr-1">
+                        <div className="space-y-2.5 max-h-64 overflow-y-auto pr-1">
                           {selectedStudent.academic_history.map((record, index) => {
                             const totalScores = record.test_scores || [];
                             const avgScore = totalScores.length > 0 
                               ? Math.round(totalScores.reduce((sum, s) => sum + (s.total_marks > 0 ? (s.marks_obtained / s.total_marks * 100) : 0), 0) / totalScores.length)
+                              : null;
+                            const tuitionScores = record.tuition_test_scores || [];
+                            const avgTuition = tuitionScores.length > 0
+                              ? Math.round(tuitionScores.reduce((sum, s) => sum + (s.total_marks > 0 ? (s.marks_obtained / s.total_marks * 100) : 0), 0) / tuitionScores.length)
                               : null;
 
                             let totalClasses = 0;
@@ -1025,6 +1095,8 @@ const ClassGrid = () => {
                               });
                             }
                             const attendanceRate = totalClasses > 0 ? Math.round((attended / totalClasses) * 100) : null;
+                            const isExpanded = expandedArchiveIdx === index;
+                            const feeMonths = Array.isArray(record.fee_ledger) ? record.fee_ledger : [];
 
                             return (
                               <div key={index} className="p-3 rounded-xl bg-dark-900 border border-dark-850 space-y-2 text-xs hover:border-dark-750 transition duration-150">
@@ -1038,22 +1110,56 @@ const ClassGrid = () => {
                                     {record.promotion_status}
                                   </span>
                                 </div>
-                                <div className="grid grid-cols-3 gap-2 text-[10px] text-slate-400">
+                                <div className="grid grid-cols-4 gap-2 text-[10px] text-slate-400">
                                   <div>
-                                    <span className="text-slate-500 block">Roll Number</span>
+                                    <span className="text-slate-500 block">Roll No</span>
                                     <span className="font-bold text-slate-200">{record.roll_number}</span>
                                   </div>
                                   <div>
-                                    <span className="text-slate-500 block">Avg Exam Score</span>
+                                    <span className="text-slate-500 block">School Avg</span>
                                     <span className="font-bold text-slate-200">{avgScore !== null ? `${avgScore}%` : 'N/A'}</span>
                                   </div>
                                   <div>
-                                    <span className="text-slate-500 block">Attendance Rate</span>
+                                    <span className="text-slate-500 block">Tuition Avg</span>
+                                    <span className="font-bold text-indigo-300">{avgTuition !== null ? `${avgTuition}%` : 'N/A'}</span>
+                                  </div>
+                                  <div>
+                                    <span className="text-slate-500 block">Attendance</span>
                                     <span className={`font-bold ${attendanceRate !== null ? (attendanceRate >= 75 ? 'text-emerald-400' : 'text-amber-400') : 'text-slate-200'}`}>
                                       {attendanceRate !== null ? `${attendanceRate}%` : 'N/A'}
                                     </span>
                                   </div>
                                 </div>
+                                {feeMonths.length > 0 && (
+                                  <div className="pt-1 border-t border-dark-800/60">
+                                    <button
+                                      type="button"
+                                      onClick={() => setExpandedArchiveIdx(isExpanded ? null : index)}
+                                      className="text-[10px] text-primary-400 hover:underline font-semibold"
+                                    >
+                                      {isExpanded ? 'Hide Fee Archive' : `View Archived Fee Matrix (${feeMonths.filter(m => m.status === 'Paid').length}/${feeMonths.length} Paid)`}
+                                    </button>
+                                    {isExpanded && (
+                                      <div className="mt-2 grid grid-cols-6 gap-1">
+                                        {feeMonths.map(m => (
+                                          <span
+                                            key={m.month_name}
+                                            title={`${m.month_name}: ${m.status} (₹${m.amount_paid || 0})`}
+                                            className={`py-0.5 rounded text-center text-[8px] font-bold border ${
+                                              m.status === 'Paid'
+                                                ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
+                                                : m.status === 'Partial/Pending'
+                                                  ? 'bg-amber-500/10 text-amber-400 border-amber-500/20'
+                                                  : 'bg-rose-500/10 text-rose-400 border-rose-500/20'
+                                            }`}
+                                          >
+                                            {(m.month_name || '').slice(0, 3)}
+                                          </span>
+                                        ))}
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
                               </div>
                             );
                           })}
@@ -1283,7 +1389,9 @@ const ClassGrid = () => {
                                     ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/20' 
                                     : student.fee_status === 'Partial/Pending' 
                                       ? 'bg-amber-500/15 text-amber-400 border border-amber-500/20' 
-                                      : 'bg-rose-500/15 text-rose-400 border border-rose-500/20'
+                                      : student.fee_status === 'Not Due Yet'
+                                        ? 'bg-sky-500/15 text-sky-300 border border-sky-500/25'
+                                        : 'bg-rose-500/15 text-rose-400 border border-rose-500/20'
                                 }`}>
                                   {student.fee_status}
                                 </span>
@@ -1375,7 +1483,9 @@ const ClassGrid = () => {
                                     ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/20' 
                                     : student.fee_status === 'Partial/Pending' 
                                       ? 'bg-amber-500/15 text-amber-400 border-amber-500/20' 
-                                      : 'bg-rose-500/15 text-rose-400 border-rose-500/20'
+                                      : student.fee_status === 'Not Due Yet'
+                                        ? 'bg-sky-500/15 text-sky-300 border-sky-500/25'
+                                        : 'bg-rose-500/15 text-rose-400 border-rose-500/20'
                                 }`}>
                                   {student.fee_status}
                                 </span>
@@ -1541,6 +1651,41 @@ const ClassGrid = () => {
                     No {performanceTab} exam scores logged for performance charting.
                   </div>
                 )}
+
+                {selectedStudentScores.length > 0 && (
+                  <div className="space-y-1.5 max-h-36 overflow-y-auto pr-1">
+                    {[...selectedStudentScores].reverse().map((sc) => (
+                      <div key={sc._id || `${sc.test_name}-${sc.date}`} className="flex items-center justify-between gap-2 p-2 rounded-lg bg-dark-900/70 border border-dark-850 text-[11px]">
+                        <div className="min-w-0">
+                          <span className="font-semibold text-white truncate block">{sc.test_name} ({sc.subject})</span>
+                          <span className="text-[10px] font-mono text-slate-400">
+                            {sc.marks_obtained}/{sc.total_marks} ({sc.total_marks > 0 ? Math.round((sc.marks_obtained / sc.total_marks) * 100) : 0}%)
+                          </span>
+                        </div>
+                        {user.role !== 'Student' && sc._id && (
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => openEditScoreModal(selectedStudent, sc, performanceTab)}
+                              title="Edit score"
+                              className="p-1 rounded bg-dark-950 border border-dark-800 text-sky-400 hover:text-white transition"
+                            >
+                              <Edit size={12} />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteTestScore(selectedStudent, sc._id, performanceTab)}
+                              title="Delete score"
+                              className="p-1 rounded bg-dark-950 border border-dark-800 text-rose-400 hover:text-white transition"
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
 
               {/* Attendance Tracker */}
@@ -1630,11 +1775,15 @@ const ClassGrid = () => {
                     <History size={14} className="text-primary-500" />
                     <span>Session Archives (Academic History)</span>
                   </h3>
-                  <div className="space-y-2.5 max-h-48 overflow-y-auto pr-1">
+                  <div className="space-y-2.5 max-h-64 overflow-y-auto pr-1">
                     {selectedStudent.academic_history.map((record, index) => {
                       const totalScores = record.test_scores || [];
                       const avgScore = totalScores.length > 0 
                         ? Math.round(totalScores.reduce((sum, s) => sum + (s.total_marks > 0 ? (s.marks_obtained / s.total_marks * 100) : 0), 0) / totalScores.length)
+                        : null;
+                      const tuitionScores = record.tuition_test_scores || [];
+                      const avgTuition = tuitionScores.length > 0
+                        ? Math.round(tuitionScores.reduce((sum, s) => sum + (s.total_marks > 0 ? (s.marks_obtained / s.total_marks * 100) : 0), 0) / tuitionScores.length)
                         : null;
 
                       let totalClasses = 0;
@@ -1646,6 +1795,8 @@ const ClassGrid = () => {
                         });
                       }
                       const attendanceRate = totalClasses > 0 ? Math.round((attended / totalClasses) * 100) : null;
+                      const isExpanded = expandedArchiveIdx === index;
+                      const feeMonths = Array.isArray(record.fee_ledger) ? record.fee_ledger : [];
 
                       return (
                         <div key={index} className="p-3 rounded-xl bg-dark-900 border border-dark-850 space-y-2 text-xs hover:border-dark-750 transition duration-150">
@@ -1659,22 +1810,61 @@ const ClassGrid = () => {
                               {record.promotion_status}
                             </span>
                           </div>
-                          <div className="grid grid-cols-3 gap-2 text-[10px] text-slate-400">
+                          <div className="grid grid-cols-4 gap-2 text-[10px] text-slate-400">
                             <div>
-                              <span className="text-slate-500 block">Roll Number</span>
+                              <span className="text-slate-500 block">Roll No</span>
                               <span className="font-bold text-slate-200">{record.roll_number}</span>
                             </div>
                             <div>
-                              <span className="text-slate-500 block">Avg Exam Score</span>
+                              <span className="text-slate-500 block">School Avg</span>
                               <span className="font-bold text-slate-200">{avgScore !== null ? `${avgScore}%` : 'N/A'}</span>
                             </div>
                             <div>
-                              <span className="text-slate-500 block">Attendance Rate</span>
+                              <span className="text-slate-500 block">Tuition Avg</span>
+                              <span className="font-bold text-indigo-300">{avgTuition !== null ? `${avgTuition}%` : 'N/A'}</span>
+                            </div>
+                            <div>
+                              <span className="text-slate-500 block">Attendance</span>
                               <span className={`font-bold ${attendanceRate !== null ? (attendanceRate >= 75 ? 'text-emerald-400' : 'text-amber-400') : 'text-slate-200'}`}>
                                 {attendanceRate !== null ? `${attendanceRate}%` : 'N/A'}
                               </span>
                             </div>
                           </div>
+                          {(feeMonths.length > 0 || record.arrears_carried_forward > 0) && (
+                            <div className="pt-1 border-t border-dark-800/60 space-y-1.5">
+                              <div className="flex items-center justify-between">
+                                <button
+                                  type="button"
+                                  onClick={() => setExpandedArchiveIdx(isExpanded ? null : index)}
+                                  className="text-[10px] text-primary-400 hover:underline font-semibold"
+                                >
+                                  {isExpanded ? 'Hide Fee Archive' : `View Archived Fee Matrix (${feeMonths.filter(m => m.status === 'Paid').length}/${feeMonths.length} Paid)`}
+                                </button>
+                                {record.arrears_carried_forward > 0 && (
+                                  <span className="text-[9px] font-mono text-amber-400">Carried Arrears: ₹{record.arrears_carried_forward}</span>
+                                )}
+                              </div>
+                              {isExpanded && feeMonths.length > 0 && (
+                                <div className="grid grid-cols-6 gap-1">
+                                  {feeMonths.map(m => (
+                                    <span
+                                      key={m.month_name}
+                                      title={`${m.month_name}: ${m.status} (₹${m.amount_paid || 0})`}
+                                      className={`py-0.5 rounded text-center text-[8px] font-bold border ${
+                                        m.status === 'Paid'
+                                          ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
+                                          : m.status === 'Partial/Pending'
+                                            ? 'bg-amber-500/10 text-amber-400 border-amber-500/20'
+                                            : 'bg-rose-500/10 text-rose-400 border-rose-500/20'
+                                      }`}
+                                    >
+                                      {(m.month_name || '').slice(0, 3)}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          )}
                         </div>
                       );
                     })}
@@ -1815,6 +2005,21 @@ const ClassGrid = () => {
                   onChange={handleStudentFormChange}
                   className="w-full px-3.5 py-2.5 rounded-lg bg-dark-900 border border-dark-850 text-white text-xs outline-none focus:border-primary-500 font-mono disabled:opacity-50 disabled:cursor-not-allowed"
                 />
+                {!studentForm.is_free_tier && (
+                  <div className="pt-1">
+                    <label className="block text-[11px] font-semibold text-slate-400 mb-1">Fee Billing Mode</label>
+                    <select
+                      name="fee_billing_mode"
+                      value={studentForm.fee_billing_mode || 'inherit'}
+                      onChange={handleStudentFormChange}
+                      className="w-full px-3.5 py-2 rounded-lg bg-dark-900 border border-dark-850 text-white text-xs outline-none focus:border-primary-500"
+                    >
+                      <option value="inherit">Inherit Campus Default</option>
+                      <option value="prepaid">Prepaid (Billed in Advance)</option>
+                      <option value="postpaid">Postpaid (Billed After Month Ends)</option>
+                    </select>
+                  </div>
+                )}
               </div>
 
               <div className="flex justify-end gap-3 pt-4 border-t border-dark-800">
@@ -1972,6 +2177,21 @@ const ClassGrid = () => {
                   onChange={handleStudentFormChange}
                   className="w-full px-3.5 py-2.5 rounded-lg bg-dark-900 border border-dark-850 text-white text-xs outline-none focus:border-primary-500 font-mono disabled:opacity-50 disabled:cursor-not-allowed"
                 />
+                {!studentForm.is_free_tier && (
+                  <div className="pt-1">
+                    <label className="block text-[11px] font-semibold text-slate-400 mb-1">Fee Billing Mode</label>
+                    <select
+                      name="fee_billing_mode"
+                      value={studentForm.fee_billing_mode || 'inherit'}
+                      onChange={handleStudentFormChange}
+                      className="w-full px-3.5 py-2 rounded-lg bg-dark-900 border border-dark-850 text-white text-xs outline-none focus:border-primary-500"
+                    >
+                      <option value="inherit">Inherit Campus Default</option>
+                      <option value="prepaid">Prepaid (Billed in Advance)</option>
+                      <option value="postpaid">Postpaid (Billed After Month Ends)</option>
+                    </select>
+                  </div>
+                )}
               </div>
 
               <div className="flex justify-end gap-3 pt-4 border-t border-dark-800">
@@ -2000,8 +2220,8 @@ const ClassGrid = () => {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm px-4">
           <div className="glass-panel w-full max-w-md max-h-[85dvh] flex flex-col rounded-2xl border border-dark-800 overflow-hidden shadow-2xl relative animate-scaleUp">
             <div className="p-4 sm:p-6 border-b border-dark-800 flex justify-between items-center shrink-0">
-              <h3 className="text-base font-bold text-white font-outfit">Log Exam Marks - {selectedStudent?.name}</h3>
-              <button onClick={() => setShowTestModal(false)} className="text-slate-500 hover:text-white transition">
+              <h3 className="text-base font-bold text-white font-outfit">{editingScoreId ? 'Edit Exam Marks' : 'Log Exam Marks'} - {selectedStudent?.name}</h3>
+              <button onClick={() => { setShowTestModal(false); setEditingScoreId(null); }} className="text-slate-500 hover:text-white transition">
                 <X size={20} />
               </button>
             </div>
@@ -2017,9 +2237,10 @@ const ClassGrid = () => {
                 <label className="block text-xs font-semibold text-slate-400 mb-1.5">Score Category</label>
                 <select
                   name="type"
+                  disabled={Boolean(editingScoreId)}
                   value={testForm.type}
                   onChange={handleTestFormChange}
-                  className="w-full px-3 py-2.5 rounded-lg bg-dark-900 border border-dark-850 text-white text-xs outline-none focus:border-primary-500"
+                  className="w-full px-3 py-2.5 rounded-lg bg-dark-900 border border-dark-850 text-white text-xs outline-none focus:border-primary-500 disabled:opacity-60"
                 >
                   <option value="school">School Exam Score</option>
                   <option value="tuition">Tuition Exam Score</option>
@@ -2106,7 +2327,7 @@ const ClassGrid = () => {
                   disabled={submitting}
                   className="px-4 py-2 text-xs font-semibold rounded-lg bg-primary-600 hover:bg-primary-500 text-white transition"
                 >
-                  {submitting ? 'Logging...' : 'Inject Score'}
+                  {submitting ? 'Saving...' : (editingScoreId ? 'Update Score' : 'Inject Score')}
                 </button>
               </div>
             </form>

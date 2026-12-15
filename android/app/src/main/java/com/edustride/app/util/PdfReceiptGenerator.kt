@@ -158,6 +158,33 @@ object PdfReceiptGenerator {
                 y += 28f
             }
 
+            if (ledger != null && (ledger.arrearsBalance > 0 || ledger.arrearsStatus != "None")) {
+                val arrearsStatusColor = when (ledger.arrearsStatus) {
+                    "Cleared", "Waived" -> Color.parseColor("#059669")
+                    "Pending" -> Color.parseColor("#D97706")
+                    else -> Color.parseColor("#64748B")
+                }
+                val arrStatusPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = arrearsStatusColor
+                    textSize = 10.5f
+                    typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                }
+                if (ledger.arrearsStatus != "Waived") {
+                    totalExpected += ledger.arrearsBalance
+                }
+                if (ledger.arrearsStatus == "Pending" || ledger.arrearsStatus == "Cleared") {
+                    totalPaid += ledger.arrearsPaid
+                }
+                canvas.drawRect(28f, y - 4f, 567f, y + 24f, cardPaint)
+                canvas.drawText("Prior Arrears", 46f, y + 14f, rowText)
+                canvas.drawText(ledger.arrearsStatus, 180f, y + 14f, arrStatusPaint)
+                canvas.drawText(ledger.arrearsTransactionMethod.orEmpty().ifBlank { "—" }, 300f, y + 14f, rowText)
+                canvas.drawText(ledger.arrearsReceiptId.orEmpty().ifBlank { "—" }.take(14), 395f, y + 14f, monoText)
+                canvas.drawText("₹${ledger.arrearsPaid.toInt()}/₹${ledger.arrearsBalance.toInt()}", 495f, y + 14f, monoText)
+                canvas.drawLine(28f, y + 24f, 567f, y + 24f, dividerPaint)
+                y += 28f
+            }
+
             // Summary Box
             y += 16f
             val sumRect = RectF(28f, y, 567f, y + 66f)

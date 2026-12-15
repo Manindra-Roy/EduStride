@@ -74,7 +74,7 @@ const generateToken = (id, tokenVersion = 0) => {
 // @access  Public (initial SuperAdmin) / Authenticated (subsequent users)
 router.post('/register', async (req, res, next) => {
   try {
-    const { email, password, role, class_level, roll_number } = req.body || {};
+    const { email, password, role, class_level, roll_number, student_id } = req.body || {};
 
     if (typeof email !== 'string' || !email.trim()) {
       res.status(400);
@@ -155,21 +155,38 @@ router.post('/register', async (req, res, next) => {
 
     let studentProfile = null;
 
-    // If student, link to existing profile or require it
+    // If student, link to existing profile by student_id (preferred) or (class_level, roll_number)
     if (role === 'Student') {
-      if (typeof class_level !== 'string' || !class_level.trim() || typeof roll_number !== 'string' || !roll_number.trim()) {
-        res.status(400);
-        throw new Error('Student account registration requires valid class_level and roll_number');
-      }
+      let student = null;
+      const cleanStudentId = typeof student_id === 'string' ? student_id.trim() : '';
+      if (cleanStudentId) {
+        if (!/^[0-9a-fA-F]{24}$/.test(cleanStudentId)) {
+          res.status(400);
+          throw new Error('Invalid student_id provided for account binding');
+        }
+        student = await Student.findById(cleanStudentId);
+        if (!student) {
+          res.status(400);
+          throw new Error('Selected student profile was not found');
+        }
+        if (student.status !== 'Active') {
+          res.status(400);
+          throw new Error('Cannot bind login account to an inactive or graduated student profile');
+        }
+      } else {
+        if (typeof class_level !== 'string' || !class_level.trim() || typeof roll_number !== 'string' || !roll_number.trim()) {
+          res.status(400);
+          throw new Error('Student account registration requires valid student_id or (class_level and roll_number)');
+        }
 
-      const cleanClass = class_level.trim().toUpperCase();
-      const cleanRoll = roll_number.trim();
+        const cleanClass = class_level.trim().toUpperCase();
+        const cleanRoll = roll_number.trim();
 
-      // Check if student profile exists
-      const student = await Student.findOne({ class_level: cleanClass, roll_number: cleanRoll });
-      if (!student) {
-        res.status(400);
-        throw new Error(`No student profile found for Class ${cleanClass} and Roll No ${cleanRoll}. Please consult your Admin/Teacher.`);
+        student = await Student.findOne({ class_level: cleanClass, roll_number: cleanRoll });
+        if (!student) {
+          res.status(400);
+          throw new Error(`No student profile found for Class ${cleanClass} and Roll No ${cleanRoll}. Please consult your Admin/Teacher.`);
+        }
       }
 
       // Check if profile is already claimed

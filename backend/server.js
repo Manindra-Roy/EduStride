@@ -10,6 +10,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 
 import connectDB from './config/db.js';
+import { isConfigured as isCloudinaryConfigured } from './config/cloudinary.js';
 import { initSocket, closeSocket } from './config/socket.js';
 import { initCronJobs } from './services/cron.js';
 import { initBiometricRealtimeSync, closeBiometricRealtimeSync } from './services/biometricRealtimeSync.js';
@@ -46,6 +47,8 @@ const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
 const server = http.createServer(app);
+server.keepAliveTimeout = 65000;
+server.headersTimeout = 66000;
 
 // ES Modules __dirname
 const __filename = fileURLToPath(import.meta.url);
@@ -377,9 +380,18 @@ app.get('/api/chats/:class_level', protect, async (req, res, next) => {
   }
 });
 
-// Base Route
+// Base Route & Render Health Check
 app.get('/', (req, res) => {
   res.send('Institutional ERP & LMS Server is running...');
+});
+
+app.get('/healthz', (req, res) => {
+  const dbReady = mongoose.connection.readyState === 1;
+  res.status(dbReady ? 200 : 503).json({
+    ok: dbReady,
+    db: dbReady ? 'connected' : 'disconnected',
+    uptimeSeconds: Math.round(process.uptime())
+  });
 });
 
 // Centralized error handler
@@ -392,6 +404,9 @@ process.on('unhandledRejection', (reason) => {
 });
 
 const startServer = async () => {
+  if (process.env.NODE_ENV === 'production' && !isCloudinaryConfigured) {
+    console.warn('[Storage Warning] Cloudinary is not configured in production; files written to local /uploads will be lost on Render restarts/deploys.');
+  }
   await connectDB();
   initSocket(server);
   initBiometricRealtimeSync();

@@ -90,6 +90,19 @@ const studentSchema = new mongoose.Schema({
     type: Boolean,
     default: false
   },
+  fee_billing_mode: {
+    type: String,
+    enum: ['inherit', 'prepaid', 'postpaid'],
+    default: 'inherit'
+  },
+  current_session_start: {
+    type: Date,
+    default: null
+  },
+  graduation_year: {
+    type: Number,
+    default: null
+  },
   attendance_history: [attendanceHistorySchema],
   test_scores: [testScoreSchema],
   tuition_test_scores: [testScoreSchema],
@@ -118,7 +131,47 @@ const studentSchema = new mongoose.Schema({
       type: String,
       enum: ['Promoted', 'Retained', 'Graduated'],
       default: 'Promoted'
-    }
+    },
+    promotion_batch_id: {
+      type: String,
+      default: ''
+    },
+    target_class_level: {
+      type: String,
+      default: ''
+    },
+    promoted_to_year: {
+      type: Number,
+      default: null
+    },
+    monthly_fee_snapshot: {
+      type: Number,
+      default: null
+    },
+    is_free_tier_snapshot: {
+      type: Boolean,
+      default: false
+    },
+    previous_session_start: {
+      type: Date,
+      default: null
+    },
+    previous_ledger_year: {
+      type: Number,
+      default: null
+    },
+    previous_arrears_snapshot: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null
+    },
+    arrears_carried_forward: {
+      type: Number,
+      default: 0
+    },
+    removed_special_batch_ids: [{
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'SpecialBatch'
+    }]
   }]
 }, {
   timestamps: true
@@ -129,5 +182,6 @@ studentSchema.index({ class_level: 1, roll_number: 1 }, { unique: true });
 // Speeds up active-class roster queries (attendance sync & roll recalculation)
 studentSchema.index({ class_level: 1, status: 1 });
 studentSchema.index({ status: 1 });
+studentSchema.index({ 'academic_history.promotion_batch_id': 1 });
 
 export default mongoose.model('Student', studentSchema);

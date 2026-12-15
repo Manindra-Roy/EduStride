@@ -62,6 +62,9 @@ private fun StaffFeeLedgerView(session: AppSessionState, user: UserDto) {
     var students by remember { mutableStateOf<List<StudentDto>>(emptyList()) }
     var search by remember { mutableStateOf("") }
     var classFilter by remember { mutableStateOf("ALL") }
+    var showAlumni by remember { mutableStateOf(false) }
+    var campusBillingMode by remember { mutableStateOf("prepaid") }
+    var isUpdatingBilling by remember { mutableStateOf(false) }
     var chartMode by remember { mutableStateOf("Revenue") } // Revenue vs Status
     var selectedStudent by remember { mutableStateOf<StudentDto?>(null) }
     var adjustTarget by remember { mutableStateOf<Pair<StudentDto, MonthlyFeeDto>?>(null) }
@@ -72,30 +75,46 @@ private fun StaffFeeLedgerView(session: AppSessionState, user: UserDto) {
     fun loadData() {
         scope.launch {
             isRefreshing = true
-            val cached = cache.getCachedStudents("ALL")
-            if (cached.isNotEmpty() && students.isEmpty()) students = cached
+            if (!showAlumni) {
+                val cached = cache.getCachedStudents("ALL")
+                if (cached.isNotEmpty() && students.isEmpty()) students = cached
+            }
             if (user.isSuperAdmin) {
                 cache.readObject("fee_stats", FeeStatsDto::class.java)?.let { if (stats == null) stats = it }
                 safeApiCall { api.getFeeStats() }.onSuccess { resp ->
-                    resp.data?.let { stats = it; cache.saveObject("fee_stats", it) }
+                    resp.data?.let {
+                        stats = it
+                        campusBillingMode = it.campusBillingMode
+                        cache.saveObject("fee_stats", it)
+                    }
                 }
             }
-            safeApiCall { api.getStudents(classLevel = "ALL", limit = 1000) }.onSuccess { resp ->
+            safeApiCall { api.getBillingMode() }.onSuccess { bm ->
+                if (bm.billingMode.isNotBlank()) campusBillingMode = bm.billingMode
+            }
+            val respRes = if (showAlumni) {
+                safeApiCall { api.getStudents(classLevel = "GRADUATED", status = "Inactive", includeGraduated = "true", limit = 1000) }
+            } else {
+                safeApiCall { api.getStudents(classLevel = "ALL", limit = 1000) }
+            }
+            respRes.onSuccess { resp ->
+                resp.campusBillingMode?.takeIf { it.isNotBlank() }?.let { campusBillingMode = it }
                 val list = resp.data ?: emptyList()
                 students = list
-                cache.cacheStudentsForClass("ALL", list)
+                if (!showAlumni) cache.cacheStudentsForClass("ALL", list)
                 selectedStudent?.let { cur -> selectedStudent = list.firstOrNull { it.id == cur.id } }
             }
             isRefreshing = false
         }
     }
 
-    LaunchedEffect(user.id) { loadData() }
+    LaunchedEffect(user.id, showAlumni) { loadData() }
 
-    val filtered = remember(students, search, classFilter) {
+    val filtered = remember(students, search, classFilter, showAlumni) {
         students.filter { st ->
-            (classFilter == "ALL" || st.classLevel.equals(classFilter, true)) &&
-                (search.isBlank() || st.name.contains(search, true) || st.rollNumber.contains(search, true))
+            val matchClass = showAlumni || classFilter == "ALL" || st.classLevel.equals(classFilter, true)
+            val matchSearch = search.isBlank() || st.name.contains(search, true) || st.rollNumber.contains(search, true)
+            matchClass && matchSearch
         }
     }
 
@@ -110,6 +129,50 @@ private fun StaffFeeLedgerView(session: AppSessionState, user: UserDto) {
 
         item {
             FloatingFeedbackBanner(feedback = feedback, onDismiss = { feedback = null })
+        }
+
+        if (user.isSuperAdmin) {
+            item {
+                EduCard {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Campus Billing Cycle", style = MaterialTheme.typography.titleSmall, color = c.textPrimary)
+                            Text(
+                                if (campusBillingMode == "postpaid") "Postpaid: monthly fee billed after month ends"
+                                else "Prepaid: monthly fee billed in advance",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = c.textMuted
+                            )
+                        }
+                        StatusPill(
+                            campusBillingMode.uppercase(),
+                            if (campusBillingMode == "postpaid") c.info else c.success,
+                            if (campusBillingMode == "postpaid") c.infoBg else c.successBg
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    EduSegmentedControl(
+                        options = listOf("Prepaid", "Postpaid"),
+                        selectedIndex = if (campusBillingMode == "postpaid") 1 else 0,
+                        onSelect = { idx ->
+                            val targetMode = if (idx == 1) "postpaid" else "prepaid"
+                            if (targetMode != campusBillingMode && !isUpdatingBilling) {
+                                scope.launch {
+                                    isUpdatingBilling = true
+                                    safeApiCall("Failed to switch billing mode") {
+                                        api.updateBillingMode(mapOf("billing_mode" to targetMode))
+                                    }.onSuccess {
+                                        campusBillingMode = it.billingMode
+                                        feedback = true to (it.message ?: "Billing mode switched to ${targetMode.uppercase()}")
+                                        loadData()
+                                    }.onFailure { feedback = false to (it.message ?: "Error") }
+                                    isUpdatingBilling = false
+                                }
+                            }
+                        }
+                    )
+                }
+            }
         }
 
         if (user.isSuperAdmin && stats != null) {
@@ -130,11 +193,24 @@ private fun StaffFeeLedgerView(session: AppSessionState, user: UserDto) {
                         }
                         Column(horizontalAlignment = Alignment.End) {
                             EditorialCurrencyText(amount = st.outstandingBalance, color = Color(0xFFFB7185), fontSizeSp = 22f)
-                            Text("${st.breakdown.unpaidMonths} due months", style = MaterialTheme.typography.labelSmall, color = Color(0xFF94A3B8))
+                            Text(
+                                if (st.dueNowCount > 0 || st.notDueYetCount > 0) "${st.dueNowCount} due now • ${st.breakdown.unpaidMonths} due mo"
+                                else "${st.breakdown.unpaidMonths} due months",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color(0xFF94A3B8)
+                            )
                         }
                     }
                     Spacer(Modifier.height(14.dp))
                     SegmentedLedProgressBar(progress = rate, activeColor = Color(0xFF10B981), segments = 24)
+                    if (st.totalArrearsDue > 0) {
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            "Prior Session Arrears Pending: ${inr.format(st.totalArrearsDue)}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color(0xFFFBBF24)
+                        )
+                    }
                 }
             }
             item {
@@ -184,7 +260,14 @@ private fun StaffFeeLedgerView(session: AppSessionState, user: UserDto) {
         item {
             SearchInputBar(search, { search = it }, "Search student name or roll...")
             Spacer(Modifier.height(8.dp))
-            FilterChipRow(listOf("ALL") + session.classes, classFilter, { classFilter = it }, labelMapper = { if (it == "ALL") "All Classes" else "Class $it" })
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                EduPillChip("Active Campus", !showAlumni, { showAlumni = false })
+                EduPillChip("Graduated / Alumni", showAlumni, { showAlumni = true })
+            }
+            if (!showAlumni) {
+                Spacer(Modifier.height(8.dp))
+                FilterChipRow(listOf("ALL") + session.classes, classFilter, { classFilter = it }, labelMapper = { if (it == "ALL") "All Classes" else "Class $it" })
+            }
         }
 
         items(filtered, key = { it.id }) { st ->
@@ -196,14 +279,26 @@ private fun StaffFeeLedgerView(session: AppSessionState, user: UserDto) {
                         Text("Class ${st.classLevel} • Roll #${st.rollNumber} • ${if (st.isFreeTier) "Free Tier" else "₹${st.monthlyFee.toInt()}/mo"}", style = MaterialTheme.typography.bodySmall, color = c.textMuted)
                     }
                     val statusLabel = if (st.isFreeTier) "Exempt" else (st.feeStatus ?: "Unpaid")
+                    val effMode = st.effectiveBillingMode ?: (if (st.feeBillingMode != "inherit") st.feeBillingMode else campusBillingMode)
                     val tint = when {
                         st.isFreeTier -> c.info
                         statusLabel.equals("Paid", true) -> c.success
+                        statusLabel.equals("Not Due Yet", true) -> c.info
                         statusLabel.startsWith("Partial", true) -> c.warning
                         else -> c.danger
                     }
                     val paidCount = months.count { it.status.equals("Paid", true) }
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (!st.isFreeTier) {
+                            StatusPill(
+                                if (effMode == "postpaid") "Postpaid" else "Prepaid",
+                                if (effMode == "postpaid") c.info else c.textSecondary,
+                                if (effMode == "postpaid") c.infoBg else c.surfaceElevated
+                            )
+                        }
+                        if (st.arrearsBalance > 0) {
+                            StatusPill("Arrears ₹${st.arrearsBalance.toInt()}", c.warning, c.warning.copy(alpha = 0.14f))
+                        }
                         if (!st.isFreeTier && months.isNotEmpty()) {
                             StatusPill("$paidCount/${months.size}", c.textSecondary, c.surfaceElevated)
                         }
@@ -297,15 +392,57 @@ private fun StaffFeeLedgerView(session: AppSessionState, user: UserDto) {
                 if (st.isFreeTier) {
                     EmptyStateCard(Icons.Default.Verified, "Free Tier Scholarship", "This student is exempt from monthly tuition fees.")
                 } else {
+                    val effMode = st.effectiveBillingMode ?: (if (st.feeBillingMode != "inherit") st.feeBillingMode else campusBillingMode)
+                    EduCard(contentPadding = 12.dp, containerColor = c.surface) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text("Billing Cycle", style = MaterialTheme.typography.labelLarge, color = c.textPrimary)
+                            Text(
+                                "${effMode.uppercase()}${st.activeBillingMonth?.let { " • Active: $it" } ?: ""}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = c.accent
+                            )
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        FilterChipRow(
+                            items = listOf("inherit", "prepaid", "postpaid"),
+                            selected = st.feeBillingMode,
+                            onSelect = { chosen ->
+                                if (chosen != st.feeBillingMode && !isUpdatingBilling) {
+                                    scope.launch {
+                                        isUpdatingBilling = true
+                                        safeApiCall("Update failed") {
+                                            api.updateStudent(st.id, mapOf("fee_billing_mode" to chosen))
+                                        }.onSuccess {
+                                            feedback = true to "Billing mode set to ${chosen.uppercase()}"
+                                            loadData()
+                                        }.onFailure { feedback = false to (it.message ?: "Error") }
+                                        isUpdatingBilling = false
+                                    }
+                                }
+                            },
+                            labelMapper = {
+                                when (it) {
+                                    "inherit" -> "Campus ($campusBillingMode)"
+                                    "postpaid" -> "Postpaid"
+                                    else -> "Prepaid"
+                                }
+                            }
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
                     val months = ledger?.months.orEmpty()
+                    val ledgerYear = ledger?.year ?: IstTime.currentYear()
                     val rows = months.chunked(3)
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         rows.forEach { rowMonths ->
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 rowMonths.forEach { m ->
-                                    val tint = when {
-                                        m.status.equals("Paid", true) -> c.success
-                                        m.status.startsWith("Partial", true) -> c.warning
+                                    val displayState = monthBillingDisplayState(m.monthName, m.status, effMode, ledgerYear)
+                                    val tint = when (displayState) {
+                                        "Paid" -> c.success
+                                        "Partial/Pending" -> c.warning
+                                        "Running" -> c.info
+                                        "Upcoming" -> c.textMuted
                                         else -> c.danger
                                     }
                                     EduCard(
@@ -329,7 +466,7 @@ private fun StaffFeeLedgerView(session: AppSessionState, user: UserDto) {
                                             fontWeight = FontWeight.ExtraBold
                                         )
                                         Text(
-                                            if (m.status.startsWith("Partial", true)) "Partial" else m.status,
+                                            if (displayState == "Partial/Pending") "Partial" else displayState,
                                             style = MaterialTheme.typography.labelSmall,
                                             color = c.textMuted
                                         )
@@ -340,6 +477,68 @@ private fun StaffFeeLedgerView(session: AppSessionState, user: UserDto) {
                         }
                     }
                     Spacer(Modifier.height(14.dp))
+                    val curLedger = ledger
+                    if (curLedger != null && (curLedger.arrearsBalance > 0 || curLedger.arrearsStatus != "None")) {
+                        val pendingArrears = (curLedger.arrearsBalance - curLedger.arrearsPaid).coerceAtLeast(0.0)
+                        val arrTint = when (curLedger.arrearsStatus) {
+                            "Cleared", "Waived" -> c.success
+                            "Pending" -> c.warning
+                            else -> c.textMuted
+                        }
+                        EduCard(borderColor = arrTint.copy(alpha = 0.45f), contentPadding = 12.dp) {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Prior Session Arrears", style = MaterialTheme.typography.titleSmall, color = c.textPrimary)
+                                    Text(
+                                        "Total: ₹${curLedger.arrearsBalance.toInt()} • Paid: ₹${curLedger.arrearsPaid.toInt()} • Due: ₹${pendingArrears.toInt()}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = c.textMuted
+                                    )
+                                }
+                                StatusPill(curLedger.arrearsStatus, arrTint, arrTint.copy(alpha = 0.14f))
+                            }
+                            if (curLedger.arrearsStatus == "Pending" && pendingArrears > 0) {
+                                Spacer(Modifier.height(10.dp))
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(
+                                        onClick = {
+                                            scope.launch {
+                                                safeApiCall("Arrears payment failed") {
+                                                    api.updateFeeArrears(
+                                                        mapOf(
+                                                            "student_id" to st.id,
+                                                            "action" to "pay",
+                                                            "amount" to pendingArrears,
+                                                            "transaction_method" to "Cash"
+                                                        )
+                                                    )
+                                                }.onSuccess {
+                                                    feedback = true to "Settled prior arrears (₹${pendingArrears.toInt()}) for ${st.name}"
+                                                    confettiTick++
+                                                    loadData()
+                                                }.onFailure { feedback = false to (it.message ?: "Error") }
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    ) { Text("Settle Full Due") }
+                                    OutlinedButton(
+                                        onClick = {
+                                            scope.launch {
+                                                safeApiCall("Arrears waive failed") {
+                                                    api.updateFeeArrears(mapOf("student_id" to st.id, "action" to "waive"))
+                                                }.onSuccess {
+                                                    feedback = true to "Waived prior arrears for ${st.name}"
+                                                    loadData()
+                                                }.onFailure { feedback = false to (it.message ?: "Error") }
+                                            }
+                                        },
+                                        colors = ButtonDefaults.outlinedButtonColors(contentColor = c.warning)
+                                    ) { Text("Waive") }
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(12.dp))
+                    }
                     EduPrimaryButton(
                         text = "Generate & Share Official PDF Receipt",
                         icon = Icons.Default.PictureAsPdf,
@@ -411,11 +610,15 @@ private fun StudentFeeLedgerView(user: UserDto) {
     val studentId = user.studentProfileId()
     val sp = user.studentProfileObj()
     var ledger by remember { mutableStateOf<FeeLedgerDto?>(null) }
+    var billingMeta by remember { mutableStateOf<BillingMetaDto?>(null) }
     var payModalMonth by remember { mutableStateOf<MonthlyFeeDto?>(null) }
 
     LaunchedEffect(studentId) {
         if (studentId.isNotBlank()) {
-            safeApiCall { api.getFeeLedger(studentId) }.onSuccess { ledger = it.data }
+            safeApiCall { api.getFeeLedger(studentId) }.onSuccess {
+                ledger = it.data
+                billingMeta = it.billingMeta
+            }
         }
     }
 
@@ -425,6 +628,31 @@ private fun StudentFeeLedgerView(user: UserDto) {
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item { SectionHeader("My Tuition Fees", "Tap any month tile to view settlement options") }
+
+        billingMeta?.let { bm ->
+            if (sp?.isFreeTier != true) {
+                item {
+                    EduCard(contentPadding = 12.dp) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Billing Cycle", style = MaterialTheme.typography.titleSmall, color = c.textPrimary)
+                                Text(
+                                    if (bm.effectiveBillingMode == "postpaid") "Postpaid: fee is billed after each completed month"
+                                    else "Prepaid: fee is billed in advance",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = c.textMuted
+                                )
+                            }
+                            StatusPill(
+                                "${bm.effectiveBillingMode.uppercase()} • ${bm.activeBillingMonth.orEmpty()}",
+                                if (bm.effectiveBillingMode == "postpaid") c.info else c.success,
+                                if (bm.effectiveBillingMode == "postpaid") c.infoBg else c.successBg
+                            )
+                        }
+                    }
+                }
+            }
+        }
 
         if (sp?.isFreeTier == true) {
             item {
@@ -437,7 +665,31 @@ private fun StudentFeeLedgerView(user: UserDto) {
             return@LazyColumn
         }
 
-        val months = ledger?.months.orEmpty()
+        val curLedger = ledger
+        val months = curLedger?.months.orEmpty()
+        if (curLedger != null && (curLedger.arrearsBalance > 0 || curLedger.arrearsStatus != "None")) {
+            item {
+                val pendingArrears = (curLedger.arrearsBalance - curLedger.arrearsPaid).coerceAtLeast(0.0)
+                val arrTint = when (curLedger.arrearsStatus) {
+                    "Cleared", "Waived" -> c.success
+                    "Pending" -> c.warning
+                    else -> c.textMuted
+                }
+                EduCard(borderColor = arrTint.copy(alpha = 0.45f)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Prior Session Arrears", style = MaterialTheme.typography.titleMedium, color = c.textPrimary)
+                            Text(
+                                "Carried: ₹${curLedger.arrearsBalance.toInt()} • Paid: ₹${curLedger.arrearsPaid.toInt()} • Remaining: ₹${pendingArrears.toInt()}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = c.textMuted
+                            )
+                        }
+                        StatusPill(curLedger.arrearsStatus, arrTint, arrTint.copy(alpha = 0.14f))
+                    }
+                }
+            }
+        }
         if (months.isNotEmpty()) {
             val paidCount = months.count { it.status.equals("Paid", true) }
             item {
@@ -464,15 +716,20 @@ private fun StudentFeeLedgerView(user: UserDto) {
                     }
                 }
             }
+            val effMode = billingMeta?.effectiveBillingMode ?: (sp?.effectiveBillingMode ?: "prepaid")
+            val ledgerYear = curLedger?.year ?: IstTime.currentYear()
             val rows = months.chunked(3)
             items(rows.indices.toList()) { rowIdx ->
                 val rowMonths = rows[rowIdx]
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     rowMonths.forEach { m ->
                         val isPaid = m.status.equals("Paid", true)
-                        val tint = when {
-                            isPaid -> c.success
-                            m.status.startsWith("Partial", true) -> c.warning
+                        val displayState = monthBillingDisplayState(m.monthName, m.status, effMode, ledgerYear)
+                        val tint = when (displayState) {
+                            "Paid" -> c.success
+                            "Partial/Pending" -> c.warning
+                            "Running" -> c.info
+                            "Upcoming" -> c.textMuted
                             else -> c.danger
                         }
                         EduCard(
@@ -488,13 +745,17 @@ private fun StudentFeeLedgerView(user: UserDto) {
                             }
                             Spacer(Modifier.height(8.dp))
                             Text(
-                                if (isPaid) "Paid" else if (m.status.startsWith("Partial", true)) "Partial" else "Due",
+                                when (displayState) {
+                                    "Partial/Pending" -> "Partial"
+                                    "Unpaid" -> "Due"
+                                    else -> displayState
+                                },
                                 style = MaterialTheme.typography.titleMedium,
                                 color = tint,
                                 fontWeight = FontWeight.ExtraBold
                             )
                             Text(
-                                if (m.amountPaid > 0) "₹${m.amountPaid.toInt()}" else "Tap to pay",
+                                if (m.amountPaid > 0) "₹${m.amountPaid.toInt()}" else if (displayState == "Running") "Runs now" else "Tap to pay",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = c.textMuted
                             )
@@ -537,4 +798,33 @@ private fun StudentFeeLedgerView(user: UserDto) {
             confirmButton = { TextButton(onClick = { payModalMonth = null }) { Text("Got it") } }
         )
     }
+}
+
+private fun monthBillingDisplayState(
+    monthName: String,
+    rawStatus: String,
+    effectiveMode: String,
+    ledgerYear: Int
+): String {
+    if (rawStatus.equals("Paid", true)) return "Paid"
+    if (rawStatus.startsWith("Partial", true)) return "Partial/Pending"
+
+    val nowIst = IstTime.now()
+    val currentYear = nowIst.year
+    val currentMonthIdx = nowIst.monthValue - 1
+    val mIdx = IstTime.MONTHS.indexOfFirst { it.equals(monthName, ignoreCase = true) }
+    if (mIdx < 0) return "Unpaid"
+
+    val rawYear = if (ledgerYear > 0) ledgerYear else currentYear
+    val mYear = if (rawYear == currentYear - 1 && currentMonthIdx <= 2 && mIdx <= 2) rawYear + 1 else rawYear
+    val isCurrent = mYear == currentYear && mIdx == currentMonthIdx
+    val isFuture = mYear > currentYear || (mYear == currentYear && mIdx > currentMonthIdx)
+
+    if (effectiveMode.equals("postpaid", ignoreCase = true)) {
+        if (isCurrent) return "Running"
+        if (isFuture) return "Upcoming"
+        return "Unpaid"
+    }
+    if (isFuture) return "Upcoming"
+    return "Unpaid"
 }

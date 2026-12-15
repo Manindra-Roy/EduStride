@@ -95,7 +95,9 @@ fun ClassRosterScreen(
     }
     LaunchedEffect(Unit) {
         app.socketManager.events.collect { ev ->
-            if (ev is RealtimeEvent.AttendanceUpdated && ev.classLevel.equals(activeClass, true)) {
+            if (ev is RealtimeEvent.SessionPromoted ||
+                (ev is RealtimeEvent.AttendanceUpdated && ev.classLevel.equals(activeClass, true))
+            ) {
                 loadRoster()
             }
         }
@@ -118,14 +120,10 @@ fun ClassRosterScreen(
         scope.launch {
             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
             val payload = mapOf(
-                "class_level" to st.classLevel,
                 "date" to IstTime.todayIso(),
-                "session_name" to "General Session",
-                "attendance_list" to listOf(
-                    mapOf("student_id" to st.id, "status" to status, "attended" to (status == "Present"))
-                )
+                "status" to status
             )
-            safeApiCall("Quick attendance failed") { api.saveBulkAttendance(payload) }
+            safeApiCall("Quick attendance failed") { api.patchStudentAttendance(st.id, payload) }
                 .onSuccess {
                     feedback = true to "Marked ${st.name} $status for today"
                     if (status == "Present") confettiTick++
@@ -283,6 +281,7 @@ fun ClassRosterScreen(
                                     val feeTint = when {
                                         st.isFreeTier -> c.info
                                         feeText.equals("Paid", true) -> c.success
+                                        feeText.equals("Not Due Yet", true) -> c.info
                                         feeText.startsWith("Partial", true) -> c.warning
                                         else -> c.danger
                                     }
@@ -392,11 +391,13 @@ fun ClassRosterScreen(
         val isOwnOrStaff = user.isStaff || st.id == user.studentProfileId()
         StudentDetailDialog(
             student = st,
+            subjects = subjects,
             canViewPrivate = isOwnOrStaff,
             isStaff = user.isStaff,
             onLogMarks = { selectedStudent = null; markTarget = st },
             onEdit = { selectedStudent = null; showAddEditDialog = true to st },
             onDelete = { selectedStudent = null; deleteTarget = st },
+            onRosterChanged = { loadRoster() },
             onDismiss = { selectedStudent = null }
         )
     }
@@ -500,24 +501,38 @@ fun ClassRosterScreen(
 @Composable
 private fun StudentDetailDialog(
     student: StudentDto,
+    subjects: List<SubjectDto>,
     canViewPrivate: Boolean,
     isStaff: Boolean,
     onLogMarks: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
+    onRosterChanged: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val c = LocalEduColors.current
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    val detailScope = rememberCoroutineScope()
     val api = EduStrideApp.instance.apiClient.api
     var dailyLogs by remember { mutableStateOf<List<DailyAttendanceLogDto>>(emptyList()) }
     var fullStudent by remember { mutableStateOf(student) }
+    var editingScore by remember { mutableStateOf<Pair<Boolean, TestScoreDto>?>(null) }
+    var actionFeedback by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
 
-    LaunchedEffect(student.id, canViewPrivate) {
-        if (canViewPrivate) {
+    fun refreshDetail() {
+        detailScope.launch {
             safeApiCall { api.getStudentById(student.id) }.onSuccess { it.data?.let { full -> fullStudent = full } }
             safeApiCall { api.getStudentAttendance(student.id) }.onSuccess { dailyLogs = it.data ?: emptyList() }
         }
     }
+
+    LaunchedEffect(student.id, canViewPrivate) {
+        if (canViewPrivate) {
+            refreshDetail()
+        }
+    }
+
+    fun fmtMark(d: Double): String = if (d % 1.0 == 0.0) d.toInt().toString() else String.format("%.1f", d)
 
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(
@@ -576,7 +591,6 @@ private fun StudentDetailDialog(
                 }
 
                 item {
-                    val ctx = androidx.compose.ui.platform.LocalContext.current
                     EduCard {
                         Text("Guardian & Tuition Info", style = MaterialTheme.typography.titleMedium, color = c.textPrimary)
                         Spacer(Modifier.height(8.dp))
@@ -587,6 +601,11 @@ private fun StudentDetailDialog(
                             DetailLine("Secondary Phone", fullStudent.secondaryContact!!)
                         }
                         DetailLine("Monthly Fee", if (fullStudent.isFreeTier) "Free Tier (Exempt)" else "₹${fullStudent.monthlyFee.toInt()}")
+                        if (!fullStudent.isFreeTier && !fullStudent.effectiveBillingMode.isNullOrBlank()) {
+                            val modeLabel = fullStudent.effectiveBillingMode!!.replaceFirstChar { it.uppercase() }
+                            val srcLabel = if (fullStudent.feeBillingMode == "inherit") "Campus Default" else "Override"
+                            DetailLine("Billing Mode", "$modeLabel ($srcLabel)")
+                        }
                         DetailLine("Status", fullStudent.status)
 
                         val phoneDigits = fullStudent.primaryContact.orEmpty().filter { it.isDigit() }
@@ -620,6 +639,15 @@ private fun StudentDetailDialog(
                     }
                 }
 
+                if (actionFeedback != null) {
+                    item {
+                        FloatingFeedbackBanner(
+                            feedback = actionFeedback,
+                            onDismiss = { actionFeedback = null }
+                        )
+                    }
+                }
+
                 if (fullStudent.testScores.isNotEmpty()) {
                     item {
                         EduCard {
@@ -629,6 +657,42 @@ private fun StudentDetailDialog(
                                 points = fullStudent.testScores.takeLast(6).map { ChartPoint(it.subject.take(6), it.percentage.toFloat()) },
                                 lineColor = MaterialTheme.colorScheme.primary
                             )
+                            Spacer(Modifier.height(10.dp))
+                            fullStudent.testScores.reversed().take(10).forEach { score ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("${score.subject} • ${score.testName}", style = MaterialTheme.typography.bodySmall, color = c.textPrimary, fontWeight = FontWeight.Medium)
+                                        Text("${fmtMark(score.marksObtained)}/${fmtMark(score.totalMarks)} (${String.format("%.1f", score.percentage)}%)", style = MaterialTheme.typography.labelSmall, color = c.textMuted)
+                                    }
+                                    if (isStaff && score.id.isNotBlank()) {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            IconButton(onClick = { editingScore = true to score }, modifier = Modifier.size(32.dp)) {
+                                                Icon(Icons.Default.Edit, contentDescription = "Edit score", tint = c.accent, modifier = Modifier.size(16.dp))
+                                            }
+                                            IconButton(
+                                                onClick = {
+                                                    detailScope.launch {
+                                                        safeApiCall("Delete score failed") { api.deleteSchoolTestScore(fullStudent.id, score.id) }
+                                                            .onSuccess { resp ->
+                                                                resp.data?.let { fullStudent = it }
+                                                                actionFeedback = true to "Deleted school score"
+                                                                onRosterChanged()
+                                                            }
+                                                            .onFailure { actionFeedback = false to (it.message ?: "Delete failed") }
+                                                    }
+                                                },
+                                                modifier = Modifier.size(32.dp)
+                                            ) {
+                                                Icon(Icons.Default.DeleteOutline, contentDescription = "Delete score", tint = c.danger, modifier = Modifier.size(16.dp))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -642,6 +706,42 @@ private fun StudentDetailDialog(
                                 points = fullStudent.tuitionTestScores.takeLast(6).map { ChartPoint(it.subject.take(6), it.percentage.toFloat()) },
                                 lineColor = c.success
                             )
+                            Spacer(Modifier.height(10.dp))
+                            fullStudent.tuitionTestScores.reversed().take(10).forEach { score ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("${score.subject} • ${score.testName}", style = MaterialTheme.typography.bodySmall, color = c.textPrimary, fontWeight = FontWeight.Medium)
+                                        Text("${fmtMark(score.marksObtained)}/${fmtMark(score.totalMarks)} (${String.format("%.1f", score.percentage)}%)", style = MaterialTheme.typography.labelSmall, color = c.textMuted)
+                                    }
+                                    if (isStaff && score.id.isNotBlank()) {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            IconButton(onClick = { editingScore = false to score }, modifier = Modifier.size(32.dp)) {
+                                                Icon(Icons.Default.Edit, contentDescription = "Edit score", tint = c.accent, modifier = Modifier.size(16.dp))
+                                            }
+                                            IconButton(
+                                                onClick = {
+                                                    detailScope.launch {
+                                                        safeApiCall("Delete score failed") { api.deleteTuitionTestScore(fullStudent.id, score.id) }
+                                                            .onSuccess { resp ->
+                                                                resp.data?.let { fullStudent = it }
+                                                                actionFeedback = true to "Deleted tuition score"
+                                                                onRosterChanged()
+                                                            }
+                                                            .onFailure { actionFeedback = false to (it.message ?: "Delete failed") }
+                                                    }
+                                                },
+                                                modifier = Modifier.size(32.dp)
+                                            ) {
+                                                Icon(Icons.Default.DeleteOutline, contentDescription = "Delete score", tint = c.danger, modifier = Modifier.size(16.dp))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -670,12 +770,57 @@ private fun StudentDetailDialog(
                             Text("Academic Session Archives", style = MaterialTheme.typography.titleMedium, color = c.textPrimary)
                             Spacer(Modifier.height(8.dp))
                             fullStudent.academicHistory.forEach { hist ->
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween
+                                val schAvg = if (hist.testScores.isNotEmpty()) "${String.format("%.1f", hist.testScores.map { it.percentage }.average())}%" else "—"
+                                val tuiAvg = if (hist.tuitionTestScores.isNotEmpty()) "${String.format("%.1f", hist.tuitionTestScores.map { it.percentage }.average())}%" else "—"
+                                val held = hist.attendanceHistory.sumOf { it.totalClasses }
+                                val attended = hist.attendanceHistory.sumOf { it.attended }
+                                val attStr = if (held > 0) "${(attended * 100) / held}%" else "—"
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 6.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(c.surfaceElevated)
+                                        .padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
-                                    Text("${hist.academicYear} • Class ${hist.classLevel} (#${hist.rollNumber})", style = MaterialTheme.typography.bodySmall, color = c.textPrimary)
-                                    StatusPill(hist.promotionStatus, c.info, c.infoBg)
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text("${hist.academicYear} • Class ${hist.classLevel} (#${hist.rollNumber})", style = MaterialTheme.typography.bodySmall, color = c.textPrimary, fontWeight = FontWeight.SemiBold)
+                                        StatusPill(hist.promotionStatus, c.info, c.infoBg)
+                                    }
+                                    Text(
+                                        "School Avg: $schAvg • Tuition Avg: $tuiAvg • Attendance: $attStr",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = c.textMuted
+                                    )
+                                    if (hist.arrearsCarriedForward > 0) {
+                                        Text(
+                                            "Arrears Carried Forward: ₹${hist.arrearsCarriedForward.toInt()}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = c.warning
+                                        )
+                                    }
+                                    if (hist.feeLedger.isNotEmpty()) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                com.edustride.app.util.PdfReceiptGenerator.generateAndShareReceipt(
+                                                    ctx,
+                                                    fullStudent.copy(classLevel = hist.classLevel, rollNumber = hist.rollNumber),
+                                                    FeeLedgerDto(year = hist.academicYear, months = hist.feeLedger)
+                                                )
+                                            },
+                                            shape = RoundedCornerShape(10.dp),
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                        ) {
+                                            Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(14.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("Archived Fee PDF", style = MaterialTheme.typography.labelSmall)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -683,6 +828,31 @@ private fun StudentDetailDialog(
                 }
             }
         }
+    }
+
+    editingScore?.let { (isSchoolEdit, scoreToEdit) ->
+        LogExamMarksDialog(
+            student = fullStudent,
+            subjects = subjects,
+            initialIsSchool = isSchoolEdit,
+            existing = scoreToEdit,
+            onDismiss = { editingScore = null },
+            onSubmit = { isSchool, body ->
+                detailScope.launch {
+                    val res = if (isSchool) {
+                        safeApiCall("Update score failed") { api.updateSchoolTestScore(fullStudent.id, scoreToEdit.id, body) }
+                    } else {
+                        safeApiCall("Update score failed") { api.updateTuitionTestScore(fullStudent.id, scoreToEdit.id, body) }
+                    }
+                    res.onSuccess { resp ->
+                        resp.data?.let { fullStudent = it }
+                        actionFeedback = true to "Exam score updated"
+                        editingScore = null
+                        onRosterChanged()
+                    }.onFailure { actionFeedback = false to (it.message ?: "Update failed") }
+                }
+            }
+        )
     }
 }
 
@@ -710,6 +880,7 @@ private fun AddEditStudentDialog(
     var secondaryContact by remember { mutableStateOf(existing?.secondaryContact.orEmpty()) }
     var monthlyFee by remember { mutableStateOf(if (existing != null) existing.monthlyFee.toInt().toString() else "1000") }
     var isFreeTier by remember { mutableStateOf(existing?.isFreeTier ?: false) }
+    var feeBillingMode by remember { mutableStateOf(existing?.feeBillingMode ?: "inherit") }
     var status by remember { mutableStateOf(existing?.status ?: "Active") }
 
     AlertDialog(
@@ -728,6 +899,24 @@ private fun AddEditStudentDialog(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(checked = isFreeTier, onCheckedChange = { isFreeTier = it })
                         Text("Free Tier (Fee Exempt)", style = MaterialTheme.typography.bodySmall, color = c.textPrimary)
+                    }
+                }
+                if (!isFreeTier) {
+                    item {
+                        Text("Fee Billing Mode", style = MaterialTheme.typography.labelMedium, color = c.textSecondary)
+                        Spacer(Modifier.height(4.dp))
+                        FilterChipRow(
+                            items = listOf("inherit", "prepaid", "postpaid"),
+                            selected = feeBillingMode,
+                            onSelect = { feeBillingMode = it },
+                            labelMapper = {
+                                when (it) {
+                                    "inherit" -> "Campus Default"
+                                    "postpaid" -> "Postpaid"
+                                    else -> "Prepaid"
+                                }
+                            }
+                        )
                     }
                 }
                 if (existing != null) {
@@ -751,6 +940,7 @@ private fun AddEditStudentDialog(
                             "secondary_contact" to secondaryContact.trim(),
                             "monthly_fee" to (if (isFreeTier) 0 else monthlyFee.toDoubleOrNull() ?: 0.0),
                             "is_free_tier" to isFreeTier,
+                            "fee_billing_mode" to feeBillingMode,
                             "status" to status
                         )
                     )
@@ -765,27 +955,42 @@ private fun AddEditStudentDialog(
 private fun LogExamMarksDialog(
     student: StudentDto,
     subjects: List<SubjectDto>,
+    initialIsSchool: Boolean = true,
+    existing: TestScoreDto? = null,
     onDismiss: () -> Unit,
     onSubmit: (Boolean, Map<String, Any?>) -> Unit
 ) {
     val c = LocalEduColors.current
-    var isSchool by remember { mutableStateOf(true) }
-    var subject by remember { mutableStateOf(subjects.firstOrNull()?.name.orEmpty()) }
-    var testName by remember { mutableStateOf("") }
-    var obtained by remember { mutableStateOf("") }
-    var total by remember { mutableStateOf("100") }
+    val isEdit = existing != null
+    var isSchool by remember(existing) { mutableStateOf(initialIsSchool) }
+    var subject by remember(existing) { mutableStateOf(existing?.subject ?: subjects.firstOrNull()?.name.orEmpty()) }
+    var testName by remember(existing) { mutableStateOf(existing?.testName.orEmpty()) }
+    var obtained by remember(existing) {
+        mutableStateOf(
+            existing?.let { if (it.marksObtained % 1.0 == 0.0) it.marksObtained.toInt().toString() else it.marksObtained.toString() }.orEmpty()
+        )
+    }
+    var total by remember(existing) {
+        mutableStateOf(
+            existing?.let { if (it.totalMarks % 1.0 == 0.0) it.totalMarks.toInt().toString() else it.totalMarks.toString() } ?: "100"
+        )
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = c.surface,
-        title = { Text("Log Marks • ${student.name}", color = c.textPrimary, fontWeight = FontWeight.Bold) },
+        title = { Text("${if (isEdit) "Edit Marks" else "Log Marks"} • ${student.name}", color = c.textPrimary, fontWeight = FontWeight.Bold) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                EduSegmentedControl(
-                    options = listOf("School Exam", "Tuition Exam"),
-                    selectedIndex = if (isSchool) 0 else 1,
-                    onSelect = { isSchool = it == 0 }
-                )
+                if (!isEdit) {
+                    EduSegmentedControl(
+                        options = listOf("School Exam", "Tuition Exam"),
+                        selectedIndex = if (isSchool) 0 else 1,
+                        onSelect = { isSchool = it == 0 }
+                    )
+                } else {
+                    StatusPill(if (isSchool) "School Exam" else "Tuition Exam", c.accent, c.accentSoft)
+                }
                 if (subjects.isNotEmpty()) {
                     FilterChipRow(items = subjects.map { it.name }, selected = subject, onSelect = { subject = it })
                 }
@@ -810,11 +1015,11 @@ private fun LogExamMarksDialog(
                             "test_name" to testName.trim(),
                             "marks_obtained" to ob,
                             "total_marks" to tot,
-                            "date" to IstTime.todayIso()
+                            "date" to (existing?.date ?: IstTime.todayIso())
                         )
                     )
                 }
-            ) { Text("Save Marks") }
+            ) { Text(if (isEdit) "Update Marks" else "Save Marks") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
     )

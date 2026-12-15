@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import axios from 'axios';
 import { isSafeExternalUrl } from '../utils/url';
+import { getTodayIST } from '../utils/istDate';
 import { 
   Settings, 
   CheckCircle, 
@@ -9,7 +10,9 @@ import {
   TrendingUp,
   Mail,
   GraduationCap,
-  Trash2
+  Trash2,
+  Eye,
+  RotateCcw
 } from 'lucide-react';
 
 const normalizeChapterName = (name) => {
@@ -77,21 +80,36 @@ const AutomationsPanel = () => {
   const [reportClassLevel, setReportClassLevel] = useState('');
   const [reportStudentId, setReportStudentId] = useState('');
 
-  // Student Promotion States
-  const [promoMode, setPromoMode] = useState('class'); // 'class' | 'student'
+  // Student Promotion States (2.0)
+  const istToday = getTodayIST();
+  const istYearNum = Number(istToday.slice(0, 4));
+  const istMonthNum = Number(istToday.slice(5, 7));
+  const defaultPromoYear = istMonthNum >= 4 ? istYearNum + 1 : istYearNum;
+
+  const [promoMode, setPromoMode] = useState('campus'); // 'campus' | 'class' | 'student'
   const [promoSourceClass, setPromoSourceClass] = useState('');
   const [promoStudentId, setPromoStudentId] = useState('');
   const [promoTargetClass, setPromoTargetClass] = useState('');
   const [promoStatus, setPromoStatus] = useState('Promoted');
-  const [promoNewYear, setPromoNewYear] = useState(new Date().getFullYear() + 1);
+  const [promoNewYear, setPromoNewYear] = useState(defaultPromoYear);
+  const [promoNewMonthlyFee, setPromoNewMonthlyFee] = useState('');
+  const [campusMappings, setCampusMappings] = useState([]);
+  const [perStudentDecisions, setPerStudentDecisions] = useState({});
+  const [carryForwardArrears, setCarryForwardArrears] = useState(true);
+  const [clearGraduatedBiometrics, setClearGraduatedBiometrics] = useState(true);
+  const [removeGraduatedFromBatches, setRemoveGraduatedFromBatches] = useState(true);
+  const [promoPreview, setPromoPreview] = useState(null);
+  const [previewingPromo, setPreviewingPromo] = useState(false);
   const [executingPromo, setExecutingPromo] = useState(false);
   const [promoSuccess, setPromoSuccess] = useState('');
   const [promoError, setPromoError] = useState('');
+  const [promoBatches, setPromoBatches] = useState([]);
+  const [rollingBackBatchId, setRollingBackBatchId] = useState(null);
 
   const fetchStudentsList = async () => {
     setLoadingStudentsList(true);
     try {
-      const res = await axios.get('/api/students?limit=1000');
+      const res = await axios.get('/api/students?limit=2000&status=Active');
       if (res.data.success) {
         setStudentsList(res.data.data || []);
       }
@@ -102,14 +120,42 @@ const AutomationsPanel = () => {
     }
   };
 
+  const fetchPromotionBatches = async () => {
+    try {
+      const res = await axios.get('/api/students/promote/batches');
+      if (res.data.success) {
+        setPromoBatches(res.data.data || []);
+      }
+    } catch (err) {
+      console.error('Failed to fetch promotion batches:', err);
+    }
+  };
+
   useEffect(() => {
     if (classes.length > 0) {
       if (!emailClassLevel) setEmailClassLevel(classes[0]);
       if (!reportClassLevel) setReportClassLevel(classes[0]);
       if (!promoSourceClass) setPromoSourceClass(classes[0]);
-      if (!promoTargetClass) setPromoTargetClass(classes[1] || classes[0]);
+      if (!promoTargetClass) setPromoTargetClass(classes[1] || 'GRADUATED');
+
+      // Auto-build top-down campus mappings (highest class -> GRADUATED, each lower -> next higher)
+      const topDown = [...classes].reverse().map((cls) => {
+        const idx = classes.indexOf(cls);
+        const nextCls = idx >= 0 && idx < classes.length - 1 ? classes[idx + 1] : 'GRADUATED';
+        return {
+          sourceClass: cls,
+          targetClass: nextCls,
+          newMonthlyFee: ''
+        };
+      });
+      setCampusMappings(topDown);
     }
   }, [classes]);
+
+  useEffect(() => {
+    setPerStudentDecisions({});
+    setPromoPreview(null);
+  }, [promoSourceClass, promoTargetClass, promoStatus, promoMode]);
 
   useEffect(() => {
     if (studentsList.length > 0) {
@@ -162,39 +208,112 @@ const AutomationsPanel = () => {
     }
   };
 
+  const buildPromotionPayload = () => {
+    if (!promoNewYear) {
+      throw new Error('Please specify the new academic year.');
+    }
+
+    if (promoMode === 'campus') {
+      if (campusMappings.length === 0) {
+        throw new Error('No class mappings configured.');
+      }
+      return {
+        classMappings: campusMappings.map(m => ({
+          sourceClass: m.sourceClass,
+          targetClass: m.targetClass,
+          promotionStatus: m.targetClass === 'GRADUATED' ? 'Graduated' : 'Promoted',
+          newMonthlyFee: m.newMonthlyFee !== '' ? Number(m.newMonthlyFee) : undefined
+        })),
+        newAcademicYear: Number(promoNewYear),
+        carryForwardArrears,
+        clearGraduatedBiometrics,
+        removeGraduatedFromBatches
+      };
+    }
+
+    if (promoMode === 'class') {
+      if (!promoSourceClass) throw new Error('Please select the source class.');
+      if (!promoTargetClass) throw new Error('Please select the target class.');
+      if (promoStatus === 'Promoted' && promoSourceClass === promoTargetClass) {
+        const hasOverrides = Object.values(perStudentDecisions).some(d => d && d !== 'Promoted');
+        if (!hasOverrides) {
+          throw new Error('Target class must differ from source class when status is "Promoted". Choose "Retained" to keep students in the same class.');
+        }
+      }
+      return {
+        sourceClass: promoSourceClass,
+        targetClass: promoTargetClass,
+        promotionStatus: promoStatus,
+        perStudentDecisions: Object.keys(perStudentDecisions).length > 0 ? perStudentDecisions : undefined,
+        newMonthlyFee: promoNewMonthlyFee !== '' ? Number(promoNewMonthlyFee) : undefined,
+        newAcademicYear: Number(promoNewYear),
+        carryForwardArrears,
+        clearGraduatedBiometrics,
+        removeGraduatedFromBatches
+      };
+    }
+
+    if (!promoStudentId) throw new Error('Please select the target student.');
+    if (!promoTargetClass) throw new Error('Please select the target class.');
+    const selectedStudent = studentsList.find(s => s._id === promoStudentId);
+    if (promoStatus === 'Promoted' && selectedStudent && selectedStudent.class_level === promoTargetClass) {
+      throw new Error(`Target class must differ from ${selectedStudent.name}'s current class (${selectedStudent.class_level}) when status is "Promoted".`);
+    }
+    return {
+      studentIds: [promoStudentId],
+      targetClass: promoTargetClass,
+      promotionStatus: promoStatus,
+      newMonthlyFee: promoNewMonthlyFee !== '' ? Number(promoNewMonthlyFee) : undefined,
+      newAcademicYear: Number(promoNewYear),
+      carryForwardArrears,
+      clearGraduatedBiometrics,
+      removeGraduatedFromBatches
+    };
+  };
+
+  const handlePreviewPromotion = async () => {
+    setPromoError('');
+    setPromoSuccess('');
+    setPromoPreview(null);
+    let payload;
+    try {
+      payload = buildPromotionPayload();
+    } catch (validationErr) {
+      setPromoError(validationErr.message);
+      return;
+    }
+
+    setPreviewingPromo(true);
+    try {
+      const res = await axios.post('/api/students/promote/preview', payload);
+      if (res.data.success) {
+        setPromoPreview(res.data.data);
+      }
+    } catch (err) {
+      setPromoError(err.response?.data?.message || 'Failed to preview promotion impact.');
+    } finally {
+      setPreviewingPromo(false);
+    }
+  };
+
   const handleExecutePromotion = async (e) => {
     e.preventDefault();
     setPromoError('');
     setPromoSuccess('');
 
-    if (promoMode === 'class' && !promoSourceClass) {
-      setPromoError('Please select the source class.');
+    let payload;
+    try {
+      payload = buildPromotionPayload();
+    } catch (validationErr) {
+      setPromoError(validationErr.message);
       return;
     }
 
-    if (promoMode === 'student' && !promoStudentId) {
-      setPromoError('Please select the target student.');
-      return;
-    }
-
-    if (!promoTargetClass) {
-      setPromoError('Please select the target class.');
-      return;
-    }
-
-    if (promoMode === 'class' && promoStatus === 'Promoted' && promoSourceClass === promoTargetClass) {
-      setPromoError('Target class must differ from source class when status is "Promoted". Choose "Retained" to keep students in the same class.');
-      return;
-    }
-
-    if (!promoNewYear) {
-      setPromoError('Please specify the new academic year.');
-      return;
-    }
-
-    const confirmMessage = promoMode === 'class'
-      ? `Are you sure you want to promote all active students in Class ${promoSourceClass} to Class ${promoTargetClass} for the year ${promoNewYear}? This will archive their current grades and attendance history.`
-      : `Are you sure you want to promote the selected student to Class ${promoTargetClass} for the year ${promoNewYear}? This will archive their current grades and attendance history.`;
+    const confirmMessage = promoMode === 'campus'
+      ? `Execute full-campus top-down session promotion across ${campusMappings.length} class(es) for Academic Year ${promoNewYear}? Current grades & attendance will be archived.`
+      : promoMode === 'class'
+        ? `Promote active students in Class ${promoSourceClass} to ${promoTargetClass} for Academic Year ${promoNewYear}? This will archive their current grades and attendance history.`
+        : `Promote the selected student to ${promoTargetClass} for Academic Year ${promoNewYear}? This will archive their current grades and attendance history.`;
 
     if (!window.confirm(confirmMessage)) {
       return;
@@ -202,25 +321,47 @@ const AutomationsPanel = () => {
 
     setExecutingPromo(true);
     try {
-      const payload = {
-        studentIds: promoMode === 'student' ? [promoStudentId] : undefined,
-        sourceClass: promoMode === 'class' ? promoSourceClass : undefined,
-        targetClass: promoTargetClass,
-        promotionStatus: promoStatus,
-        newAcademicYear: Number(promoNewYear)
-      };
-
       const res = await axios.post('/api/students/promote', payload);
       if (res.data.success) {
         setPromoSuccess(res.data.message || 'Promotion processed successfully!');
-        // Refresh local data
-        await fetchSystemMetrics();
-        await fetchStudentsList();
+        setPromoPreview(null);
+        setPerStudentDecisions({});
+        await Promise.all([
+          fetchSystemMetrics(),
+          fetchStudentsList(),
+          fetchPromotionBatches()
+        ]);
       }
     } catch (err) {
       setPromoError(err.response?.data?.message || 'Failed to execute promotion.');
     } finally {
       setExecutingPromo(false);
+    }
+  };
+
+  const handleRollbackBatch = async (batchId) => {
+    if (!window.confirm('Rollback this promotion batch? Students will be restored to their prior class, scores, and fee ledgers (blocked if new-session scores were already logged).')) {
+      return;
+    }
+    setPromoError('');
+    setPromoSuccess('');
+    setRollingBackBatchId(batchId);
+    try {
+      const res = await axios.post('/api/students/promote/rollback', { promotionBatchId: batchId });
+      if (res.data.success) {
+        const notice = res.data.biometricNotice ? ` Note: ${res.data.biometricNotice}` : '';
+        setPromoSuccess(`${res.data.message}${notice}`);
+        setPromoPreview(null);
+        await Promise.all([
+          fetchSystemMetrics(),
+          fetchStudentsList(),
+          fetchPromotionBatches()
+        ]);
+      }
+    } catch (err) {
+      setPromoError(err.response?.data?.message || 'Rollback failed.');
+    } finally {
+      setRollingBackBatchId(null);
     }
   };
 
@@ -329,6 +470,7 @@ const AutomationsPanel = () => {
     fetchClasses();
     fetchSystemMetrics();
     fetchStudentsList();
+    fetchPromotionBatches();
   }, []);
 
   const handleAddClass = async (e) => {
@@ -497,7 +639,7 @@ const AutomationsPanel = () => {
                     <span>Tuition Fee Nagging</span>
                   </h4>
                   <p className="text-xs text-slate-400 mt-1">
-                    Scans payment ledgers on the 5th of each month. Transmits email alerts to parents of students marked as 'Unpaid'.
+                    Scans payment ledgers on the 5th of each month (evaluating the current month for Prepaid and previous completed month for Postpaid students).
                   </p>
                 </div>
               </div>
@@ -647,7 +789,18 @@ const AutomationsPanel = () => {
               {/* Target Selection toggles */}
               <div>
                 <label className="block text-[10px] font-semibold text-slate-500 uppercase tracking-wider mb-2">Send Broadcast Target</label>
-                <div className="flex gap-2 p-1 bg-dark-900 border border-dark-850 rounded-xl max-w-xs">
+                <div className="flex gap-2 p-1 bg-dark-900 border border-dark-850 rounded-xl max-w-md">
+                  <button
+                    type="button"
+                    onClick={() => { setEmailTarget('all'); setEmailError(''); setEmailSuccess(''); }}
+                    className={`flex-1 py-2 text-xs font-bold rounded-lg transition-all duration-200 ${
+                      emailTarget === 'all'
+                        ? 'bg-primary-600 text-white shadow-md'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    All Campus
+                  </button>
                   <button
                     type="button"
                     onClick={() => { setEmailTarget('class'); setEmailError(''); setEmailSuccess(''); }}
@@ -674,7 +827,11 @@ const AutomationsPanel = () => {
               </div>
 
               {/* Conditional dropdown selects */}
-              {emailTarget === 'class' ? (
+              {emailTarget === 'all' ? (
+                <div className="p-3 rounded-xl bg-primary-500/10 border border-primary-500/20 text-xs text-primary-300 max-w-md">
+                  Broadcasts email and live push notice to all active students across campus ({studentsList.length} active profiles).
+                </div>
+              ) : emailTarget === 'class' ? (
                 <div>
                   <label className="block text-[10px] font-semibold text-slate-500 uppercase tracking-wider mb-1.5">Select Class Level</label>
                   <select
@@ -754,15 +911,19 @@ const AutomationsPanel = () => {
             </form>
           </div>
 
-          {/* Student Session Promotion Manager Panel */}
-          <div className="glass-panel p-6 rounded-2xl border border-dark-800 space-y-4">
-            <h2 className="text-base font-bold text-white font-outfit flex items-center gap-2">
-              <GraduationCap className="text-primary-500" size={18} />
-              <span>Student Session Promotion Manager</span>
-            </h2>
-            <p className="text-xs text-slate-400">
-              Promote students batch-wise or individually to the next academic class session. This will archive their current grades and attendance history into their profile record.
-            </p>
+          {/* Student Session Promotion Manager 2.0 */}
+          <div className="glass-panel p-6 rounded-2xl border border-dark-800 space-y-5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <h2 className="text-base font-bold text-white font-outfit flex items-center gap-2">
+                  <GraduationCap className="text-primary-500" size={18} />
+                  <span>Student Session Promotion Manager 2.0</span>
+                </h2>
+                <p className="text-xs text-slate-400 mt-1">
+                  Run safe top-down campus promotions, per-student retention checklists, fee arrears carry-forward, graduation cleanup, dry-run previews, and batch rollbacks.
+                </p>
+              </div>
+            </div>
 
             {promoError && (
               <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-400 text-xs font-medium animate-fadeIn">
@@ -779,117 +940,268 @@ const AutomationsPanel = () => {
               {/* Mode Selection */}
               <div>
                 <label className="block text-[10px] font-semibold text-slate-500 uppercase tracking-wider mb-2">Promotion Selection Mode</label>
-                <div className="flex gap-2 p-1 bg-dark-900 border border-dark-850 rounded-xl max-w-xs">
+                <div className="flex flex-wrap gap-1.5 p-1 bg-dark-900 border border-dark-850 rounded-xl max-w-lg">
+                  <button
+                    type="button"
+                    onClick={() => { setPromoMode('campus'); setPromoError(''); setPromoSuccess(''); }}
+                    className={`flex-1 py-2 px-3 text-xs font-bold rounded-lg transition-all duration-200 ${
+                      promoMode === 'campus'
+                        ? 'bg-primary-600 text-white shadow-md'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    Full Campus (Top-Down)
+                  </button>
                   <button
                     type="button"
                     onClick={() => { setPromoMode('class'); setPromoError(''); setPromoSuccess(''); }}
-                    className={`flex-1 py-2 text-xs font-bold rounded-lg transition-all duration-200 ${
+                    className={`flex-1 py-2 px-3 text-xs font-bold rounded-lg transition-all duration-200 ${
                       promoMode === 'class'
                         ? 'bg-primary-600 text-white shadow-md'
                         : 'text-slate-400 hover:text-slate-200'
                     }`}
                   >
-                    Class-wise (Batch)
+                    Class + Exceptions
                   </button>
                   <button
                     type="button"
                     onClick={() => { setPromoMode('student'); setPromoError(''); setPromoSuccess(''); }}
-                    className={`flex-1 py-2 text-xs font-bold rounded-lg transition-all duration-200 ${
+                    className={`flex-1 py-2 px-3 text-xs font-bold rounded-lg transition-all duration-200 ${
                       promoMode === 'student'
                         ? 'bg-primary-600 text-white shadow-md'
                         : 'text-slate-400 hover:text-slate-200'
                     }`}
                   >
-                    Student-wise
+                    Single Student
                   </button>
                 </div>
               </div>
 
-              {/* Conditional dropdown selects */}
-              {promoMode === 'class' ? (
-                <div>
-                  <label className="block text-[10px] font-semibold text-slate-500 uppercase tracking-wider mb-1.5">Source Class (Current Class)</label>
-                  <select
-                    value={promoSourceClass}
-                    onChange={(e) => setPromoSourceClass(e.target.value)}
-                    className="w-full max-w-md px-3.5 py-2.5 rounded-xl bg-dark-900 border border-dark-850 focus:border-primary-500 text-white text-xs outline-none transition cursor-pointer"
-                  >
-                    <option value="" disabled>-- Select Class --</option>
-                    {classes.map(c => (
-                      <option key={c} value={c}>Class {c}</option>
-                    ))}
-                  </select>
+              {promoMode === 'campus' ? (
+                <div className="space-y-2.5">
+                  <label className="block text-[10px] font-semibold text-slate-500 uppercase tracking-wider">
+                    Top-Down Class Progression Matrix (Highest Class Executes First)
+                  </label>
+                  <div className="space-y-2">
+                    {campusMappings.map((m, idx) => {
+                      const classCount = studentsList.filter(s => s.class_level === m.sourceClass).length;
+                      return (
+                        <div key={m.sourceClass} className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center p-3 rounded-xl bg-dark-900/70 border border-dark-850 text-xs">
+                          <div className="sm:col-span-4 font-bold text-white flex items-center justify-between sm:justify-start gap-2">
+                            <span>Class {m.sourceClass}</span>
+                            <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-dark-950 border border-dark-800 text-slate-400">
+                              {classCount} active
+                            </span>
+                          </div>
+                          <div className="sm:col-span-4">
+                            <select
+                              value={m.targetClass}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setCampusMappings(prev => prev.map((item, i) => i === idx ? { ...item, targetClass: val } : item));
+                                setPromoPreview(null);
+                              }}
+                              className="w-full px-2.5 py-2 rounded-lg bg-dark-950 border border-dark-800 text-white text-xs outline-none focus:border-primary-500"
+                            >
+                              {classes.filter(c => c !== m.sourceClass).map(c => (
+                                <option key={c} value={c}>→ Class {c}</option>
+                              ))}
+                              <option value="GRADUATED">→ GRADUATED (Alumni)</option>
+                            </select>
+                          </div>
+                          <div className="sm:col-span-4">
+                            <input
+                              type="number"
+                              min="0"
+                              disabled={m.targetClass === 'GRADUATED'}
+                              placeholder={m.targetClass === 'GRADUATED' ? 'Graduating' : 'New Fee ₹ (optional)'}
+                              value={m.targetClass === 'GRADUATED' ? '' : m.newMonthlyFee}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setCampusMappings(prev => prev.map((item, i) => i === idx ? { ...item, newMonthlyFee: val } : item));
+                              }}
+                              className="w-full px-2.5 py-2 rounded-lg bg-dark-950 border border-dark-800 text-white text-xs outline-none focus:border-primary-500 font-mono disabled:opacity-40"
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
               ) : (
-                <div>
-                  <label className="block text-[10px] font-semibold text-slate-500 uppercase tracking-wider mb-1.5">Select Student to Promote</label>
-                  {loadingStudentsList ? (
-                    <div className="text-slate-500 text-xs">Loading students...</div>
+                <>
+                  {promoMode === 'class' ? (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 max-w-xl">
+                      <div>
+                        <label className="block text-[10px] font-semibold text-slate-500 uppercase tracking-wider mb-1.5">Source Class (Current Class)</label>
+                        <select
+                          value={promoSourceClass}
+                          onChange={(e) => setPromoSourceClass(e.target.value)}
+                          className="w-full px-3.5 py-2.5 rounded-xl bg-dark-900 border border-dark-850 focus:border-primary-500 text-white text-xs outline-none transition cursor-pointer"
+                        >
+                          <option value="" disabled>-- Select Class --</option>
+                          {classes.map(c => (
+                            <option key={c} value={c}>Class {c}</option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-semibold text-slate-500 uppercase tracking-wider mb-1.5">Target Class (Next Class)</label>
+                        <select
+                          value={promoTargetClass}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setPromoTargetClass(val);
+                            if (val === 'GRADUATED') setPromoStatus('Graduated');
+                            else if (promoStatus === 'Graduated') setPromoStatus('Promoted');
+                          }}
+                          className="w-full px-3.5 py-2.5 rounded-xl bg-dark-900 border border-dark-850 focus:border-primary-500 text-white text-xs outline-none transition cursor-pointer"
+                        >
+                          <option value="" disabled>-- Select Target Class --</option>
+                          {classes.map(c => (
+                            <option key={c} value={c}>Class {c}</option>
+                          ))}
+                          <option value="GRADUATED">GRADUATED (Mark Student as Inactive)</option>
+                        </select>
+                      </div>
+                    </div>
                   ) : (
-                    <select
-                      value={promoStudentId}
-                      onChange={(e) => setPromoStudentId(e.target.value)}
-                      className="w-full max-w-md px-3.5 py-2.5 rounded-xl bg-dark-900 border border-dark-850 focus:border-primary-500 text-white text-xs outline-none transition cursor-pointer"
-                    >
-                      <option value="" disabled>-- Select Student --</option>
-                      {studentsList.map(s => (
-                        <option key={s._id} value={s._id}>
-                          {s.name} (Class {s.class_level}, Roll {s.roll_number})
-                        </option>
-                      ))}
-                    </select>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 max-w-xl">
+                      <div>
+                        <label className="block text-[10px] font-semibold text-slate-500 uppercase tracking-wider mb-1.5">Select Student to Promote</label>
+                        {loadingStudentsList ? (
+                          <div className="text-slate-500 text-xs">Loading students...</div>
+                        ) : (
+                          <select
+                            value={promoStudentId}
+                            onChange={(e) => setPromoStudentId(e.target.value)}
+                            className="w-full px-3.5 py-2.5 rounded-xl bg-dark-900 border border-dark-850 focus:border-primary-500 text-white text-xs outline-none transition cursor-pointer"
+                          >
+                            <option value="" disabled>-- Select Student --</option>
+                            {studentsList.map(s => (
+                              <option key={s._id} value={s._id}>
+                                {s.name} (Class {s.class_level}, Roll {s.roll_number})
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-semibold text-slate-500 uppercase tracking-wider mb-1.5">Target Class (Next Class)</label>
+                        <select
+                          value={promoTargetClass}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setPromoTargetClass(val);
+                            if (val === 'GRADUATED') setPromoStatus('Graduated');
+                            else if (promoStatus === 'Graduated') setPromoStatus('Promoted');
+                          }}
+                          className="w-full px-3.5 py-2.5 rounded-xl bg-dark-900 border border-dark-850 focus:border-primary-500 text-white text-xs outline-none transition cursor-pointer"
+                        >
+                          <option value="" disabled>-- Select Target Class --</option>
+                          {classes.map(c => (
+                            <option key={c} value={c}>Class {c}</option>
+                          ))}
+                          <option value="GRADUATED">GRADUATED (Mark Student as Inactive)</option>
+                        </select>
+                      </div>
+                    </div>
                   )}
-                </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4 max-w-xl">
+                    <div>
+                      <label className="block text-[10px] font-semibold text-slate-500 uppercase tracking-wider mb-1.5">Default Decision</label>
+                      <select
+                        value={promoStatus}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setPromoStatus(val);
+                          if (val === 'Graduated') setPromoTargetClass('GRADUATED');
+                          else if (promoTargetClass === 'GRADUATED') setPromoTargetClass(classes[1] || classes[0] || '');
+                        }}
+                        className="w-full px-3.5 py-2.5 rounded-xl bg-dark-900 border border-dark-850 focus:border-primary-500 text-white text-xs outline-none transition cursor-pointer"
+                      >
+                        <option value="Promoted">Promoted (Advances to Next Class)</option>
+                        <option value="Retained">Retained (Repeats Class - Archives scores)</option>
+                        <option value="Graduated">Graduated (Completed studies)</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-semibold text-slate-500 uppercase tracking-wider mb-1.5">Revised Monthly Fee ₹ (Optional)</label>
+                      <input
+                        type="number"
+                        min="0"
+                        disabled={promoTargetClass === 'GRADUATED' || promoStatus === 'Graduated'}
+                        placeholder="Keep current fee"
+                        value={promoNewMonthlyFee}
+                        onChange={(e) => setPromoNewMonthlyFee(e.target.value)}
+                        className="w-full px-3.5 py-2.5 rounded-xl bg-dark-900 border border-dark-850 focus:border-primary-500 text-white text-xs outline-none transition font-mono disabled:opacity-40"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Per-Student Exceptions Checklist in Class Mode */}
+                  {promoMode === 'class' && promoSourceClass && (
+                    <div className="p-3.5 rounded-xl bg-dark-950/50 border border-dark-850 space-y-2.5">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                          Class {promoSourceClass} Roster Exceptions ({studentsList.filter(s => s.class_level === promoSourceClass).length} students)
+                        </span>
+                        {Object.keys(perStudentDecisions).length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setPerStudentDecisions({})}
+                            className="text-[10px] text-primary-400 hover:underline font-semibold"
+                          >
+                            Reset Overrides
+                          </button>
+                        )}
+                      </div>
+                      <div className="max-h-52 overflow-y-auto space-y-1.5 pr-1">
+                        {studentsList.filter(s => s.class_level === promoSourceClass).map(s => {
+                          const decision = perStudentDecisions[s._id] || promoStatus;
+                          const validScores = (s.test_scores || []).filter(t => Number(t.total_marks) > 0);
+                          const examAvg = validScores.length > 0
+                            ? Math.round(validScores.reduce((acc, t) => acc + (t.marks_obtained / t.total_marks) * 100, 0) / validScores.length)
+                            : null;
+                          const totalCls = (s.attendance_history || []).reduce((acc, a) => acc + (a.total_classes || 0), 0);
+                          const attendedCls = (s.attendance_history || []).reduce((acc, a) => acc + (a.attended || 0), 0);
+                          const attPct = totalCls > 0 ? Math.round((attendedCls / totalCls) * 100) : null;
+                          return (
+                            <div key={s._id} className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-2.5 rounded-lg bg-dark-900 border border-dark-850 text-xs">
+                              <div className="min-w-0">
+                                <span className="font-semibold text-white">#{s.roll_number} {s.name}</span>
+                                <span className="text-[10px] text-slate-400 block font-mono">
+                                  Exam: {examAvg !== null ? `${examAvg}%` : 'N/A'} • Att: {attPct !== null ? `${attPct}%` : 'N/A'} • Fee: {s.is_free_tier ? 'Free' : (s.fee_status || 'Unpaid')}
+                                </span>
+                              </div>
+                              <div className="flex gap-1 shrink-0">
+                                {['Promoted', 'Retained', 'Graduated'].map(opt => (
+                                  <button
+                                    key={opt}
+                                    type="button"
+                                    onClick={() => setPerStudentDecisions(prev => ({ ...prev, [s._id]: opt }))}
+                                    className={`px-2 py-1 rounded text-[10px] font-bold transition ${
+                                      decision === opt
+                                        ? (opt === 'Retained' ? 'bg-amber-600 text-white' : opt === 'Graduated' ? 'bg-rose-600 text-white' : 'bg-emerald-600 text-white')
+                                        : 'bg-dark-950 text-slate-400 border border-dark-800 hover:text-white'
+                                    }`}
+                                  >
+                                    {opt}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </>
               )}
 
-              {/* Target Class Selector */}
-              <div>
-                <label className="block text-[10px] font-semibold text-slate-500 uppercase tracking-wider mb-1.5">Target Class (Next Class)</label>
-                <select
-                  value={promoTargetClass}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    setPromoTargetClass(val);
-                    if (val === 'GRADUATED') {
-                      setPromoStatus('Graduated');
-                    } else if (promoStatus === 'Graduated') {
-                      setPromoStatus('Promoted');
-                    }
-                  }}
-                  className="w-full max-w-md px-3.5 py-2.5 rounded-xl bg-dark-900 border border-dark-850 focus:border-primary-500 text-white text-xs outline-none transition cursor-pointer"
-                >
-                  <option value="" disabled>-- Select Target Class --</option>
-                  {classes.map(c => (
-                    <option key={c} value={c}>Class {c}</option>
-                  ))}
-                  <option value="GRADUATED">GRADUATED (Mark Student as Inactive)</option>
-                </select>
-              </div>
-
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 max-w-md">
-                {/* Promotion Status */}
-                <div>
-                  <label className="block text-[10px] font-semibold text-slate-500 uppercase tracking-wider mb-1.5">Promotion Decision</label>
-                  <select
-                    value={promoStatus}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setPromoStatus(val);
-                      if (val === 'Graduated') {
-                        setPromoTargetClass('GRADUATED');
-                      } else if (promoTargetClass === 'GRADUATED') {
-                        setPromoTargetClass(classes[1] || classes[0] || '');
-                      }
-                    }}
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-dark-900 border border-dark-850 focus:border-primary-500 text-white text-xs outline-none transition cursor-pointer"
-                  >
-                    <option value="Promoted">Promoted (Advances to Next Class)</option>
-                    <option value="Retained">Retained (Repeats Class - Archives scores)</option>
-                    <option value="Graduated">Graduated (Completed studies)</option>
-                  </select>
-                </div>
-
-                {/* New Academic Year */}
+              {/* Academic Year & Lifecycle Checkboxes */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-start pt-1">
                 <div>
                   <label className="block text-[10px] font-semibold text-slate-500 uppercase tracking-wider mb-1.5">New Session Year</label>
                   <input
@@ -902,26 +1214,131 @@ const AutomationsPanel = () => {
                     className="w-full px-3.5 py-2.5 rounded-xl bg-dark-900 border border-dark-850 focus:border-primary-500 text-white text-xs outline-none transition font-mono"
                   />
                 </div>
+                <div className="space-y-2 text-xs text-slate-300 pt-1">
+                  <label className="flex items-center gap-2 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={carryForwardArrears}
+                      onChange={(e) => { setCarryForwardArrears(e.target.checked); setPromoPreview(null); }}
+                      className="w-3.5 h-3.5 rounded bg-dark-900 border-dark-800 text-primary-600"
+                    />
+                    <span>Carry forward unpaid dues to Arrears Balance</span>
+                  </label>
+                  <label className="flex items-center gap-2 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={clearGraduatedBiometrics}
+                      onChange={(e) => setClearGraduatedBiometrics(e.target.checked)}
+                      className="w-3.5 h-3.5 rounded bg-dark-900 border-dark-800 text-primary-600"
+                    />
+                    <span>Erase R307S fingerprint slots on Graduation</span>
+                  </label>
+                  <label className="flex items-center gap-2 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={removeGraduatedFromBatches}
+                      onChange={(e) => setRemoveGraduatedFromBatches(e.target.checked)}
+                      className="w-3.5 h-3.5 rounded bg-dark-900 border-dark-800 text-primary-600"
+                    />
+                    <span>Unenroll Graduated students from Special Batches</span>
+                  </label>
+                </div>
               </div>
 
-              <button
-                type="submit"
-                disabled={executingPromo}
-                className="px-5 py-2.5 bg-gradient-to-r from-indigo-600 to-primary-600 hover:from-indigo-500 hover:to-primary-500 disabled:opacity-50 text-white text-xs font-semibold rounded-xl transition duration-150 flex items-center justify-center gap-1.5 shadow-md shadow-primary-500/10 cursor-pointer"
-              >
-                {executingPromo ? (
-                  <>
-                    <div className="w-3.5 h-3.5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-                    <span>Executing Promotion...</span>
-                  </>
-                ) : (
-                  <>
-                    <GraduationCap size={14} />
-                    <span>Execute Session Promotion</span>
-                  </>
-                )}
-              </button>
+              {/* Dry-Run Impact Preview */}
+              {promoPreview && (
+                <div className="p-4 rounded-xl bg-primary-950/20 border border-primary-500/30 space-y-3 animate-fadeIn">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold text-primary-300 uppercase tracking-wider">Dry-Run Impact Summary ({promoPreview.summary.newAcademicYear})</span>
+                    <button type="button" onClick={() => setPromoPreview(null)} className="text-[10px] text-slate-400 hover:text-white">Dismiss</button>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center text-xs">
+                    <div className="p-2 rounded-lg bg-dark-900 border border-dark-850">
+                      <span className="text-[10px] text-slate-400 block">Promoted</span>
+                      <span className="font-bold text-emerald-400">{promoPreview.summary.promotedCount}</span>
+                    </div>
+                    <div className="p-2 rounded-lg bg-dark-900 border border-dark-850">
+                      <span className="text-[10px] text-slate-400 block">Retained</span>
+                      <span className="font-bold text-amber-400">{promoPreview.summary.retainedCount}</span>
+                    </div>
+                    <div className="p-2 rounded-lg bg-dark-900 border border-dark-850">
+                      <span className="text-[10px] text-slate-400 block">Graduated</span>
+                      <span className="font-bold text-rose-400">{promoPreview.summary.graduatedCount}</span>
+                    </div>
+                    <div className="p-2 rounded-lg bg-dark-900 border border-dark-850">
+                      <span className="text-[10px] text-slate-400 block">Skipped (Done)</span>
+                      <span className="font-bold text-slate-300">{promoPreview.summary.skippedCount}</span>
+                    </div>
+                  </div>
+                  <div className="text-[11px] text-slate-300 flex flex-wrap gap-x-4 gap-y-1 font-mono">
+                    <span>Arrears to Carry: ₹{(promoPreview.summary.totalArrearsToCarry || 0).toLocaleString()}</span>
+                    <span>Defaulters: {promoPreview.summary.defaultersCount}</span>
+                    <span>R307S Slots to Free: {promoPreview.summary.biometricSlotsToFree}</span>
+                    <span>Batch Removals: {promoPreview.summary.specialBatchRemovals}</span>
+                  </div>
+                </div>
+              )}
+
+              <div className="flex flex-wrap gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={handlePreviewPromotion}
+                  disabled={previewingPromo || executingPromo}
+                  className="px-4 py-2.5 bg-dark-900 hover:bg-dark-850 border border-dark-700 disabled:opacity-50 text-slate-200 text-xs font-semibold rounded-xl transition flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Eye size={14} />
+                  <span>{previewingPromo ? 'Analyzing...' : 'Preview Impact'}</span>
+                </button>
+                <button
+                  type="submit"
+                  disabled={executingPromo}
+                  className="px-5 py-2.5 bg-gradient-to-r from-indigo-600 to-primary-600 hover:from-indigo-500 hover:to-primary-500 disabled:opacity-50 text-white text-xs font-semibold rounded-xl transition duration-150 flex items-center justify-center gap-1.5 shadow-md shadow-primary-500/10 cursor-pointer"
+                >
+                  {executingPromo ? (
+                    <>
+                      <div className="w-3.5 h-3.5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                      <span>Executing Promotion...</span>
+                    </>
+                  ) : (
+                    <>
+                      <GraduationCap size={14} />
+                      <span>Execute Session Promotion</span>
+                    </>
+                  )}
+                </button>
+              </div>
             </form>
+
+            {/* Recent Promotion Batches (Undo / Rollback) */}
+            {promoBatches.length > 0 && (
+              <div className="pt-4 border-t border-dark-800 space-y-2.5">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">Recent Promotion Batches (Rollback)</h3>
+                <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                  {promoBatches.map((batch) => (
+                    <div key={batch.promotionBatchId} className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-3 rounded-xl bg-dark-900/60 border border-dark-850 text-xs">
+                      <div className="space-y-0.5">
+                        <div className="font-bold text-white">
+                          Session {batch.academicYear} → {batch.promotedToYear || (batch.academicYear + 1)} • {batch.totalStudents} student(s)
+                        </div>
+                        <div className="text-[10px] text-slate-400 font-mono">
+                          Classes: {(batch.sourceClasses || []).join(', ')} • Promoted {batch.promotedCount} / Retained {batch.retainedCount} / Graduated {batch.graduatedCount}
+                          {batch.totalArrearsCarried > 0 ? ` • Arrears ₹${batch.totalArrearsCarried}` : ''}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={rollingBackBatchId === batch.promotionBatchId}
+                        onClick={() => handleRollbackBatch(batch.promotionBatchId)}
+                        className="px-3 py-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 text-rose-300 text-[11px] font-bold flex items-center gap-1.5 shrink-0 disabled:opacity-50"
+                      >
+                        <RotateCcw size={12} />
+                        <span>{rollingBackBatchId === batch.promotionBatchId ? 'Rolling back...' : 'Rollback'}</span>
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         </div>
 

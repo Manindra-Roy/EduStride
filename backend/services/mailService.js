@@ -2,6 +2,15 @@ import nodemailer from 'nodemailer';
 
 let pooledTransporter = null;
 
+/**
+ * Resolve a consistent verified sender address for all outgoing mail relays.
+ */
+export const buildMailFrom = (displayName = 'EduStride Admin') => {
+  const email = (process.env.MAIL_FROM_EMAIL || process.env.BREVO_SENDER || 'noreply@edustride.in').trim();
+  const safeName = String(displayName || 'EduStride Admin').replace(/"/g, '').trim() || 'EduStride Admin';
+  return `"${safeName}" <${email}>`;
+};
+
 const getSmtpTransporter = () => {
   if (!pooledTransporter) {
     pooledTransporter = nodemailer.createTransport({
@@ -39,7 +48,7 @@ export const sendEmail = async ({ from, to, subject, text, html }) => {
 
   const rawFrom = typeof from === 'string' && from.trim()
     ? from.trim()
-    : `"EduStride Admin" <${process.env.BREVO_SENDER || 'admin@edustride.com'}>`;
+    : buildMailFrom('EduStride Admin');
 
   // If a verified BREVO_SENDER is configured, rewrite the sender email to match the verified domain.
   // This avoids Brevo SMTP/API rejecting the mail due to unverified sender domains.

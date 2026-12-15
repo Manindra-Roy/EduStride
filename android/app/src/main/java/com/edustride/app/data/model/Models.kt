@@ -37,11 +37,28 @@ data class ApiMessageResponse(
     val message: String? = null
 )
 
+data class BillingMetaDto(
+    @SerializedName("campus_billing_mode") val campusBillingMode: String = "prepaid",
+    @SerializedName("student_billing_mode") val studentBillingMode: String = "inherit",
+    @SerializedName("effective_billing_mode") val effectiveBillingMode: String = "prepaid",
+    @SerializedName("active_billing_month") val activeBillingMonth: String? = null,
+    @SerializedName("active_billing_year") val activeBillingYear: Int? = null,
+    @SerializedName("fee_status") val feeStatus: String? = null
+)
+
+data class BillingModeResponse(
+    val success: Boolean = false,
+    @SerializedName("billing_mode") val billingMode: String = "prepaid",
+    val message: String? = null
+)
+
 data class ApiDataResponse<T>(
     val success: Boolean = false,
     val message: String? = null,
     val count: Int? = null,
     val pages: Int? = null,
+    @SerializedName("campus_billing_mode") val campusBillingMode: String? = null,
+    @SerializedName("billing_meta") val billingMeta: BillingMetaDto? = null,
     val data: T? = null
 )
 
@@ -146,7 +163,11 @@ data class AcademicHistoryDto(
     @SerializedName("tuition_test_scores") val tuitionTestScores: List<TestScoreDto> = emptyList(),
     @SerializedName("fee_ledger") val feeLedger: List<MonthlyFeeDto> = emptyList(),
     @SerializedName("promoted_at") val promotedAt: String? = null,
-    @SerializedName("promotion_status") val promotionStatus: String = "Promoted"
+    @SerializedName("promotion_status") val promotionStatus: String = "Promoted",
+    @SerializedName("promotion_batch_id") val promotionBatchId: String? = null,
+    @SerializedName("target_class_level") val targetClassLevel: String? = null,
+    @SerializedName("promoted_to_year") val promotedToYear: Int? = null,
+    @SerializedName("arrears_carried_forward") val arrearsCarriedForward: Double = 0.0
 )
 
 data class StudentDto(
@@ -162,6 +183,12 @@ data class StudentDto(
     val status: String = "Active",
     @SerializedName("monthly_fee") val monthlyFee: Double = 0.0,
     @SerializedName("is_free_tier") val isFreeTier: Boolean = false,
+    @SerializedName("fee_billing_mode") val feeBillingMode: String = "inherit",
+    @SerializedName("effective_billing_mode") val effectiveBillingMode: String? = null,
+    @SerializedName("active_billing_month") val activeBillingMonth: String? = null,
+    @SerializedName("current_session_start") val currentSessionStart: String? = null,
+    @SerializedName("graduation_year") val graduationYear: Int? = null,
+    @SerializedName("arrears_balance") val arrearsBalance: Double = 0.0,
     @SerializedName("attendance_history") val attendanceHistory: List<AttendanceMonthDto> = emptyList(),
     @SerializedName("test_scores") val testScores: List<TestScoreDto> = emptyList(),
     @SerializedName("tuition_test_scores") val tuitionTestScores: List<TestScoreDto> = emptyList(),
@@ -225,16 +252,77 @@ data class BulkAttendanceResponse(
 data class PromoteResultItemDto(
     @SerializedName("_id") val id: String = "",
     val name: String = "",
-    val oldClass: String = "",
-    val newClass: String = "",
-    val status: String = ""
+    @SerializedName("oldClass") val oldClass: String = "",
+    @SerializedName("newClass") val newClass: String = "",
+    val status: String = "",
+    @SerializedName("promotionStatus") val promotionStatus: String = "",
+    @SerializedName("arrearsCarriedForward") val arrearsCarriedForward: Double = 0.0
+)
+
+data class PromoteSummaryDto(
+    @SerializedName("eligibleCount") val eligibleCount: Int = 0,
+    @SerializedName("skippedCount") val skippedCount: Int = 0,
+    @SerializedName("promotedCount") val promotedCount: Int = 0,
+    @SerializedName("retainedCount") val retainedCount: Int = 0,
+    @SerializedName("graduatedCount") val graduatedCount: Int = 0,
+    @SerializedName("defaultersCount") val defaultersCount: Int = 0,
+    @SerializedName("totalOutgoingDues") val totalOutgoingDues: Double = 0.0,
+    @SerializedName("totalArrearsToCarry") val totalArrearsToCarry: Double = 0.0,
+    @SerializedName("biometricSlotsToFree") val biometricSlotsToFree: Int = 0,
+    @SerializedName("specialBatchRemovals") val specialBatchRemovals: Int = 0
+)
+
+data class PromotePreviewStudentDto(
+    @SerializedName("_id") val id: String = "",
+    val name: String = "",
+    @SerializedName("roll_number") val rollNumber: String = "",
+    @SerializedName("oldClass") val oldClass: String = "",
+    @SerializedName("newClass") val newClass: String = "",
+    @SerializedName("promotionStatus") val promotionStatus: String = "Promoted",
+    @SerializedName("examAvgPct") val examAvgPct: Double = 0.0,
+    @SerializedName("attendancePct") val attendancePct: Double = 0.0,
+    @SerializedName("outgoingArrears") val outgoingArrears: Double = 0.0,
+    @SerializedName("carriedArrears") val carriedArrears: Double = 0.0,
+    @SerializedName("currentMonthlyFee") val currentMonthlyFee: Double = 0.0,
+    @SerializedName("newMonthlyFee") val newMonthlyFee: Double = 0.0,
+    @SerializedName("isFreeTier") val isFreeTier: Boolean = false,
+    @SerializedName("biometricSlotsCount") val biometricSlotsCount: Int = 0,
+    @SerializedName("specialBatchCount") val specialBatchCount: Int = 0
+)
+
+data class PromotePreviewDataDto(
+    val summary: PromoteSummaryDto = PromoteSummaryDto(),
+    val students: List<PromotePreviewStudentDto> = emptyList()
 )
 
 data class PromoteResponse(
     val success: Boolean = false,
+    @SerializedName("promotionBatchId") val promotionBatchId: String? = null,
     val message: String? = null,
-    val skippedCount: Int = 0,
+    @SerializedName("skippedCount") val skippedCount: Int = 0,
+    val summary: PromoteSummaryDto? = null,
     val data: List<PromoteResultItemDto> = emptyList()
+)
+
+data class PromoteBatchHistoryItemDto(
+    @SerializedName("promotionBatchId") val promotionBatchId: String = "",
+    @SerializedName("promotedAt") val promotedAt: String? = null,
+    @SerializedName("academicYear") val academicYear: Int = 0,
+    @SerializedName("promotedToYear") val promotedToYear: Int = 0,
+    @SerializedName("totalStudents") val totalStudents: Int = 0,
+    @SerializedName("promotedCount") val promotedCount: Int = 0,
+    @SerializedName("retainedCount") val retainedCount: Int = 0,
+    @SerializedName("graduatedCount") val graduatedCount: Int = 0,
+    @SerializedName("totalArrearsCarried") val totalArrearsCarried: Double = 0.0,
+    @SerializedName("sourceClasses") val sourceClasses: List<String> = emptyList(),
+    @SerializedName("targetClasses") val targetClasses: List<String> = emptyList()
+)
+
+data class PromoteRollbackResponse(
+    val success: Boolean = false,
+    @SerializedName("restoredCount") val restoredCount: Int = 0,
+    @SerializedName("biometricNotice") val biometricNotice: String? = null,
+    val message: String? = null
 )
 
 // ==========================================
@@ -263,7 +351,13 @@ data class FeeLedgerDto(
     @SerializedName("_id") val id: String = "",
     @SerializedName("student_id") val studentRef: JsonElement? = null,
     val year: Int = 2026,
-    val months: List<MonthlyFeeDto> = emptyList()
+    val months: List<MonthlyFeeDto> = emptyList(),
+    @SerializedName("arrears_balance") val arrearsBalance: Double = 0.0,
+    @SerializedName("arrears_paid") val arrearsPaid: Double = 0.0,
+    @SerializedName("arrears_status") val arrearsStatus: String = "None",
+    @SerializedName("arrears_receipt_id") val arrearsReceiptId: String? = null,
+    @SerializedName("arrears_payment_date") val arrearsPaymentDate: String? = null,
+    @SerializedName("arrears_transaction_method") val arrearsTransactionMethod: String? = null
 ) {
     fun studentId(): String = studentRef.asIdString()
     fun studentObj(): StudentDto? = studentRef.asObjectOrNull()
@@ -272,13 +366,21 @@ data class FeeLedgerDto(
 data class FeeBreakdownDto(
     @SerializedName("paid_months") val paidMonths: Int = 0,
     @SerializedName("unpaid_months") val unpaidMonths: Int = 0,
-    @SerializedName("partial_months") val partialMonths: Int = 0
+    @SerializedName("partial_months") val partialMonths: Int = 0,
+    @SerializedName("not_due_months") val notDueMonths: Int = 0,
+    @SerializedName("arrears_due") val arrearsDue: Double = 0.0
 )
 
 data class FeeStatsDto(
     val totalExpectedRevenue: Double = 0.0,
     val actualCollectedRevenue: Double = 0.0,
     val outstandingBalance: Double = 0.0,
+    @SerializedName("totalArrearsDue") val totalArrearsDue: Double = 0.0,
+    @SerializedName("campusBillingMode") val campusBillingMode: String = "prepaid",
+    @SerializedName("prepaidStudentsCount") val prepaidStudentsCount: Int = 0,
+    @SerializedName("postpaidStudentsCount") val postpaidStudentsCount: Int = 0,
+    @SerializedName("dueNowCount") val dueNowCount: Int = 0,
+    @SerializedName("notDueYetCount") val notDueYetCount: Int = 0,
     val breakdown: FeeBreakdownDto = FeeBreakdownDto()
 )
 

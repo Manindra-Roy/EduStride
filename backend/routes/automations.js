@@ -1,10 +1,13 @@
 import express from 'express';
+import crypto from 'crypto';
 import os from 'os';
 import mongoose from 'mongoose';
-import { sendEmail, verifyMailConfig } from '../services/mailService.js';
+import { sendEmail, verifyMailConfig, buildMailFrom } from '../services/mailService.js';
 import { getISTParts } from '../services/attendanceSync.js';
+import { runScheduledCatchUp } from '../services/cron.js';
 import { escapeHtml } from '../utils/html.js';
 import { protect, authorize } from '../middleware/auth.js';
+import { getCampusBillingMode, evaluateStudentCurrentFeeStatus } from '../services/billingService.js';
 import Student from '../models/Student.js';
 import User from '../models/User.js';
 import FeeLedger from '../models/FeeLedger.js';
@@ -104,36 +107,41 @@ router.get('/status', protect, authorize('SuperAdmin'), async (req, res, next) =
 router.post('/trigger-fee-nag', protect, authorize('SuperAdmin'), async (req, res, next) => {
   try {
     const ist = getISTParts();
-    const currentMonthName = MONTH_NAMES[Number(ist.dateStr.slice(5, 7)) - 1];
+    const [campusBillingMode, activeStudents] = await Promise.all([
+      getCampusBillingMode(),
+      Student.find({ status: 'Active', is_free_tier: { $ne: true } }).lean()
+    ]);
 
-    // Query active rolling ledgers without brittle `year: currentYear` so Jan–Mar reminders always match
-    const unpaidLedgers = await FeeLedger.find({
-      months: {
-        $elemMatch: {
-          month_name: currentMonthName,
-          status: { $in: ['Unpaid', 'Partial/Pending'] }
-        }
+    const activeIds = activeStudents.map(s => s._id);
+    const [ledgers, userEmails] = await Promise.all([
+      activeIds.length > 0 ? FeeLedger.find({ student_id: { $in: activeIds } }).lean() : [],
+      batchFetchUserEmails(activeIds)
+    ]);
+    const ledgerByStudentId = new Map(ledgers.map(l => [String(l.student_id), l]));
+
+    const dueItems = [];
+    for (const student of activeStudents) {
+      const ledger = ledgerByStudentId.get(String(student._id)) || null;
+      if (!ledger) continue;
+      const feeEval = evaluateStudentCurrentFeeStatus(student, ledger, campusBillingMode, ist);
+      if (feeEval.isBillableNow && ['Unpaid', 'Partial/Pending'].includes(feeEval.feeStatus)) {
+        dueItems.push({ student, feeEval });
       }
-    }).populate('student_id').lean();
-
-    const eligibleStudents = unpaidLedgers
-      .map(l => l.student_id)
-      .filter(s => s && s.status === 'Active' && !s.is_free_tier);
-    const userEmails = await batchFetchUserEmails(eligibleStudents.map(s => s._id));
+    }
 
     let sentCount = 0;
-    const activeLedgers = unpaidLedgers.filter(l => l.student_id && l.student_id.status === 'Active' && !l.student_id.is_free_tier);
-    await runWithConcurrency(activeLedgers, 5, async (ledger) => {
-      const student = ledger.student_id;
+    await runWithConcurrency(dueItems, 5, async ({ student, feeEval }) => {
       const parentEmail = resolveRecipientEmail(student, userEmails);
       if (!parentEmail) {
         console.warn(`[Fee Nagging] Skipping ${student.name}: no registered email.`);
         return;
       }
 
-      const monthRecord = ledger.months.find(m => m.month_name === currentMonthName);
-      const isPartial = monthRecord?.status === 'Partial/Pending';
+      const billingMonthName = feeEval.activeBillingMonth;
+      const monthRecord = feeEval.monthRecord;
+      const isPartial = feeEval.feeStatus === 'Partial/Pending';
       const statusLabel = isPartial ? 'PARTIALLY PAID / PENDING' : 'UNPAID';
+      const billingTypeNote = feeEval.effectiveBillingMode === 'postpaid' ? 'Postpaid (completed month)' : 'Prepaid';
       const monthlyFee = Number(student.monthly_fee) || 0;
       const paidSoFar = Number(monthRecord?.amount_paid) || 0;
       const balanceDue = Math.max(0, monthlyFee - paidSoFar);
@@ -142,10 +150,10 @@ router.post('/trigger-fee-nag', protect, authorize('SuperAdmin'), async (req, re
         : `tuition fee of ₹${monthlyFee}`;
 
       const mailOptions = {
-        from: '"EduStride Admin" <noreply@edustride.in>',
+        from: buildMailFrom('EduStride Admin'),
         to: parentEmail,
-        subject: `Urgent: Tuition Fee Outstanding for ${student.name} - ${currentMonthName}`,
-        text: `Dear ${student.parent_name},\n\nThis is a friendly reminder that the ${amountClause} for ${student.name} (Class ${student.class_level}, Roll No ${student.roll_number}) for the month of ${currentMonthName} is currently ${statusLabel}. Please clear the outstanding balance via the student portal at edustride.in at your earliest convenience.\n\nBest regards,\nEduStride Administration`
+        subject: `Urgent: Tuition Fee Outstanding for ${student.name} - ${billingMonthName}`,
+        text: `Dear ${student.parent_name},\n\nThis is a friendly reminder (${billingTypeNote}) that the ${amountClause} for ${student.name} (Class ${student.class_level}, Roll No ${student.roll_number}) for the month of ${billingMonthName} is currently ${statusLabel}. Please clear the outstanding balance via the student portal at edustride.in at your earliest convenience.\n\nBest regards,\nEduStride Administration`
       };
 
       try {
@@ -195,7 +203,7 @@ router.post('/trigger-attendance-alert', protect, authorize('SuperAdmin'), async
       }
 
       const mailOptions = {
-        from: '"EduStride Academic Office" <noreply@edustride.in>',
+        from: buildMailFrom('EduStride Academic Office'),
         to: parentEmail,
         subject: `Alert: Low Attendance Notice - ${student.name}`,
         text: `Dear ${student.parent_name},\n\nWe are writing to inform you that your ward, ${student.name} (Class ${student.class_level}, Roll No ${student.roll_number}), has a running attendance rate of ${rate.toFixed(1)}% for this month. This is below the required 75% threshold.\n\nPlease ensure they attend regular sessions. You can monitor daily attendance details on the student portal at edustride.in. Feel free to contact the class teacher if you have any queries.\n\nBest regards,\nEduStride Academic Office`
@@ -331,7 +339,7 @@ router.post('/trigger-progress-report', protect, authorize('SuperAdmin'), async 
       let emailSent = false;
       if (parentEmail) {
         const mailOptions = {
-          from: '"EduStride Academic Office" <academic@edustride.com>',
+          from: buildMailFrom('EduStride Academic Office'),
           to: parentEmail,
           subject: `Monthly Progress Report: ${student.name} - ${currentMonthName} ${currentYear}`,
           html: `
@@ -439,8 +447,16 @@ router.post('/send-custom-email', protect, authorize('SuperAdmin'), async (req, 
 
     let recipients = [];
     let cleanClassLevel = '';
+    const isAllCampus = target === 'all' || (target === 'class' && typeof class_level === 'string' && class_level.trim().toUpperCase() === 'ALL');
 
-    if (target === 'class') {
+    if (isAllCampus) {
+      cleanClassLevel = 'ALL';
+      recipients = await Student.find({ status: 'Active', class_level: { $ne: 'GRADUATED' } });
+      if (recipients.length === 0) {
+        res.status(404);
+        throw new Error('No active students found across campus');
+      }
+    } else if (target === 'class') {
       if (typeof class_level !== 'string' || !class_level.trim()) {
         res.status(400);
         throw new Error('Please specify a valid class_level');
@@ -465,7 +481,7 @@ router.post('/send-custom-email', protect, authorize('SuperAdmin'), async (req, 
       recipients = [student];
     } else {
       res.status(400);
-      throw new Error('Invalid send target. Must be class or student');
+      throw new Error('Invalid send target. Must be all, class, or student');
     }
 
     const userEmails = await batchFetchUserEmails(recipients.map(s => s._id));
@@ -474,11 +490,11 @@ router.post('/send-custom-email', protect, authorize('SuperAdmin'), async (req, 
     let sentCount = 0;
     const sentList = [];
 
-    for (const student of recipients) {
+    await runWithConcurrency(recipients, 5, async (student) => {
       const parentEmail = resolveRecipientEmail(student, userEmails);
       if (!parentEmail) {
         console.warn(`[Custom Email] Skipping ${student.name}: no registered email.`);
-        continue;
+        return;
       }
 
       const safeParentName = escapeHtml(student.parent_name);
@@ -486,7 +502,7 @@ router.post('/send-custom-email', protect, authorize('SuperAdmin'), async (req, 
 
       try {
         await sendEmail({
-          from: '"EduStride Admin" <admin@edustride.com>',
+          from: buildMailFrom('EduStride Admin'),
           to: parentEmail,
           subject: subject.trim(),
           text: `Dear ${student.parent_name},\n\n${body}\n\nBest regards,\nEduStride Administration`,
@@ -522,7 +538,7 @@ router.post('/send-custom-email', protect, authorize('SuperAdmin'), async (req, 
       } catch (mailErr) {
         console.error(`[Custom Email] Failed sending email to ${parentEmail} for ${student.name}:`, mailErr.message);
       }
-    }
+    });
 
     // Emit real-time notification socket event
     const io = getIO();
@@ -530,11 +546,13 @@ router.post('/send-custom-email', protect, authorize('SuperAdmin'), async (req, 
       const noticePayload = {
         subject: subject.trim(),
         body,
-        target,
-        class_level: target === 'class' ? cleanClassLevel : 'Personal',
+        target: isAllCampus ? 'all' : target,
+        class_level: isAllCampus ? 'ALL' : (target === 'class' ? cleanClassLevel : 'Personal'),
         timestamp: new Date()
       };
-      if (target === 'class' && cleanClassLevel) {
+      if (isAllCampus) {
+        io.to('ALL').emit('new_notice', noticePayload);
+      } else if (target === 'class' && cleanClassLevel) {
         io.to(cleanClassLevel).emit('new_notice', noticePayload);
       } else if (target === 'student' && recipients[0]) {
         io.to(`USER_${recipients[0]._id}`).emit('new_notice', noticePayload);
@@ -546,6 +564,37 @@ router.post('/send-custom-email', protect, authorize('SuperAdmin'), async (req, 
       message: `Custom email sent successfully to ${sentCount} recipient(s).`,
       data: sentList
     });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// @desc    External/Render Cron webhook trigger (idempotent via acquireCronLease)
+// @route   POST /api/automations/cron-tick
+// @access  CRON_SECRET header
+router.post('/cron-tick', async (req, res, next) => {
+  try {
+    const configuredSecret = process.env.CRON_SECRET?.trim();
+    if (!configuredSecret) {
+      return res.status(503).json({
+        success: false,
+        message: 'CRON_SECRET is not configured on this server'
+      });
+    }
+
+    const authHeader = typeof req.headers.authorization === 'string' && req.headers.authorization.startsWith('Bearer ')
+      ? req.headers.authorization.slice(7).trim()
+      : '';
+    const provided = String(req.headers['x-cron-secret'] || authHeader || '').trim();
+
+    const bufA = Buffer.from(provided, 'utf8');
+    const bufB = Buffer.from(configuredSecret, 'utf8');
+    if (bufA.length !== bufB.length || bufB.length === 0 || !crypto.timingSafeEqual(bufA, bufB)) {
+      return res.status(401).json({ success: false, message: 'Invalid cron secret' });
+    }
+
+    const data = await runScheduledCatchUp();
+    res.json({ success: true, data });
   } catch (error) {
     next(error);
   }

@@ -100,7 +100,7 @@ private fun StaffDashboardView(
     LaunchedEffect(user.id) { loadData() }
     LaunchedEffect(Unit) {
         app.socketManager.events.collect { ev ->
-            if (ev is RealtimeEvent.AttendanceUpdated) loadData()
+            if (ev is RealtimeEvent.AttendanceUpdated || ev is RealtimeEvent.SessionPromoted) loadData()
         }
     }
 

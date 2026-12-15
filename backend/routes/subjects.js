@@ -12,8 +12,8 @@ const router = express.Router();
 
 // @desc    Get subjects (optionally filtered by class_level)
 // @route   GET /api/subjects
-// @access  Public (so filters can read them)
-router.get('/', async (req, res, next) => {
+// @access  Private
+router.get('/', protect, async (req, res, next) => {
   try {
     const { class_level } = req.query;
 

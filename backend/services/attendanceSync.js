@@ -3,6 +3,7 @@ import Student from '../models/Student.js';
 import Attendance from '../models/Attendance.js';
 import Timetable from '../models/Timetable.js';
 import { getIO } from '../config/socket.js';
+import { isSheetInCurrentSession } from './promotionService.js';
 
 const DAYS_OF_WEEK_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
@@ -158,6 +159,47 @@ export const parseSlotStartMinutes = (timeStr) => {
 const rollRecalcActive = new Map(); // class_level -> Promise
 const rollRecalcDirty = new Set();  // class_level needing one more pass after active finishes
 
+/**
+ * Compute consistent 80/20 merit progress metrics for a student.
+ * Students with zero exams receive only the 20% attendance contribution so they
+ * cannot outrank exam-taking students solely by having 100% attendance.
+ */
+export const computeStudentProgressMetrics = (student) => {
+  let totalMarksObtained = 0;
+  let totalMarksPossible = 0;
+
+  if (Array.isArray(student?.test_scores) && student.test_scores.length > 0) {
+    student.test_scores.forEach(score => {
+      totalMarksObtained += Number(score.marks_obtained) || 0;
+      totalMarksPossible += Number(score.total_marks) || 0;
+    });
+  }
+
+  const testScorePercentage = totalMarksPossible > 0
+    ? (totalMarksObtained / totalMarksPossible) * 100
+    : 0;
+
+  let totalClasses = 0;
+  let totalAttended = 0;
+  if (Array.isArray(student?.attendance_history) && student.attendance_history.length > 0) {
+    student.attendance_history.forEach(att => {
+      totalClasses += Number(att.total_classes) || 0;
+      totalAttended += Number(att.attended) || 0;
+    });
+  }
+  const attendancePercentage = totalClasses > 0
+    ? (totalAttended / totalClasses) * 100
+    : 0;
+
+  const progressScore = (testScorePercentage * 0.8) + (attendancePercentage * 0.2);
+
+  return {
+    progressScore,
+    testScorePercentage,
+    attendancePercentage
+  };
+};
+
 const runRecalculateRollNumbers = async (class_level) => {
   const students = await Student.find({ class_level })
     .select('_id roll_number status test_scores attendance_history joining_date name')
@@ -165,38 +207,7 @@ const runRecalculateRollNumbers = async (class_level) => {
   if (students.length === 0) return;
 
   const studentsWithProgress = students.map(student => {
-    let totalMarksObtained = 0;
-    let totalMarksPossible = 0;
-
-    if (student.test_scores && student.test_scores.length > 0) {
-      student.test_scores.forEach(score => {
-        totalMarksObtained += score.marks_obtained;
-        totalMarksPossible += score.total_marks;
-      });
-    }
-
-    const testScorePercentage = totalMarksPossible > 0
-      ? (totalMarksObtained / totalMarksPossible) * 100
-      : 0;
-
-    let totalClasses = 0;
-    let totalAttended = 0;
-    if (student.attendance_history && student.attendance_history.length > 0) {
-      student.attendance_history.forEach(att => {
-        totalClasses += att.total_classes;
-        totalAttended += att.attended;
-      });
-    }
-    const attendancePercentage = totalClasses > 0
-      ? (totalAttended / totalClasses) * 100
-      : 0;
-
-    let progressScore = 0;
-    if (totalMarksPossible > 0) {
-      progressScore = (testScorePercentage * 0.8) + (attendancePercentage * 0.2);
-    } else if (totalClasses > 0) {
-      progressScore = attendancePercentage;
-    }
+    const { progressScore, testScorePercentage, attendancePercentage } = computeStudentProgressMetrics(student);
 
     return {
       _id: student._id,
@@ -331,7 +342,7 @@ const runRecalculateMonthlyAttendance = async (class_level, trackingMonth) => {
 
   const [studentsInClass, monthlySheets] = await Promise.all([
     Student.find({ class_level, status: 'Active' })
-      .select('_id attendance_history.month')
+      .select('_id attendance_history.month current_session_start')
       .lean(),
     Attendance.find({
       class_level,
@@ -340,11 +351,18 @@ const runRecalculateMonthlyAttendance = async (class_level, trackingMonth) => {
         $lt: endOfMonth
       }
     })
-      .select('records.student records.status')
+      .select('date records.student records.status')
       .lean()
   ]);
 
   if (studentsInClass.length === 0) return;
+
+  const sessionStartByStudent = new Map();
+  for (const s of studentsInClass) {
+    if (s.current_session_start) {
+      sessionStartByStudent.set(s._id.toString(), s.current_session_start);
+    }
+  }
 
   // Tally monthly attendance counts in O(sheets * records) with a Map instead of nested .find()
   const countsByStudent = new Map();
@@ -353,6 +371,10 @@ const runRecalculateMonthlyAttendance = async (class_level, trackingMonth) => {
     for (const rec of sheet.records) {
       if (!rec.student) continue;
       const sid = rec.student.toString();
+      const sessionStart = sessionStartByStudent.get(sid);
+      if (sessionStart && !isSheetInCurrentSession(sheet.date, sessionStart)) {
+        continue;
+      }
       let entry = countsByStudent.get(sid);
       if (!entry) {
         entry = { total_classes: 0, attended: 0 };
