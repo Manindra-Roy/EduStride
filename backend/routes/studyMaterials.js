@@ -47,7 +47,7 @@ const storage = multer.diskStorage({
 const fileFilter = (req, file, cb) => {
   const allowedExtensions = ['.pdf', '.doc', '.docx', '.txt', '.png', '.jpg', '.jpeg'];
   const ext = path.extname(file.originalname).toLowerCase();
-  const mime = (file.mimetype || '').toLowerCase();
+  const mime = (file.mimetype || '').split(';')[0].trim().toLowerCase();
   if (allowedExtensions.includes(ext) && ALLOWED_MATERIAL_MIMES.has(mime)) {
     cb(null, true);
   } else {

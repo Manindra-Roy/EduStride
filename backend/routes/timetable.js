@@ -2,6 +2,9 @@ import express from 'express';
 import Timetable from '../models/Timetable.js';
 import { protect, authorize } from '../middleware/auth.js';
 import { invalidateTimetableCache } from '../services/attendanceSync.js';
+import { createLogger } from '../utils/logger.js';
+
+const seedLog = createLogger('SEED');
 
 const router = express.Router();
 
@@ -48,7 +51,7 @@ const getOrCreateTimetable = async () => {
         const recheck = await Timetable.findOne();
         if (recheck) return recheck;
         const created = await Timetable.create({ data: defaultTimetable });
-        console.log('[Seeder] Default Weekly Timetable seeded.');
+        seedLog.info('Default weekly timetable seeded');
         return created;
       } finally {
         timetableInitPromise = null;
@@ -78,7 +81,7 @@ router.get('/', protect, async (req, res, next) => {
       timetable.markModified('data');
       await timetable.save();
       invalidateTimetableCache();
-      console.log('[Migration] Timetable successfully upgraded to 7-day schedule.');
+      seedLog.info('Timetable upgraded to 7-day schedule');
     }
     res.json({ success: true, data: timetable.data });
   } catch (error) {

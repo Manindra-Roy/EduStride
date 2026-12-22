@@ -313,16 +313,25 @@ struct OfflineQueueDiskHeader {
 };
 
 void saveOfflineQueueToFlashLocked() {
-  if (!littleFsReady) return;
-  File f = LittleFS.open(OFFLINE_QUEUE_FILE, FILE_WRITE);
+  if (!littleFsReady || otaInProgress) return;
+  const char* tmpPath = "/offline_q.tmp";
+  File f = LittleFS.open(tmpPath, FILE_WRITE);
   if (!f) return;
   OfflineQueueDiskHeader hdr = { OFFLINE_QUEUE_MAGIC, (uint16_t)offlineQueueCount, 0 };
-  f.write((const uint8_t*)&hdr, sizeof(hdr));
-  for (int i = 0; i < offlineQueueCount; i++) {
+  bool ok = (f.write((const uint8_t*)&hdr, sizeof(hdr)) == sizeof(hdr));
+  for (int i = 0; ok && i < offlineQueueCount; i++) {
     int idx = (offlineQueueHead + i) % OFFLINE_QUEUE_CAPACITY;
-    f.write((const uint8_t*)&offlineQueue[idx], sizeof(OfflineScanItem));
+    ok = (f.write((const uint8_t*)&offlineQueue[idx], sizeof(OfflineScanItem)) == sizeof(OfflineScanItem));
   }
+  f.flush();
   f.close();
+  if (ok) {
+    LittleFS.remove(OFFLINE_QUEUE_FILE);
+    LittleFS.rename(tmpPath, OFFLINE_QUEUE_FILE);
+  } else {
+    LittleFS.remove(tmpPath);
+    Serial.println("[OFFLINE] Atomic LittleFS write failed; keeping previous queue file intact.");
+  }
 }
 
 void loadOfflineQueueFromFlash() {
@@ -339,6 +348,11 @@ void loadOfflineQueueFromFlash() {
       OfflineScanItem item;
       if (f.read((uint8_t*)&item, sizeof(item)) == sizeof(item)) {
         item.scanId[sizeof(item.scanId) - 1] = '\0';
+        // Reset boot-relative millis() across reboots so age calculation never fabricates timestamps
+        item.capturedMillis = 0;
+        if (item.seq >= nextScanSeq) {
+          nextScanSeq = item.seq + 1;
+        }
         offlineQueue[offlineQueueCount++] = item;
       }
     }
@@ -1029,6 +1043,38 @@ String normalizeBaseUrl(const char* rawUrl) {
   return baseUrl;
 }
 
+// Bounded Print adapter for HTTPClient::writeToStream() so chunked Transfer-Encoding is decoded natively
+class BoundedStringPrint : public Print {
+public:
+  String& target;
+  size_t maxBytes;
+  size_t written = 0;
+  bool overflowed = false;
+
+  BoundedStringPrint(String& out, size_t limit) : target(out), maxBytes(limit) {}
+
+  size_t write(uint8_t b) override {
+    if (written + 1 > maxBytes) {
+      overflowed = true;
+      return 0;
+    }
+    target += (char)b;
+    written++;
+    return 1;
+  }
+
+  size_t write(const uint8_t* buf, size_t size) override {
+    if (!buf || size == 0) return 0;
+    if (written + size > maxBytes) {
+      overflowed = true;
+      return 0;
+    }
+    target.concat((const char*)buf, (unsigned int)size);
+    written += size;
+    return size;
+  }
+};
+
 // MUST be called while holding netMutex!
 int executeSingleServerRequest(
   const String& baseUrl,
@@ -1101,46 +1147,38 @@ int executeSingleServerRequest(
       if (httpCode > 0) {
         const size_t MAX_HTTP_BODY_BYTES = 16384;
         int contentLen = http.getSize();
+        bool mustResetClient = false;
         if (contentLen > (int)MAX_HTTP_BODY_BYTES) {
           Serial.printf("[HTTP] Response too large (%d bytes) — aborting to protect heap!\n", contentLen);
           responseOut = "";
           httpCode = -4;
+          mustResetClient = true;
         } else {
-          // Bounded stream read enforces 16 KB cap even for chunked Transfer-Encoding (contentLen == -1)
+          // Use writeToStream so HTTPClient decodes Transfer-Encoding: chunked and stops cleanly at 0-chunk
           responseOut = "";
-          if (contentLen > 0) responseOut.reserve((size_t)contentLen + 1);
-          WiFiClient* stream = http.getStreamPtr();
-          uint8_t chunkBuf[512];
-          size_t totalRead = 0;
-          bool overflowed = false;
-          unsigned long readStart = millis();
-          while (http.connected() || (stream && stream->available() > 0)) {
-            size_t avail = stream ? (size_t)stream->available() : 0;
-            if (avail > 0) {
-              size_t toRead = min(avail, sizeof(chunkBuf));
-              int n = stream->readBytes(chunkBuf, toRead);
-              if (n > 0) {
-                if (totalRead + (size_t)n > MAX_HTTP_BODY_BYTES) {
-                  Serial.printf("[HTTP] Chunked response exceeded %u bytes — aborting!\n", (unsigned)MAX_HTTP_BODY_BYTES);
-                  overflowed = true;
-                  break;
-                }
-                responseOut.concat((const char*)chunkBuf, (unsigned int)n);
-                totalRead += (size_t)n;
-                if (contentLen >= 0 && (int)totalRead >= contentLen) break;
-              }
+          responseOut.reserve(contentLen > 0 ? (size_t)contentLen + 1 : 512);
+          BoundedStringPrint bounded(responseOut, MAX_HTTP_BODY_BYTES);
+          int streamRes = http.writeToStream(&bounded);
+          if (bounded.overflowed || streamRes < 0) {
+            if (bounded.overflowed) {
+              Serial.printf("[HTTP] Response exceeded %u bytes — aborting!\n", (unsigned)MAX_HTTP_BODY_BYTES);
             } else {
-              if (contentLen >= 0 && (int)totalRead >= contentLen) break;
-              if (millis() - readStart > effectiveTimeoutMs) break;
-              delay(2);
+              Serial.printf("[HTTP] Stream read failed (code=%d) — resetting socket!\n", streamRes);
             }
-          }
-          if (overflowed) {
             responseOut = "";
             httpCode = -4;
+            mustResetClient = true;
           }
         }
         http.end();
+        if (mustResetClient) {
+          if (isHttps) {
+            sharedSecureClient.stop();
+            tlsConfigured = false;
+          } else {
+            sharedPlainClient.stop();
+          }
+        }
         break;
       } else {
         time_t nowCheck = 0;
@@ -1171,6 +1209,10 @@ int performHttpRequest(const String& method, const String& path, const String& j
   if (WiFi.status() != WL_CONNECTED) return -1;
   unsigned long effectiveTimeoutMs = (timeoutOverrideMs > 0) ? timeoutOverrideMs : (unsigned long)HTTP_TIMEOUT_MS;
   if (netMutex && xSemaphoreTake(netMutex, pdMS_TO_TICKS(effectiveTimeoutMs + 4000)) != pdTRUE) return -3;
+  if (otaInProgress) {
+    if (netMutex) xSemaphoreGive(netMutex);
+    return -5;
+  }
 
   wifiBusy = true;
 
@@ -1319,6 +1361,7 @@ void flushOfflineScans() {
   if (WiFi.status() != WL_CONNECTED || otaInProgress || scanInProgress || commandInProgress) return;
 
   for (int i = 0; i < 4; i++) { // Flush up to 4 per heartbeat cycle to avoid starving heartbeats
+    if (otaInProgress || scanInProgress || commandInProgress) return;
     OfflineScanItem item;
     bool hasItem = false;
     if (stateMutex && xSemaphoreTake(stateMutex, pdMS_TO_TICKS(150)) == pdTRUE) {
@@ -1357,10 +1400,12 @@ void flushOfflineScans() {
 
     // Pop terminal outcomes & non-retryable 4xx (prevents permanent Head-of-Line blocking of the queue)
     bool isPaused403 = false;
+    bool parsed403Json = false;
     bool shouldPop = (code == 200 || code == 201 || code == 400 || code == 404 || code == 409 || code == 422);
     if (code == 403) {
       JsonDocument errDoc;
       if (!deserializeJson(errDoc, resp)) {
+        parsed403Json = true;
         const char* st = errDoc["status"] | "";
         if (strcmp(st, "PAUSED") == 0) {
           isPaused403 = true;
@@ -1368,7 +1413,9 @@ void flushOfflineScans() {
           shouldPop = true; // INACTIVE_STUDENT or other permanent 403
         }
       }
-    } else if (code >= 400 && code < 500 && code != 408 && code != 429 && !isPaused403) {
+    }
+    // Never drop scans on HTTP 401 (transient key rotation); apply retry cap to other non-retryable 4xx and non-JSON 403
+    if (!shouldPop && code >= 400 && code < 500 && code != 401 && code != 408 && code != 429 && !isPaused403 && !parsed403Json) {
       if (item.retryCount >= 3) {
         shouldPop = true;
         Serial.printf("[OFFLINE] Dropping Slot #%d id=%s after %u non-retryable 4xx failures (HTTP %d)\n",
@@ -1387,8 +1434,8 @@ void flushOfflineScans() {
       }
       Serial.printf("[OFFLINE] Flushed Slot #%d id=%s -> HTTP %d\n", item.slotId, item.scanId, code);
     } else {
-      if (code >= 400 && code < 500 && !isPaused403 && stateMutex && xSemaphoreTake(stateMutex, pdMS_TO_TICKS(150)) == pdTRUE) {
-        if (offlineQueueCount > 0 && offlineQueue[offlineQueueHead].seq == item.seq && offlineQueue[offlineQueueHead].retryCount < 255) {
+      if (code >= 400 && code < 500 && code != 401 && !isPaused403 && stateMutex && xSemaphoreTake(stateMutex, pdMS_TO_TICKS(150)) == pdTRUE) {
+        if (offlineQueueCount > 0 && offlineQueue[offlineQueueHead].seq == item.seq && offlineQueue[offlineQueueHead].retryCount < 4) {
           offlineQueue[offlineQueueHead].retryCount++;
           saveOfflineQueueToFlashLocked();
         }
@@ -2632,7 +2679,7 @@ void saveTrayConfigToNvs(const TrayConfig& cfg) {
 }
 
 void applyIncomingTrayConfigIfNeeded() {
-  if (!hasIncomingTrayCfg) return;
+  if (!hasIncomingTrayCfg || isTrayMoving()) return;
   TrayConfig nextCfg = trayCfg;
   if (stateMutex && xSemaphoreTake(stateMutex, pdMS_TO_TICKS(15)) == pdTRUE) {
     nextCfg = pendingTrayCfg;
@@ -3242,8 +3289,8 @@ void tickServoTray() {
     (st == TRAY_ST_EXTENDING || st == TRAY_ST_RETRACTING || st == TRAY_ST_HOMING);
   if (is360Sweep) {
     int targetSpd = trayCfg.speedPct;
-    int startSpd = max(28, trayCfg.speedPct / 2);
-    int approachSpd = max(28, (trayCfg.speedPct * 55) / 100);
+    int startSpd = min(targetSpd, max(28, trayCfg.speedPct / 2));
+    int approachSpd = min(targetSpd, max(28, (trayCfg.speedPct * 55) / 100));
     int desiredSpd = targetSpd;
 
     // Soft-start over first 160ms
@@ -3328,6 +3375,9 @@ void waitTrayMotionComplete(unsigned long maxWaitMs) {
     tickServoTray();
     if (otaInitialized && WiFi.status() == WL_CONNECTED) ArduinoOTA.handle();
     delay(2);
+  }
+  if (isTrayMoving()) {
+    servoEmergencyStop("waitTrayMotionComplete timeout");
   }
 }
 
@@ -3859,7 +3909,21 @@ void loop() {
       wakeDeviceFromStandby();
     }
   } else if (standbyWaitingRetract && !isTrayMoving()) {
-    enterDeviceStandbyNow();
+    // Only enter standby once tray is closed/faulted/disabled — never while anti-pinch paused it open
+    if (!trayCfg.enabled || trayState == TRAY_ST_CLOSED || trayState == TRAY_ST_FAULT) {
+      enterDeviceStandbyNow();
+    } else if (!trayPendingRetractAfterLift) {
+#if FP_USE_TOUCH_PIN
+      if (touchPinTriggered()) {
+        // Keep waiting safely for hand to clear before retrying retract
+        trayPendingRetractAfterLift = true;
+        trayFingerWaitStartMs = millis();
+      } else
+#endif
+      if (!startTrayRetract("Standby Retry", false, false, false)) {
+        enterDeviceStandbyNow();
+      }
+    }
   } else if (!deviceInStandby && !standbyWaitingRetract && !isTrayMoving() && prevSensingObserved != sensingEnabled) {
     prevSensingObserved = sensingEnabled;
     bool started = sensingEnabled
@@ -3970,7 +4034,7 @@ void loop() {
       bool autoRetractAfterEnroll = (trayState != TRAY_ST_OPEN) && !sensingEnabled;
       if (trayState != TRAY_ST_OPEN && trayCfg.enabled) {
         startTrayExtend("Remote Enrollment", false, false);
-        waitTrayMotionComplete((unsigned long)trayCfg.maxRunMs + 1000UL);
+        waitTrayMotionComplete(max((unsigned long)trayCfg.maxRunMs, (unsigned long)trayCfg.openMs) + 2000UL);
         if (trayState == TRAY_ST_FAULT) {
           char faultSnapshot[64] = "";
           if (stateMutex && xSemaphoreTake(stateMutex, pdMS_TO_TICKS(100)) == pdTRUE) {

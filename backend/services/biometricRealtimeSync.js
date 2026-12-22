@@ -2,6 +2,9 @@ import BiometricDevice from '../models/BiometricDevice.js';
 import GateEntryLog from '../models/GateEntryLog.js';
 import FingerprintTemplate from '../models/FingerprintTemplate.js';
 import { getIO } from '../config/socket.js';
+import { createLogger } from '../utils/logger.js';
+
+const syncLog = createLogger('SYNC');
 
 const ONLINE_THRESHOLD_MS = 30000;
 const VALID_TRAY_MODES = new Set(['LIMIT_360', 'TIMED_360', 'ANGLE_180']);
@@ -196,7 +199,7 @@ const startDeviceWatcher = (backoffMs = 3000) => {
           }
         }
       } catch (err) {
-        console.error('[BiometricSync] Device change handler error:', err.message);
+        syncLog.error('Device change handler error', { err });
       }
     });
 
@@ -204,10 +207,10 @@ const startDeviceWatcher = (backoffMs = 3000) => {
       deviceStream = null;
       if (stopped) return;
       if (err?.code === 40573 || /replica set/i.test(err?.message || '')) {
-        console.warn('[BiometricSync] MongoDB Change Streams unavailable (non-replica-set); skipping cross-instance device sync.');
+        syncLog.warn('Change Streams unavailable (non-replica-set); skipping device sync');
         return;
       }
-      console.warn(`[BiometricSync] Device change stream error (${err.message}); retrying in ${backoffMs}ms`);
+      syncLog.warn('Device change stream error; retrying', { error: err.message, retryMs: backoffMs });
       const timer = setTimeout(() => {
         reconnectTimers.delete(timer);
         startDeviceWatcher(Math.min(backoffMs * 2, 30000));
@@ -216,7 +219,7 @@ const startDeviceWatcher = (backoffMs = 3000) => {
       reconnectTimers.add(timer);
     });
   } catch (err) {
-    console.warn('[BiometricSync] Unable to start device change stream:', err.message);
+    syncLog.warn('Unable to start device change stream', { error: err.message });
   }
 };
 
@@ -258,7 +261,7 @@ const startGateLogWatcher = (backoffMs = 3000) => {
           io.to(`USER_${studentId}`).emit('gate_scan_event', populatedLog);
         }
       } catch (err) {
-        console.error('[BiometricSync] GateEntryLog change handler error:', err.message);
+        syncLog.error('GateEntryLog change handler error', { err });
       }
     });
 
@@ -266,10 +269,10 @@ const startGateLogWatcher = (backoffMs = 3000) => {
       logStream = null;
       if (stopped) return;
       if (err?.code === 40573 || /replica set/i.test(err?.message || '')) {
-        console.warn('[BiometricSync] MongoDB Change Streams unavailable (non-replica-set); skipping cross-instance scan sync.');
+        syncLog.warn('Change Streams unavailable (non-replica-set); skipping scan sync');
         return;
       }
-      console.warn(`[BiometricSync] GateEntryLog change stream error (${err.message}); retrying in ${backoffMs}ms`);
+      syncLog.warn('GateEntryLog change stream error; retrying', { error: err.message, retryMs: backoffMs });
       const timer = setTimeout(() => {
         reconnectTimers.delete(timer);
         startGateLogWatcher(Math.min(backoffMs * 2, 30000));
@@ -278,7 +281,7 @@ const startGateLogWatcher = (backoffMs = 3000) => {
       reconnectTimers.add(timer);
     });
   } catch (err) {
-    console.warn('[BiometricSync] Unable to start GateEntryLog change stream:', err.message);
+    syncLog.warn('Unable to start GateEntryLog change stream', { error: err.message });
   }
 };
 
@@ -292,7 +295,7 @@ export const initBiometricRealtimeSync = () => {
   stopped = false;
   startDeviceWatcher(3000);
   startGateLogWatcher(3000);
-  console.log('[BiometricSync] Cross-instance MongoDB Change Stream sync active.');
+  syncLog.info('Cross-instance MongoDB Change Stream sync active');
 };
 
 export const closeBiometricRealtimeSync = async () => {

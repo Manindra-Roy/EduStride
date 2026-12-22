@@ -1,3 +1,7 @@
+import { createLogger, sanitizeUrlPath } from '../utils/logger.js';
+
+const errLog = createLogger('ERROR');
+
 const errorHandler = (err, req, res, next) => {
   if (res.headersSent) {
     return next(err);
@@ -49,11 +53,18 @@ const errorHandler = (err, req, res, next) => {
     statusCode = errStatus;
   }
 
-  // Log for developer
+  // Log for developer with request correlation
+  const reqMeta = {
+    status: statusCode,
+    ...(req?.method ? { method: req.method } : {}),
+    ...(req?.originalUrl || req?.url ? { path: sanitizeUrlPath(req.originalUrl || req.url) } : {}),
+    ...(req?.requestId ? { reqId: req.requestId } : {}),
+    ...(req?.user?.email ? { user: `${req.user.email} (${req.user.role || 'User'})` } : {})
+  };
   if (statusCode >= 500) {
-    console.error(err);
+    errLog.error(error.message || 'Server Error', { ...reqMeta, err });
   } else {
-    console.warn(`[Client Error] ${statusCode} - ${error.message}`);
+    errLog.warn(error.message || 'Client Error', reqMeta);
   }
 
   const isProd = process.env.NODE_ENV === 'production';
@@ -65,6 +76,9 @@ const errorHandler = (err, req, res, next) => {
     success: false,
     message: safeMessage
   };
+  if (req?.requestId) {
+    responsePayload.requestId = req.requestId;
+  }
   if (process.env.NODE_ENV === 'development') {
     responsePayload.stack = err.stack;
   }

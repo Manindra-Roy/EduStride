@@ -2,11 +2,13 @@ package com.edustride.app
 
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.util.Log
 import java.nio.charset.StandardCharsets
 import java.security.KeyStore
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -25,6 +27,7 @@ object SecureTokenStore {
     private const val KEY_ALIAS = "edustride_auth_token_aes_key"
     private const val TRANSFORMATION = "AES/GCM/NoPadding"
     private const val GCM_TAG_BITS = 128
+    private val lock = Any()
 
     private fun getOrCreateKey(): SecretKey {
         val keyStore = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
@@ -45,14 +48,14 @@ object SecureTokenStore {
         return keyGen.generateKey()
     }
 
-    fun saveToken(context: Context, token: String) {
+    fun saveToken(context: Context, token: String): Boolean = synchronized(lock) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val cleanToken = token.trim()
         if (cleanToken.isEmpty()) {
             clearToken(context)
-            return
+            return true
         }
-        try {
+        return try {
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
             val iv = cipher.iv
@@ -62,16 +65,18 @@ object SecureTokenStore {
                 .putString(ENCRYPTED_TOKEN_KEY, encoded)
                 .remove(LEGACY_TOKEN_KEY)
                 .apply()
+            true
         } catch (e: Exception) {
             Log.e(TAG, "Failed to encrypt auth token via AndroidKeyStore", e)
             prefs.edit()
                 .remove(ENCRYPTED_TOKEN_KEY)
                 .remove(LEGACY_TOKEN_KEY)
                 .apply()
+            false
         }
     }
 
-    fun readToken(context: Context): String {
+    fun readToken(context: Context): String = synchronized(lock) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val encrypted = prefs.getString(ENCRYPTED_TOKEN_KEY, "").orEmpty().trim()
         if (encrypted.isNotEmpty()) {
@@ -84,8 +89,12 @@ object SecureTokenStore {
                 cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
                 String(cipher.doFinal(ciphertext), StandardCharsets.UTF_8).trim()
             } catch (e: Exception) {
-                Log.w(TAG, "Unable to decrypt stored auth token; clearing corrupt entry", e)
-                clearToken(context)
+                if (e is AEADBadTagException || e is KeyPermanentlyInvalidatedException || e is IllegalArgumentException) {
+                    Log.w(TAG, "Stored auth token permanently invalid/corrupt; clearing entry", e)
+                    clearToken(context)
+                } else {
+                    Log.w(TAG, "Transient AndroidKeyStore error while reading token; preserving stored entry", e)
+                }
                 ""
             }
         }
@@ -99,7 +108,7 @@ object SecureTokenStore {
         return ""
     }
 
-    fun clearToken(context: Context) {
+    fun clearToken(context: Context) = synchronized(lock) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .remove(ENCRYPTED_TOKEN_KEY)

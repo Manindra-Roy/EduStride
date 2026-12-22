@@ -17,10 +17,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.edustride.app.BuildConfig
 import com.edustride.app.ui.theme.LocalEduColors
 import com.edustride.app.util.AppUpdateInfo
@@ -37,17 +40,31 @@ fun AppUpdateSheet(
     errorMsg: String?,
     onStartDownload: () -> Unit,
     onInstallReadyApk: (File) -> Unit,
+    onClearError: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val c = LocalEduColors.current
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val sheetState = rememberModalBottomSheetState(
+        skipPartiallyExpanded = true,
+        confirmValueChange = { it != SheetValue.Hidden || (!updateInfo.isMandatory && !isDownloading) }
+    )
     var hasInstallPermission by remember { mutableStateOf(AppUpdateManager.canRequestPackageInstalls(context)) }
 
     // Re-check install permission when returning from system Settings
     LaunchedEffect(downloadedApk, isDownloading) {
         hasInstallPermission = AppUpdateManager.canRequestPackageInstalls(context)
+    }
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasInstallPermission = AppUpdateManager.canRequestPackageInstalls(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     ModalBottomSheet(
@@ -101,7 +118,11 @@ fun AppUpdateSheet(
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     StatusPill("Installed v${BuildConfig.VERSION_NAME}", Color(0xFFCBD5E1), Color(0x1FFFFFFF))
                     Icon(Icons.Default.ArrowForward, contentDescription = null, tint = c.accentSpec.primary400, modifier = Modifier.size(14.dp))
-                    StatusPill("Build #${updateInfo.versionCode}", c.accentSpec.primary400, c.accentSpec.primary500.copy(alpha = 0.25f))
+                    StatusPill(
+                        if (updateInfo.versionCode > 0) "Build #${updateInfo.versionCode}" else "Latest Release",
+                        c.accentSpec.primary400,
+                        c.accentSpec.primary500.copy(alpha = 0.25f)
+                    )
                 }
             }
 
@@ -130,7 +151,7 @@ fun AppUpdateSheet(
             }
 
             if (!errorMsg.isNullOrBlank()) {
-                FloatingFeedbackBanner(feedback = false to errorMsg, onDismiss = {})
+                FloatingFeedbackBanner(feedback = false to errorMsg, onDismiss = onClearError)
             }
 
             // Live Download Progress

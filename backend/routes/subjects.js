@@ -124,6 +124,33 @@ router.put('/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, res,
       subject.total_chapters = Math.floor(parsed);
     }
 
+    // Pre-check Attendance session_name collisions before saving renamed subject
+    let attendanceSheetsToRename = [];
+    const escapedOldSubject = oldName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const oldSuffixRegex = new RegExp(` - ${escapedOldSubject}$`);
+    if (newName !== oldName) {
+      attendanceSheetsToRename = await Attendance.find({
+        class_level: subject.class_level,
+        session_name: { $regex: oldSuffixRegex }
+      }).select('_id date session_name').lean();
+
+      for (const sheet of attendanceSheetsToRename) {
+        const targetSessionName = sheet.session_name.replace(oldSuffixRegex, () => ` - ${newName}`);
+        if (targetSessionName !== sheet.session_name) {
+          const collision = await Attendance.exists({
+            _id: { $ne: sheet._id },
+            class_level: subject.class_level,
+            date: sheet.date,
+            session_name: targetSessionName
+          });
+          if (collision) {
+            res.status(409);
+            throw new Error(`Cannot rename subject to "${newName}" because attendance session "${targetSessionName}" already exists.`);
+          }
+        }
+      }
+    }
+
     await subject.save();
 
     // Cascade subject rename across StudyMaterial, Student scores, and Timetable
@@ -146,18 +173,12 @@ router.put('/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, res,
       ]);
 
       // Cascade subject rename into Attendance session_name ("<time> - <subject>")
-      const escapedOldSubject = oldName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const oldSuffixRegex = new RegExp(` - ${escapedOldSubject}$`);
-      const attendanceSheets = await Attendance.find({
-        class_level: subject.class_level,
-        session_name: { $regex: oldSuffixRegex }
-      }).select('_id session_name').lean();
-      if (attendanceSheets.length > 0) {
+      if (attendanceSheetsToRename.length > 0) {
         await Attendance.bulkWrite(
-          attendanceSheets.map(sheet => ({
+          attendanceSheetsToRename.map(sheet => ({
             updateOne: {
               filter: { _id: sheet._id },
-              update: { $set: { session_name: sheet.session_name.replace(oldSuffixRegex, ` - ${newName}`) } }
+              update: { $set: { session_name: sheet.session_name.replace(oldSuffixRegex, () => ` - ${newName}`) } }
             }
           })),
           { ordered: false }

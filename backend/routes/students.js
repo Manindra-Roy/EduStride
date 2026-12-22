@@ -36,6 +36,10 @@ import {
   evaluateStudentCurrentFeeStatus,
   VALID_STUDENT_BILLING_MODES
 } from '../services/billingService.js';
+import { createLogger } from '../utils/logger.js';
+
+const syncLog = createLogger('SYNC');
+const gateLog = createLogger('GATE');
 
 const router = express.Router();
 const DAYS_OF_WEEK_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
@@ -695,7 +699,7 @@ router.get('/attendance/bulk', protect, authorize('SuperAdmin', 'Teacher'), asyn
         }
       }
     } catch (e) {
-      console.error('[Timetable Schedule Fetch Error]:', e);
+      syncLog.error('Timetable schedule fetch error', { err: e });
     }
 
     // Find all attendance sheets logged for this class and date
@@ -809,11 +813,13 @@ router.post('/attendance/bulk', protect, authorize('SuperAdmin', 'Teacher'), asy
     const partialMerge = req.body?.partial_merge === true;
     await withSheetLock(lockKey, async () => {
       // Preserve any existing biometric entry/exit remarks (and unmentioned classmates if partial_merge)
+      const escapedSession = cleanSession.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const existingSheet = await Attendance.findOne({
         class_level: cleanClassLevel,
         date: normalizedDate,
-        session_name: cleanSession
+        session_name: { $regex: new RegExp(`^${escapedSession}$`, 'i') }
       }).lean();
+      const canonicalSession = existingSheet?.session_name || cleanSession;
       const existingRemarksByStudent = new Map();
       const dedupedRecords = new Map();
       if (existingSheet && Array.isArray(existingSheet.records)) {
@@ -851,10 +857,10 @@ router.post('/attendance/bulk', protect, authorize('SuperAdmin', 'Teacher'), asy
       }
       const records = Array.from(dedupedRecords.values());
 
-      // Upsert attendance sheet for this specific session
+      // Upsert attendance sheet for this specific session using canonical casing
       await Attendance.findOneAndUpdate(
-        { class_level: cleanClassLevel, date: normalizedDate, session_name: cleanSession },
-        { $set: { class_level: cleanClassLevel, date: normalizedDate, session_name: cleanSession, records } },
+        { class_level: cleanClassLevel, date: normalizedDate, session_name: canonicalSession },
+        { $set: { class_level: cleanClassLevel, date: normalizedDate, session_name: canonicalSession, records } },
         { upsert: true, new: true }
       );
     });
@@ -1384,7 +1390,11 @@ const buildPromotionPlan = async (body = {}) => {
   // Fetch matching students across all mappings in one query
   let studentQuery;
   if (explicitStudentIds) {
-    studentQuery = { _id: { $in: explicitStudentIds } };
+    studentQuery = {
+      _id: { $in: explicitStudentIds },
+      status: 'Active',
+      class_level: { $ne: 'GRADUATED' }
+    };
   } else {
     studentQuery = {
       class_level: { $in: orderedMappings.map(m => m.sourceClass) },
@@ -1762,7 +1772,7 @@ router.post('/promote', protect, authorize('SuperAdmin'), async (req, res, next)
     if (clearGraduatedBiometrics && gradStudentsForBiometrics.length > 0) {
       for (const gs of gradStudentsForBiometrics) {
         await enqueueHardwareDeletesForStudent(gs._id, gs.name).catch(err => {
-          console.error(`[Promotion Biometric Cleanup Error] ${gs.name}:`, err.message);
+          gateLog.error('Promotion biometric cleanup failed', { student: gs.name, err });
         });
       }
     }
@@ -1853,6 +1863,14 @@ router.post('/promote/rollback', protect, authorize('SuperAdmin'), async (req, r
       throw new Error('No students found matching this promotion batch or student ID');
     }
 
+    const studentIds = students.map(s => s._id);
+    const [validClassDocs, currentLedgers] = await Promise.all([
+      ClassLevel.find().select('name').lean(),
+      FeeLedger.find({ student_id: { $in: studentIds } }).lean()
+    ]);
+    const validClassNames = new Set(validClassDocs.map(c => String(c.name || '').trim().toUpperCase()));
+    const ledgerByStudentId = new Map(currentLedgers.map(l => [String(l.student_id), l]));
+
     const rollbackPlans = [];
     const affectedClasses = new Set();
     const conflicts = [];
@@ -1873,6 +1891,13 @@ router.post('/promote/rollback', protect, authorize('SuperAdmin'), async (req, r
         continue;
       }
 
+      const currentClass = String(student.class_level || '').trim().toUpperCase();
+      const restoredClass = String(lastEntry.class_level || '').trim().toUpperCase();
+      if (restoredClass && restoredClass !== 'GRADUATED' && !validClassNames.has(restoredClass)) {
+        res.status(409);
+        throw new Error(`Cannot rollback ${student.name}: original class "${restoredClass}" no longer exists.`);
+      }
+
       const hasNewSessionScores =
         (Array.isArray(student.test_scores) && student.test_scores.length > 0) ||
         (Array.isArray(student.tuition_test_scores) && student.tuition_test_scores.length > 0);
@@ -1881,8 +1906,22 @@ router.post('/promote/rollback', protect, authorize('SuperAdmin'), async (req, r
         continue;
       }
 
-      const currentClass = String(student.class_level || '').trim().toUpperCase();
-      const restoredClass = String(lastEntry.class_level || '').trim().toUpperCase();
+      const currLedger = ledgerByStudentId.get(String(student._id));
+      const hasNewSessionPayments =
+        currLedger &&
+        Array.isArray(lastEntry.fee_ledger) &&
+        lastEntry.fee_ledger.length > 0 &&
+        (
+          (Array.isArray(currLedger.months) && currLedger.months.some(
+            m => (Number(m.amount_paid) || 0) > 0 || (Array.isArray(m.transactions) && m.transactions.length > 0)
+          )) ||
+          (Number(currLedger.arrears_paid) || 0) > (Number(lastEntry.previous_arrears_snapshot?.arrears_paid) || 0)
+        );
+      if (hasNewSessionPayments && force !== true) {
+        conflicts.push(`${student.name} already has recorded fee payments in the new session`);
+        continue;
+      }
+
       if (currentClass && currentClass !== 'GRADUATED') affectedClasses.add(currentClass);
       if (restoredClass && restoredClass !== 'GRADUATED') affectedClasses.add(restoredClass);
 

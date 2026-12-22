@@ -114,9 +114,9 @@ const Logo = ({
 
           {variant === 'icon' && (
             <>
-              <rect width="100" height="100" fill={`url(#${uid}-bg)`} />
+              <rect width="100" height="100" rx="22" fill={`url(#${uid}-bg)`} />
               {!resolvedLight && (
-                <rect width="100" height="100" fill={`url(#${uid}-aura)`} />
+                <rect width="100" height="100" rx="22" fill={`url(#${uid}-aura)`} />
               )}
             </>
           )}

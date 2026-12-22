@@ -7,8 +7,14 @@ import Subject from '../models/Subject.js';
 import StudyMaterial from '../models/StudyMaterial.js';
 import Timetable from '../models/Timetable.js';
 import ChatMessage from '../models/ChatMessage.js';
+import User from '../models/User.js';
 import { protect, authorize } from '../middleware/auth.js';
 import { invalidateTimetableCache } from '../services/attendanceSync.js';
+import { deleteFromCloud } from '../services/cloudStorage.js';
+import { disconnectUserSockets } from '../config/socket.js';
+import { createLogger } from '../utils/logger.js';
+
+const seedLog = createLogger('SEED');
 
 const router = express.Router();
 
@@ -34,7 +40,7 @@ const seedDefaultClasses = async () => {
     await ClassLevel.bulkWrite(defaults, { ordered: false }).catch(err => {
       if (err?.code !== 11000) throw err;
     });
-    console.log('[Seeder] Dynamic ClassLevels seeded: VII, VIII, IX, X');
+    seedLog.info('Dynamic ClassLevels seeded', { classes: 'VII, VIII, IX, X' });
   }
 };
 
@@ -192,13 +198,11 @@ router.put('/:name', protect, authorize('SuperAdmin'), async (req, res, next) =>
     const applyRenameCascade = async (session = null) => {
       const opts = session ? { session } : {};
       await ClassLevel.updateOne({ _id: classExists._id }, { $set: { name: cleanNewName } }, opts);
-      await Promise.all([
-        Student.updateMany({ class_level: oldName }, { $set: { class_level: cleanNewName } }, opts),
-        Attendance.updateMany({ class_level: oldName }, { $set: { class_level: cleanNewName } }, opts),
-        Subject.updateMany({ class_level: oldName }, { $set: { class_level: cleanNewName } }, opts),
-        StudyMaterial.updateMany({ class_level: oldName }, { $set: { class_level: cleanNewName } }, opts),
-        ChatMessage.updateMany({ class_level: oldClassChatRegex }, { $set: { class_level: cleanNewName } }, opts)
-      ]);
+      await Student.updateMany({ class_level: oldName }, { $set: { class_level: cleanNewName } }, opts);
+      await Attendance.updateMany({ class_level: oldName }, { $set: { class_level: cleanNewName } }, opts);
+      await Subject.updateMany({ class_level: oldName }, { $set: { class_level: cleanNewName } }, opts);
+      await StudyMaterial.updateMany({ class_level: oldName }, { $set: { class_level: cleanNewName } }, opts);
+      await ChatMessage.updateMany({ class_level: oldClassChatRegex }, { $set: { class_level: cleanNewName } }, opts);
     };
 
     let session = null;
@@ -241,6 +245,15 @@ router.put('/:name', protect, authorize('SuperAdmin'), async (req, res, next) =>
       }
     }
 
+    // Refresh cached class_level in connected students' Socket.IO sessions
+    const renamedStudents = await Student.find({ class_level: cleanNewName }).select('_id').lean();
+    if (renamedStudents.length > 0) {
+      const linkedUsers = await User.find({ studentProfile: { $in: renamedStudents.map(s => s._id) } }).select('_id').lean();
+      for (const u of linkedUsers) {
+        disconnectUserSockets(String(u._id));
+      }
+    }
+
     res.json({ success: true, message: `Class ${oldName} renamed to ${cleanNewName} successfully` });
   } catch (error) {
     next(error);
@@ -277,13 +290,35 @@ router.delete('/:name', protect, authorize('SuperAdmin'), async (req, res, next)
 
     await ClassLevel.deleteOne({ name });
 
-    // Clean up orphaned subjects, attendance sheets, chat history, and timetable slots for the deleted empty class
+    // Clean up orphaned subjects, attendance sheets, chat history (+ uploaded attachments), and timetable slots
     const escapedName = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const chatRegex = new RegExp(`^${escapedName}$`, 'i');
+    const chatAttachments = await ChatMessage.find({
+      class_level: chatRegex,
+      message_text: /"isAttachment":true/
+    }).select('message_text').lean();
+    const attachmentUrls = [];
+    for (const msg of chatAttachments) {
+      try {
+        const parsed = JSON.parse(msg.message_text);
+        const content = parsed?.isAttachment === true ? String(parsed.content || '').trim() : '';
+        if (content.startsWith('/uploads/chat/') || (content.includes('res.cloudinary.com/') && content.includes('chat_attachments'))) {
+          attachmentUrls.push(content);
+        }
+      } catch {
+        // ignore non-JSON
+      }
+    }
+
     await Promise.all([
       Subject.deleteMany({ class_level: name }),
       Attendance.deleteMany({ class_level: name }),
-      ChatMessage.deleteMany({ class_level: new RegExp(`^${escapedName}$`, 'i') })
+      ChatMessage.deleteMany({ class_level: chatRegex })
     ]);
+
+    for (const fileUrl of attachmentUrls) {
+      await deleteFromCloud(fileUrl).catch(() => {});
+    }
 
     const timetable = await Timetable.findOne();
     if (timetable && Array.isArray(timetable.data)) {

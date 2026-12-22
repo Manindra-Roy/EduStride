@@ -10,7 +10,7 @@ import {
   isSheetInCurrentSession
 } from '../services/promotionService.js';
 import { computeStudentProgressMetrics } from '../services/attendanceSync.js';
-import { acquireCronLease, shouldRunCatchUp } from '../services/cron.js';
+import { acquireCronLease, completeCronLease, shouldRunCatchUp } from '../services/cron.js';
 
 test('computeStudentProgressMetrics prevents zero-test 100% attendance inflation', () => {
   const zeroTestStudent = {
@@ -192,12 +192,25 @@ test('buildGraduatedRollNumber and isSheetInCurrentSession behave deterministica
 });
 
 test('acquireCronLease returns true when lease acquired and false on duplicate-key race', async () => {
+  let lastFilter = null;
+  let lastUpdate = null;
   const acquired = await acquireCronLease('fee_nag', '2026-04-05', 60_000, {
-    async findOneAndUpdate() {
+    async findOneAndUpdate(filter, update) {
+      lastFilter = filter;
+      lastUpdate = update;
       return { key: 'cron_lease_fee_nag_2026-04-05' };
     }
   });
   assert.equal(acquired, true);
+  assert.equal(lastUpdate.$set.value.status, 'running');
+  assert.equal(
+    lastFilter.$or.some(clause => clause['value.status'] === 'running' && clause['value.expiresAt']),
+    true
+  );
+  assert.equal(
+    lastFilter.$or.some(clause => clause['value.status'] === 'completed'),
+    false
+  );
 
   const raced = await acquireCronLease('fee_nag', '2026-04-05', 60_000, {
     async findOneAndUpdate() {
@@ -207,6 +220,18 @@ test('acquireCronLease returns true when lease acquired and false on duplicate-k
     }
   });
   assert.equal(raced, false);
+
+  let completedFilter = null;
+  let completedUpdate = null;
+  await completeCronLease('fee_nag', '2026-04-05', {
+    async updateOne(filter, update) {
+      completedFilter = filter;
+      completedUpdate = update;
+    }
+  });
+  assert.equal(completedFilter.key, 'cron_lease_fee_nag_2026-04-05');
+  assert.equal(completedUpdate.$set['value.status'], 'completed');
+  assert.equal(typeof completedUpdate.$set['value.completedAt'], 'number');
 });
 
 test('shouldRunCatchUp triggers only inside overdue fee-nag and Sunday attendance windows', () => {

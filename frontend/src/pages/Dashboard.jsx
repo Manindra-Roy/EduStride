@@ -133,41 +133,46 @@ const Dashboard = () => {
     const fetchData = async () => {
       try {
         if (user.role === 'Student') {
-          // Fetch timetable only for student view on Dashboard
-          try {
-            const timetableRes = await axios.get('/api/timetable');
-            if (timetableRes.data.success) {
-              setTimetable(timetableRes.data.data);
-            }
-          } catch (ttErr) {
-            console.error('Failed to load student timetable:', ttErr);
-          }
-
           let studentClass = user.studentProfile?.class_level || '';
           const studentId = user.studentProfile?._id || (typeof user.studentProfile === 'string' ? user.studentProfile : null);
-          // Fetch specific student details
-          if (studentId) {
-            const res = await axios.get(`/api/students/${studentId}`);
-            if (res.data.success) {
-              setStudentDetails(res.data.data);
-              studentClass = res.data.data?.class_level || studentClass;
+          const [timetableResult, studentResult, batchesResult, attendanceResult] = await Promise.allSettled([
+            axios.get('/api/timetable'),
+            studentId ? axios.get(`/api/students/${studentId}`) : Promise.resolve(null),
+            axios.get('/api/special-batches'),
+            studentId ? axios.get(`/api/students/${studentId}/attendance`) : Promise.resolve(null)
+          ]);
+
+          if (timetableResult.status === 'fulfilled') {
+            if (timetableResult.value?.data?.success) {
+              setTimetable(timetableResult.value.data.data);
             }
+          } else {
+            console.error('Failed to load student timetable:', timetableResult.reason);
           }
-          // Fetch special batches for student
-          try {
-            const spRes = await axios.get('/api/special-batches');
-            if (spRes.data.success) {
-              setMySpecialBatches(spRes.data.data || []);
+
+          if (studentResult.status === 'fulfilled') {
+            if (studentResult.value?.data?.success) {
+              setStudentDetails(studentResult.value.data.data);
+              studentClass = studentResult.value.data.data?.class_level || studentClass;
             }
-          } catch (spErr) {
-            console.error('Failed to load special batches for student dashboard:', spErr);
+          } else if (studentId) {
+            throw studentResult.reason;
           }
-          // Fetch daily attendance logs
-          if (studentId) {
-            const attRes = await axios.get(`/api/students/${studentId}/attendance`);
-            if (attRes.data.success) {
-              setDailyAttendanceLogs(attRes.data.data);
+
+          if (batchesResult.status === 'fulfilled') {
+            if (batchesResult.value?.data?.success) {
+              setMySpecialBatches(batchesResult.value.data.data || []);
             }
+          } else {
+            console.error('Failed to load special batches for student dashboard:', batchesResult.reason);
+          }
+
+          if (attendanceResult.status === 'fulfilled') {
+            if (attendanceResult.value?.data?.success) {
+              setDailyAttendanceLogs(attendanceResult.value.data.data);
+            }
+          } else if (studentId) {
+            throw attendanceResult.reason;
           }
           // Fetch syllabus progress dynamically (guard empty studentClass)
           if (studentClass) {
@@ -225,10 +230,12 @@ const Dashboard = () => {
             setSyllabusProgress([]);
           }
         } else {
-          // Fetch global stats for Admin/Teacher
-          const studentsRes = await axios.get('/api/students?limit=1000');
-          const feeStatsRes = user.role === 'SuperAdmin' ? await axios.get('/api/fees/stats') : null;
-          const classesRes = await axios.get('/api/classes');
+          // Fetch global stats for Admin/Teacher in parallel
+          const [studentsRes, feeStatsRes, classesRes] = await Promise.all([
+            axios.get('/api/students?limit=1000'),
+            user.role === 'SuperAdmin' ? axios.get('/api/fees/stats') : Promise.resolve(null),
+            axios.get('/api/classes')
+          ]);
 
           const studentsList = studentsRes.data.data || [];
           const activeStudents = studentsList.filter(s => s.status === 'Active');
@@ -288,7 +295,6 @@ const Dashboard = () => {
         const myClass = user.studentProfile?.class_level;
         if (myId) socket.emit('join_room', `USER_${myId}`);
         if (myClass) {
-          socket.emit('join_room', myClass);
           socket.emit('join_room', myClass.trim().toUpperCase());
         }
       } else {
@@ -312,13 +318,13 @@ const Dashboard = () => {
             if (!data?.student_id && myClass && data?.class_level?.toUpperCase() !== myClass.toUpperCase()) return;
 
             const [studentRes, attRes] = await Promise.all([
-              axios.get(`/api/students/${myId}`),
-              axios.get(`/api/students/${myId}/attendance`)
+              axios.get(`/api/students/${myId}`, { skipDedup: true }),
+              axios.get(`/api/students/${myId}/attendance`, { skipDedup: true })
             ]);
             if (studentRes.data.success) setStudentDetails(studentRes.data.data);
             if (attRes.data.success) setDailyAttendanceLogs(attRes.data.data);
           } else {
-            const studentsRes = await axios.get('/api/students?limit=1000');
+            const studentsRes = await axios.get('/api/students?limit=1000', { skipDedup: true });
             if (studentsRes.data.success) {
               const activeStudents = (studentsRes.data.data || []).filter(s => s.status === 'Active');
               const currentMonthStr = getCurrentMonthIST();
@@ -1102,7 +1108,7 @@ const Dashboard = () => {
         <div className="relative z-10 flex items-center gap-4 animate-fadeIn">
           {user?.profile_pic ? (
             <img 
-              src={user.profile_pic} 
+              src={resolveAssetUrl(user.profile_pic)} 
               alt="Profile" 
               className="w-16 h-16 rounded-2xl object-cover border-2 border-primary-500/25 shadow-md shadow-primary-500/5"
             />

@@ -161,4 +161,13 @@ test('resolveLedgerMonthYear and classifyLedgerMonthBillingState handle Jan-Mar 
     classifyLedgerMonthBillingState('December', { status: 'Unpaid' }, 'postpaid', 2026, enrolledStudent, jan2027Ist),
     'Due'
   );
+
+  // Regression: after April 1 (2027-04-05), Jan-Mar of a 2026-27 rolling ledger must still resolve to 2027
+  const apr2027Ist = { dateStr: '2027-04-05' };
+  assert.equal(resolveLedgerMonthYear(0, 2026, 2027, 3), 2027);
+  assert.equal(resolveLedgerMonthYear(2, 2026, 2027, 3), 2027);
+  assert.equal(
+    classifyLedgerMonthBillingState('March', { status: 'Unpaid' }, 'postpaid', 2026, enrolledStudent, apr2027Ist),
+    'Due'
+  );
 });

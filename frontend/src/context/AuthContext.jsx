@@ -1,5 +1,6 @@
 import React, { createContext, useState, useEffect, useContext, useRef, useCallback, useMemo } from 'react';
 import axios from 'axios';
+import { clearGetDedupCache } from '../utils/requestDedup';
 
 const AuthContext = createContext(null);
 
@@ -16,6 +17,7 @@ export const AuthProvider = ({ children }) => {
   const skipNextLoadRef = useRef(false);
 
   const clearLocalSession = useCallback(() => {
+    clearGetDedupCache();
     delete axios.defaults.headers.common['Authorization'];
     localStorage.removeItem('token');
     localStorage.removeItem('edustride_chat_stealth');

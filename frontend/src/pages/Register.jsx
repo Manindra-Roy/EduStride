@@ -328,6 +328,7 @@ const Register = () => {
           setRollNumber(unlinked[0].roll_number || '');
         } else {
           setSelectedStudentId('');
+          setRollNumber('');
         }
       })
       .catch(() => {});
@@ -1448,10 +1449,10 @@ const Register = () => {
                   <button
                     type="submit"
                     disabled={resettingPassword}
-                    className="px-5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-dark-950 font-bold text-xs transition flex items-center gap-1.5 shadow-lg shadow-amber-500/10 disabled:opacity-50"
+                    className="px-5 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-bold text-xs transition flex items-center gap-1.5 shadow-lg shadow-amber-500/10 disabled:opacity-50"
                   >
                     {resettingPassword ? (
-                      <div className="w-4 h-4 border-2 border-dark-950/30 border-t-dark-950 rounded-full animate-spin" />
+                      <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
                     ) : (
                       <>
                         <KeyRound size={14} />

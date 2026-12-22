@@ -108,18 +108,25 @@ const hexToRgbChannels = (hex) => {
   return `${r} ${g} ${b}`;
 };
 
-export const applyThemeAccent = (colorKey) => {
+export const applyThemeAccent = (colorKey, { persist = true } = {}) => {
   const root = document.documentElement;
   const resolvedKey = themes[colorKey] ? colorKey : 'indigo';
   const theme = themes[resolvedKey];
   Object.keys(theme.colors).forEach(key => {
     root.style.setProperty(`--color-primary-${key}`, hexToRgbChannels(theme.colors[key]));
   });
-  localStorage.setItem('edustride_theme_color', resolvedKey);
+  if (persist) {
+    localStorage.setItem('edustride_theme_color', resolvedKey);
+  }
 };
 
 export const getSavedThemeAccent = () => {
-  return localStorage.getItem('edustride_theme_color') || 'indigo';
+  try {
+    const saved = localStorage.getItem('edustride_theme_color');
+    return saved && themes[saved] ? saved : null;
+  } catch {
+    return null;
+  }
 };
 
 export const THEME_MODE_KEY = 'edustride_theme_mode';

@@ -152,7 +152,7 @@ const Login = () => {
           <a
             href={APK_DOWNLOAD_URL}
             download={APK_FILENAME}
-            className="flex items-center gap-3 px-5 py-3 rounded-2xl border border-primary-500/10 bg-primary-950/20 backdrop-blur-xl hover:bg-primary-950/30 hover:border-primary-500/20 transition-all duration-300 group shadow-md hover:shadow-lg shadow-primary-500/2"
+            className="flex items-center gap-3 px-5 py-3 rounded-2xl border border-primary-500/10 bg-primary-950/20 backdrop-blur-xl hover:bg-primary-950/30 hover:border-primary-500/20 transition-all duration-300 group shadow-md hover:shadow-lg shadow-primary-500/5"
           >
             <span className="p-2 rounded-xl bg-primary-600/10 text-primary-400 group-hover:scale-105 transition-transform duration-300">
               <Smartphone size={18} />

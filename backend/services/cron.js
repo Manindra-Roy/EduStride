@@ -6,6 +6,9 @@ import User from '../models/User.js';
 import FeeLedger from '../models/FeeLedger.js';
 import SystemSetting from '../models/SystemSetting.js';
 import { getCampusBillingMode, evaluateStudentCurrentFeeStatus } from './billingService.js';
+import { createLogger } from '../utils/logger.js';
+
+const cronLog = createLogger('CRON');
 
 const MONTH_NAMES = [
   'January', 'February', 'March', 'April', 'May', 'June',
@@ -47,14 +50,15 @@ export const acquireCronLease = async (jobName, windowKey, ttlMs = 30 * 60 * 100
       {
         key: leaseKey,
         $or: [
-          { 'value.expiresAt': { $lte: now } },
-          { value: null }
+          { value: null },
+          { 'value.status': 'running', 'value.expiresAt': { $lte: now } },
+          { 'value.status': { $exists: false }, 'value.expiresAt': { $lte: now } }
         ]
       },
       {
         $set: {
           key: leaseKey,
-          value: { windowKey, acquiredAt: now, expiresAt }
+          value: { windowKey, status: 'running', acquiredAt: now, expiresAt }
         }
       },
       { upsert: true, new: true }
@@ -66,6 +70,14 @@ export const acquireCronLease = async (jobName, windowKey, ttlMs = 30 * 60 * 100
     }
     throw err;
   }
+};
+
+export const completeCronLease = async (jobName, windowKey, model = SystemSetting) => {
+  const leaseKey = `cron_lease_${jobName}_${windowKey}`;
+  await model.updateOne(
+    { key: leaseKey },
+    { $set: { 'value.status': 'completed', 'value.completedAt': Date.now() } }
+  );
 };
 
 export const shouldRunCatchUp = (ist = getISTParts()) => {
@@ -80,10 +92,10 @@ export const shouldRunCatchUp = (ist = getISTParts()) => {
 };
 
 export const runFeeNaggingJob = async (ist = getISTParts()) => {
-  console.log('[CRON] Running Fee Nagging Job...');
+  cronLog.info('Running fee nagging job', { month: ist.monthStr });
   try {
     if (!(await acquireCronLease('fee_nag', ist.monthStr))) {
-      console.log('[CRON] Fee Nagging Job already claimed for this month.');
+      cronLog.debug('Fee nagging job already claimed/completed for month', { month: ist.monthStr });
       return { skipped: true, sent: 0 };
     }
     const [campusBillingMode, activeStudents] = await Promise.all([
@@ -110,7 +122,7 @@ export const runFeeNaggingJob = async (ist = getISTParts()) => {
 
       const parentEmail = resolveRecipientEmail(student, userEmails);
       if (!parentEmail) {
-        console.warn(`[Fee Nagging] Skipping ${student.name}: no registered email.`);
+        cronLog.warn('Fee nag skipped: no email', { student: student.name });
         continue;
       }
 
@@ -136,23 +148,25 @@ export const runFeeNaggingJob = async (ist = getISTParts()) => {
       try {
         await sendEmail(mailOptions);
         sent++;
-        console.log(`[Fee Nagging] Sent reminder to ${student.parent_name} (${parentEmail}) for student ${student.name} (${billingMonthName})`);
+        cronLog.debug('Fee nag sent', { student: student.name, to: parentEmail, month: billingMonthName });
       } catch (mailErr) {
-        console.error(`[Fee Nagging] Failed sending email to ${parentEmail} for ${student.name}:`, mailErr.message);
+        cronLog.error('Fee nag send failed', { student: student.name, to: parentEmail, err: mailErr });
       }
     }
+    await completeCronLease('fee_nag', ist.monthStr).catch(() => {});
+    cronLog.info('Fee nagging job completed', { month: ist.monthStr, sent });
     return { skipped: false, sent };
   } catch (error) {
-    console.error('[CRON Error] Fee Nagging failed:', error.message);
+    cronLog.error('Fee nagging job failed', { err: error });
     return { skipped: false, sent: 0, error: error.message };
   }
 };
 
 export const runLowAttendanceJob = async (ist = getISTParts()) => {
-  console.log('[CRON] Running Low Attendance Scanner...');
+  cronLog.info('Running low attendance scanner', { date: ist.dateStr });
   try {
     if (!(await acquireCronLease('low_attendance', ist.dateStr))) {
-      console.log('[CRON] Low Attendance Scanner already claimed for this date.');
+      cronLog.debug('Low attendance scanner already claimed/completed for date', { date: ist.dateStr });
       return { skipped: true, sent: 0 };
     }
     const currentMonthStr = ist.monthStr; // YYYY-MM in IST
@@ -175,7 +189,7 @@ export const runLowAttendanceJob = async (ist = getISTParts()) => {
     for (const { student, rate } of lowAttendanceStudents) {
       const parentEmail = resolveRecipientEmail(student, userEmails);
       if (!parentEmail) {
-        console.warn(`[Attendance Alert] Skipping ${student.name}: no registered email.`);
+        cronLog.warn('Attendance alert skipped: no email', { student: student.name });
         continue;
       }
 
@@ -189,14 +203,16 @@ export const runLowAttendanceJob = async (ist = getISTParts()) => {
       try {
         await sendEmail(mailOptions);
         sent++;
-        console.log(`[Attendance Alert] Sent warning to ${student.parent_name} (${parentEmail}) for ${student.name} (${rate.toFixed(1)}%)`);
+        cronLog.debug('Attendance alert sent', { student: student.name, to: parentEmail, rate: `${rate.toFixed(1)}%` });
       } catch (mailErr) {
-        console.error(`[Attendance Alert] Failed sending email to ${parentEmail} for ${student.name}:`, mailErr.message);
+        cronLog.error('Attendance alert send failed', { student: student.name, to: parentEmail, err: mailErr });
       }
     }
+    await completeCronLease('low_attendance', ist.dateStr).catch(() => {});
+    cronLog.info('Low attendance scanner completed', { date: ist.dateStr, sent });
     return { skipped: false, sent };
   } catch (error) {
-    console.error('[CRON Error] Low Attendance Scanner failed:', error.message);
+    cronLog.error('Low attendance scanner failed', { err: error });
     return { skipped: false, sent: 0, error: error.message };
   }
 };
@@ -209,7 +225,7 @@ export const runScheduledCatchUp = async (ist = getISTParts()) => {
 };
 
 export const initCronJobs = () => {
-  console.log('Initializing background cron jobs...');
+  cronLog.info('Initializing scheduled cron jobs', { timezone: 'Asia/Kolkata' });
 
   // 1. Fee nagging cron: Runs on the 5th of every month at 8:00 AM IST (0 8 5 * *)
   cron.schedule('0 8 5 * *', async () => {
@@ -224,7 +240,7 @@ export const initCronJobs = () => {
   // 3. Catch up on any missed window after a Render sleep/wake cycle (idempotent via acquireCronLease)
   const catchUpTimer = setTimeout(() => {
     runScheduledCatchUp().catch(err => {
-      console.error('[CRON Catch-Up Error]:', err.message);
+      cronLog.error('Cron catch-up failed', { err });
     });
   }, 5000);
   if (typeof catchUpTimer.unref === 'function') {

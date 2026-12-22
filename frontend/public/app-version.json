@@ -1,10 +1,10 @@
 {
-  "versionName": "3.8.1",
-  "versionCode": 17,
-  "apkFilename": "EduStride-v3.8.1.apk",
-  "downloadUrl": "https://edustride.in/EduStride-v3.8.1.apk",
+  "versionName": "3.8.2",
+  "versionCode": 18,
+  "apkFilename": "EduStride-v3.8.2.apk",
+  "downloadUrl": "https://edustride.in/EduStride-v3.8.2.apk",
   "fallbackDownloadUrl": "https://api.edustride.in/api/system/download-apk",
-  "releaseNotes": "v3.8.1: Refined vectorized EduStride logo & adaptive Android launcher icons (with Material You monochrome support), theme-aware in-app branding, and updated status bar notification icon.",
+  "releaseNotes": "EduStride v3.8.2: comprehensive security & stability fixes across web, backend, Android & ESP32 gate, improved voice/socket reliability, structured logging, and UI refinements.",
   "forceUpdate": false,
   "minSupportedVersionCode": 1
 }

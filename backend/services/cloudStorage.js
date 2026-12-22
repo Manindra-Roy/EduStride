@@ -2,6 +2,9 @@ import { cloudinary, isConfigured } from '../config/cloudinary.js';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { createLogger } from '../utils/logger.js';
+
+const cloudLog = createLogger('CLOUD');
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -30,7 +33,7 @@ export const uploadToCloud = async (localFilePath, folderName = 'general') => {
   try {
     const ext = path.extname(normalizedPath).toLowerCase();
     const filename = path.basename(normalizedPath);
-    const isDoc = ['.pdf', '.doc', '.docx', '.txt'].includes(ext);
+    const isDoc = ['.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.txt'].includes(ext);
 
     const uploadOptions = {
       folder: `aether_portal/${folderName}`
@@ -55,13 +58,13 @@ export const uploadToCloud = async (localFilePath, folderName = 'general') => {
       try {
         fs.unlinkSync(localFilePath);
       } catch (err) {
-        console.error('Failed to delete local temp file after cloud upload:', err);
+        cloudLog.error('Failed to delete local temp file after cloud upload', { err });
       }
     }
 
     return result.secure_url;
   } catch (error) {
-    console.error('Cloudinary upload error, falling back to local file:', error.message);
+    cloudLog.error('Cloudinary upload error; falling back to local file', { err: error });
     return getFallbackUrl();
   }
 };
@@ -90,7 +93,7 @@ export const deleteFromCloud = async (fileUrl) => {
       // Parse public_id from pathname after /<resource_type>/upload/(v<digits>/)?
       const match = parsedUrl.pathname.match(/\/(image|video|raw)\/upload\/(?:v\d+\/)?(.+)$/i);
       if (!match) {
-        console.warn(`Unable to parse Cloudinary public_id from URL: ${fileUrl}`);
+        cloudLog.warn('Unable to parse Cloudinary public_id from URL', { fileUrl });
         return;
       }
 
@@ -110,9 +113,9 @@ export const deleteFromCloud = async (fileUrl) => {
       }
 
       await cloudinary.uploader.destroy(publicId, destroyOptions);
-      console.log(`Deleted cloud asset: ${publicId}`);
+      cloudLog.debug('Deleted cloud asset', { publicId });
     } catch (error) {
-      console.error('Failed to delete cloud asset:', error);
+      cloudLog.error('Failed to delete cloud asset', { err: error });
     }
   } else if (!parsedUrl) {
     // Local delete — restrict strictly inside backend/uploads
@@ -120,14 +123,14 @@ export const deleteFromCloud = async (fileUrl) => {
     const relativePath = fileUrl.replace(/^[/\\]+/, '');
     const filePath = path.resolve(__dirname, '..', relativePath);
     if (!filePath.startsWith(uploadsDir + path.sep)) {
-      console.warn(`Blocked local file deletion outside uploads directory: ${fileUrl}`);
+      cloudLog.warn('Blocked local file deletion outside uploads directory', { fileUrl });
       return;
     }
     if (fs.existsSync(filePath)) {
       try {
         fs.unlinkSync(filePath);
       } catch (err) {
-        console.error('Failed to delete local file:', err);
+        cloudLog.error('Failed to delete local file', { err });
       }
     }
   }

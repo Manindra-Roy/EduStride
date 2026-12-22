@@ -71,6 +71,7 @@ private fun StaffFeeLedgerView(session: AppSessionState, user: UserDto) {
     var feedback by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
     var isRefreshing by remember { mutableStateOf(false) }
     var confettiTick by remember { mutableIntStateOf(0) }
+    var sheetRefreshTick by remember { mutableIntStateOf(0) }
 
     fun loadData() {
         scope.launch {
@@ -370,7 +371,7 @@ private fun StaffFeeLedgerView(session: AppSessionState, user: UserDto) {
             shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
         ) {
             var ledger by remember { mutableStateOf(st.ledger) }
-            LaunchedEffect(st.id) {
+            LaunchedEffect(st.id, sheetRefreshTick) {
                 safeApiCall { api.getFeeLedger(st.id) }.onSuccess { it.data?.let { l -> ledger = l } }
             }
             Column(
@@ -513,8 +514,10 @@ private fun StaffFeeLedgerView(session: AppSessionState, user: UserDto) {
                                                         )
                                                     )
                                                 }.onSuccess {
+                                                    it.data?.let { updated -> ledger = updated }
                                                     feedback = true to "Settled prior arrears (₹${pendingArrears.toInt()}) for ${st.name}"
                                                     confettiTick++
+                                                    sheetRefreshTick++
                                                     loadData()
                                                 }.onFailure { feedback = false to (it.message ?: "Error") }
                                             }
@@ -527,7 +530,9 @@ private fun StaffFeeLedgerView(session: AppSessionState, user: UserDto) {
                                                 safeApiCall("Arrears waive failed") {
                                                     api.updateFeeArrears(mapOf("student_id" to st.id, "action" to "waive"))
                                                 }.onSuccess {
+                                                    it.data?.let { updated -> ledger = updated }
                                                     feedback = true to "Waived prior arrears for ${st.name}"
+                                                    sheetRefreshTick++
                                                     loadData()
                                                 }.onFailure { feedback = false to (it.message ?: "Error") }
                                             }
@@ -591,6 +596,7 @@ private fun StaffFeeLedgerView(session: AppSessionState, user: UserDto) {
                                 confettiTick++
                             }
                             adjustTarget = null
+                            sheetRefreshTick++
                             loadData()
                         }.onFailure { feedback = false to (it.message ?: "Error") }
                     }

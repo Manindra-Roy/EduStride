@@ -9,6 +9,7 @@ import { verifyFileMagicBytes, isValidChatAttachmentContent } from '../utils/fil
 import { escapeHtml } from '../utils/html.js';
 import errorHandler from '../middleware/error.js';
 import { authorize } from '../middleware/auth.js';
+import { sanitizeMeta, sanitizeUrlPath, requestLogger, normalizeIp, formatDisplayUrl } from '../utils/logger.js';
 
 test('parseSlotStartMinutes parses 12h AM/PM, 24h, noon, and midnight ranges accurately', () => {
   assert.equal(parseSlotStartMinutes('09:00 AM - 10:00 AM'), 540);
@@ -58,6 +59,14 @@ test('verifyFileMagicBytes accepts genuine signatures and rejects spoofed polygl
     const binTxt = path.join(tmpDir, 'binary.txt');
     fs.writeFileSync(binTxt, Buffer.from([0x4d, 0x5a, 0x00, 0x01]));
     assert.equal(verifyFileMagicBytes(binTxt, 'binary.txt'), false);
+
+    const validXlsx = path.join(tmpDir, 'grades.xlsx');
+    fs.writeFileSync(validXlsx, Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00]));
+    assert.equal(verifyFileMagicBytes(validXlsx, 'grades.xlsx'), true);
+
+    const validPpt = path.join(tmpDir, 'slides.ppt');
+    fs.writeFileSync(validPpt, Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 0x00]));
+    assert.equal(verifyFileMagicBytes(validPpt, 'slides.ppt'), true);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -70,6 +79,8 @@ test('isValidChatAttachmentContent blocks XSS schemes and traversal while allowi
   assert.equal(isValidChatAttachmentContent('http://insecure.example.com/a.jpg'), false);
   assert.equal(isValidChatAttachmentContent('data:image/png;base64,iVBORw0KGgo='), true);
   assert.equal(isValidChatAttachmentContent('data:audio/webm;codecs=opus;base64,GkXf'), true);
+  assert.equal(isValidChatAttachmentContent('data:application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;base64,UEsDBAo='), true);
+  assert.equal(isValidChatAttachmentContent('data:application/vnd.openxmlformats-officedocument.presentationml.presentation;base64,UEsDBAo='), true);
   assert.equal(isValidChatAttachmentContent('data:image/svg+xml;base64,PHN2Zz4='), false);
   assert.equal(isValidChatAttachmentContent('data:text/html;base64,PHNjcmlwdD4='), false);
   assert.equal(isValidChatAttachmentContent('javascript:alert(1)'), false);
@@ -131,4 +142,55 @@ test('authorize middleware enforces role allowlist', () => {
   );
   assert.equal(statusCode, 403);
   assert.equal(body.success, false);
+});
+
+test('logger sanitizes sensitive metadata and URL query parameters', () => {
+  const safe = sanitizeMeta({
+    email: 'admin@edustride.in',
+    password: 'super-secret-password',
+    token: 'jwt-value',
+    nested: { apiKey: 'abc123', x_device_key: 'dev-secret', ok: 42 },
+    err: new Error('boom')
+  });
+  assert.equal(safe.email, 'admin@edustride.in');
+  assert.equal(safe.password, '[REDACTED]');
+  assert.equal(safe.token, '[REDACTED]');
+  assert.equal(safe.nested.apiKey, '[REDACTED]');
+  assert.equal(safe.nested.ok, 42);
+  assert.deepEqual(safe.err, { name: 'Error', message: 'boom' });
+
+  assert.equal(
+    sanitizeUrlPath('/api/students?class=VIII&token=secret123&api_key=xyz'),
+    '/api/students?class=VIII&token=%5BREDACTED%5D&api_key=%5BREDACTED%5D'
+  );
+  assert.equal(sanitizeUrlPath('/api/classes'), '/api/classes');
+});
+
+test('requestLogger assigns req.requestId and sets X-Request-Id header', () => {
+  const headersSet = {};
+  const req = { method: 'GET', originalUrl: '/api/classes', headers: {} };
+  const res = {
+    statusCode: 200,
+    setHeader(k, v) { headersSet[k] = v; },
+    on() {}
+  };
+  let calledNext = false;
+  requestLogger(req, res, () => { calledNext = true; });
+  assert.equal(calledNext, true);
+  assert.equal(typeof req.requestId, 'string');
+  assert.ok(req.requestId.length >= 6);
+  assert.equal(headersSet['X-Request-Id'], req.requestId);
+});
+
+test('normalizeIp and formatDisplayUrl keep logs readable and distinct', () => {
+  assert.equal(normalizeIp('::ffff:127.0.0.1'), '127.0.0.1');
+  assert.equal(normalizeIp('::1'), '127.0.0.1');
+  assert.equal(normalizeIp('192.168.1.33'), '192.168.1.33');
+  assert.equal(
+    formatDisplayUrl('/api/students/6a58b480d0bf222dea83fad1', 42).trim(),
+    '/api/students/6a58b480d0bf222dea83fad1'
+  );
+  const formatted = formatDisplayUrl('/api/students/6a58b480d0bf222dea83fad1/attendance', 42);
+  assert.equal(formatted.length, 42);
+  assert.equal(formatted.endsWith('/attendance'), true);
 });

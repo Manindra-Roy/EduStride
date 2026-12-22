@@ -1181,7 +1181,7 @@ const BiometricGatePanel = () => {
                                 ? 'Scanner Active'
                                 : 'Scanner Paused'}
                         </span>
-                        <span className="block text-[10px] font-medium text-white/80">
+                        <span className={`block text-[10px] font-medium ${activeDevice.device_power_on === false ? 'text-slate-400' : 'text-white/80'}`}>
                           {activeDevice.device_power_on === false
                             ? 'Wake device first'
                             : activeDevice.sensing_enabled
@@ -2383,8 +2383,8 @@ const BiometricGatePanel = () => {
                       <div
                         className={`w-10 h-10 rounded-xl border flex items-center justify-center font-bold text-xs shrink-0 ${
                           isEntry
-                            ? 'bg-emerald-500/12 border-emerald-500/30 text-emerald-300'
-                            : 'bg-amber-500/12 border-amber-500/30 text-amber-300'
+                            ? 'bg-emerald-500/[0.12] border-emerald-500/30 text-emerald-300'
+                            : 'bg-amber-500/[0.12] border-amber-500/30 text-amber-300'
                         }`}
                       >
                         {getInitials(log.student?.name)}
@@ -2671,7 +2671,7 @@ const BiometricGatePanel = () => {
                         <div
                           className={`w-10 h-10 rounded-xl border flex items-center justify-center font-bold text-xs shrink-0 ${
                             hasAnyPrint
-                              ? 'bg-emerald-500/12 border-emerald-500/30 text-emerald-300'
+                              ? 'bg-emerald-500/[0.12] border-emerald-500/30 text-emerald-300'
                               : 'bg-dark-950 border-dark-800 text-slate-400'
                           }`}
                         >
@@ -2893,7 +2893,7 @@ const BiometricGatePanel = () => {
                       liveCommand?.status === 'FAILED'
                         ? 'bg-dark-950/60 border-dark-800 text-slate-500'
                         : done
-                          ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-300 font-bold'
+                          ? 'bg-emerald-500/[0.12] border-emerald-500/35 text-emerald-300 font-bold'
                           : active
                             ? 'bg-primary-500/15 border-primary-500/45 text-primary-200 font-bold'
                             : 'bg-dark-950/60 border-dark-800 text-slate-500'

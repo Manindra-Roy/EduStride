@@ -565,10 +565,11 @@ private fun BatchAttendanceRegisterCard(
     val api = EduStrideApp.instance.apiClient.api
     val scope = rememberCoroutineScope()
     val enrolled = batch.studentList()
+    val enrolledIds = enrolled.map { it.id }
 
     var date by remember { mutableStateOf(IstTime.todayIso()) }
     var session by remember { mutableStateOf("Session 1") }
-    var statusMap by remember(batch.id) { mutableStateOf(enrolled.associate { it.id to "Present" }) }
+    var statusMap by remember(batch.id, enrolledIds) { mutableStateOf(enrolled.associate { it.id to "Present" }) }
     var saving by remember { mutableStateOf(false) }
 
     EduCard {
@@ -602,7 +603,9 @@ private fun BatchAttendanceRegisterCard(
                 onClick = {
                     scope.launch {
                         saving = true
-                        val recs = statusMap.map { (sid, s) -> mapOf("student" to sid, "status" to s, "remarks" to "") }
+                        val recs = enrolled.map { st ->
+                            mapOf("student" to st.id, "status" to (statusMap[st.id] ?: "Present"), "remarks" to "")
+                        }
                         safeApiCall("Save failed") {
                             api.saveBatchAttendance(batch.id, mapOf("date" to date, "session_name" to session, "records" to recs))
                         }.onSuccess { onCommitted() }.onFailure { onError(it.message ?: "Error") }

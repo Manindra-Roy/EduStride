@@ -6,27 +6,52 @@ import User from '../models/User.js';
 import SpecialBatch from '../models/SpecialBatch.js';
 import SystemSetting from '../models/SystemSetting.js';
 import { isValidChatAttachmentContent } from '../utils/fileValidation.js';
+import { deleteFromCloud } from '../services/cloudStorage.js';
+import { createLogger } from '../utils/logger.js';
+
+const socketLog = createLogger('SOCKET');
+const callLog = createLogger('CALL');
+
+const extractOwnedChatAttachmentUrl = (messageText) => {
+  if (typeof messageText !== 'string' || !messageText.startsWith('{')) return null;
+  try {
+    const parsed = JSON.parse(messageText);
+    const content = parsed?.isAttachment === true ? String(parsed.content || '').trim() : '';
+    if (content.startsWith('/uploads/chat/') || (content.includes('res.cloudinary.com/') && content.includes('chat_attachments'))) {
+      return content;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+};
 
 const activeCalls = new Map(); // normalizedRoom -> callDetails
 const callParticipants = new Map(); // normalizedRoom -> Map<socketId, { socketId, name, role, userId }>
 const roomMembers = new Map(); // normalizedRoom -> Map<socketId, { sender_id, sender_name, sender_role }>
 let ioInstance = null;
 let cachedStudentCallsEnabled = null; // null = not loaded from DB yet (defaults to true)
+let cachedStudentCallsAt = 0;
+const CALL_SETTINGS_TTL_MS = 20 * 1000;
 
 export const getStudentCallsEnabled = async () => {
-  if (typeof cachedStudentCallsEnabled === 'boolean') return cachedStudentCallsEnabled;
+  if (typeof cachedStudentCallsEnabled === 'boolean' && (Date.now() - cachedStudentCallsAt < CALL_SETTINGS_TTL_MS)) {
+    return cachedStudentCallsEnabled;
+  }
   try {
     const setting = await SystemSetting.findOne({ key: 'student_calls_enabled' }).lean();
     cachedStudentCallsEnabled = setting ? Boolean(setting.value) : true;
+    cachedStudentCallsAt = Date.now();
   } catch (err) {
-    console.error('[CallSettings Read Error]:', err.message);
-    return true;
+    socketLog.error('Call settings read error', { err });
+    return typeof cachedStudentCallsEnabled === 'boolean' ? cachedStudentCallsEnabled : true;
   }
   return cachedStudentCallsEnabled;
 };
 
 export const setStudentCallsEnabledCache = (enabled) => {
   cachedStudentCallsEnabled = Boolean(enabled);
+  cachedStudentCallsAt = Date.now();
   if (ioInstance) {
     ioInstance.emit('call_settings_updated', { student_calls_enabled: cachedStudentCallsEnabled });
   }
@@ -39,7 +64,7 @@ export const closeSocket = async () => {
   try {
     await new Promise((resolve) => ioInstance.close(() => resolve()));
   } catch (err) {
-    console.error('[Socket Close Error]:', err.message);
+    socketLog.error('Socket close error', { err });
   } finally {
     ioInstance = null;
   }
@@ -50,7 +75,7 @@ export const disconnectUserSockets = (userId) => {
     if (!ioInstance || !userId) return;
     ioInstance.in(`AUTH_USER_${String(userId)}`).disconnectSockets(true);
   } catch (err) {
-    console.error('[Socket Disconnect User Error]:', err.message);
+    socketLog.error('Socket disconnect user error', { err });
   }
 };
 
@@ -133,7 +158,7 @@ export const initSocket = (server) => {
       if ((decoded.tv ?? 0) !== (user.tokenVersion || 0)) {
         return next(new Error('Session invalidated'));
       }
-      if (user.role === 'Student' && user.studentProfile && user.studentProfile.status !== 'Active') {
+      if (user.role === 'Student' && (!user.studentProfile || user.studentProfile.status !== 'Active')) {
         return next(new Error('Student account is inactive or graduated'));
       }
 
@@ -251,7 +276,27 @@ export const initSocket = (server) => {
   };
 
   io.on('connection', (socket) => {
-    console.log(`Socket connected: ${socket.id} (${socket.user?.email} / ${socket.user?.role})`);
+    const pendingJoinedRooms = new Set();
+    let roomJoinFlushTimer = null;
+    const flushRoomJoinLog = () => {
+      if (pendingJoinedRooms.size === 0) return;
+      const roomsList = Array.from(pendingJoinedRooms);
+      pendingJoinedRooms.clear();
+      socketLog.info(`Joined ${roomsList.length} room(s)`, {
+        sid: socket.id,
+        user: socket.user?.email || 'unknown',
+        rooms: roomsList.length <= 6
+          ? roomsList.join(',')
+          : `${roomsList.slice(0, 5).join(',')},+${roomsList.length - 5}`
+      });
+    };
+
+    socketLog.info('Connected', {
+      sid: socket.id,
+      user: socket.user?.email || 'unknown',
+      role: socket.user?.role || 'unknown',
+      clients: io.sockets.sockets.size
+    });
     if (socket.user?._id) {
       socket.join(`AUTH_USER_${String(socket.user._id)}`);
     }
@@ -271,22 +316,38 @@ export const initSocket = (server) => {
         if (!room) return;
 
         if (!(await canJoinRoom(socket.user, room))) {
-          console.warn(`[Socket Auth] Blocked ${socket.user?.email} (${socket.user?.role}) from joining room: ${room}`);
+          socketLog.warn('Blocked unauthorized room join', {
+            sid: socket.id,
+            user: socket.user?.email,
+            role: socket.user?.role,
+            room
+          });
           return;
         }
 
-        socket.join(room);
-        if (room !== 'GATE_MONITOR' && !room.startsWith('USER_')) {
-          socket.join('ALL');
+        const alreadyInRoom = socket.rooms.has(room);
+        if (!alreadyInRoom) {
+          socket.join(room);
+          if (room !== 'GATE_MONITOR' && !room.startsWith('USER_')) {
+            socket.join('ALL');
+          }
+          socketLog.debug('Joined room', { sid: socket.id, room });
+          pendingJoinedRooms.add(room);
+          if (!roomJoinFlushTimer) {
+            roomJoinFlushTimer = setTimeout(() => {
+              roomJoinFlushTimer = null;
+              flushRoomJoinLog();
+            }, 500);
+            roomJoinFlushTimer.unref?.();
+          }
         }
-        console.log(`User ${socket.id} joined authorized room: ${room}`);
 
         // Immediately notify the user if there is an active call in this room
         if (activeCalls.has(room)) {
           socket.emit('incoming_call', activeCalls.get(room));
         }
       } catch (error) {
-        console.error('Socket error in join_room:', error.message);
+        socketLog.error('Error in join_room', { err: error });
       }
     });
 
@@ -311,9 +372,9 @@ export const initSocket = (server) => {
             roomMembers.set(room, new Map());
           }
           roomMembers.get(room).set(socket.id, sender);
-          console.log(`User ${sender.sender_name} (${sender.sender_role}) joined chat presence for room: ${room}`);
+          socketLog.debug('Joined chat presence', { user: sender.sender_name, role: sender.sender_role, room });
         } else {
-          console.log(`User ${sender.sender_name} (${sender.sender_role}) joined in STEALTH (HIDDEN) mode for room: ${room}`);
+          socketLog.debug('Joined chat presence (stealth)', { user: sender.sender_name, role: sender.sender_role, room });
         }
 
         sendMembersList(room);
@@ -322,7 +383,7 @@ export const initSocket = (server) => {
           socket.emit('incoming_call', activeCalls.get(room));
         }
       } catch (error) {
-        console.error('Socket error in join_room_chat:', error.message);
+        socketLog.error('Error in join_room_chat', { err: error });
       }
     });
 
@@ -343,14 +404,14 @@ export const initSocket = (server) => {
             roomMembers.set(room, new Map());
           }
           roomMembers.get(room).set(socket.id, sender);
-          console.log(`User ${sender.sender_name} toggled active status to VISIBLE in room: ${room}`);
+          socketLog.debug('Presence visibility set to VISIBLE', { user: sender.sender_name, room });
         } else {
-          console.log(`User ${sender.sender_name} toggled active status to HIDDEN in room: ${room}`);
+          socketLog.debug('Presence visibility set to HIDDEN', { user: sender.sender_name, room });
         }
 
         sendMembersList(room);
       } catch (error) {
-        console.error('Socket error in toggle_incognito:', error.message);
+        socketLog.error('Error in toggle_incognito', { err: error });
       }
     });
 
@@ -375,7 +436,7 @@ export const initSocket = (server) => {
           is_typing: Boolean(is_typing)
         });
       } catch (error) {
-        console.error('Socket error in typing_status:', error.message);
+        socketLog.error('Error in typing_status', { err: error });
       }
     });
 
@@ -427,7 +488,7 @@ export const initSocket = (server) => {
           }
         }
       } catch (error) {
-        console.error('Socket error in add_reaction:', error.message);
+        socketLog.error('Error in add_reaction', { err: error });
       }
     });
 
@@ -496,7 +557,7 @@ export const initSocket = (server) => {
 
         io.to(room).emit('new_message', chatMsg);
       } catch (error) {
-        console.error('Socket error in send_message:', error.message);
+        socketLog.error('Error in send_message', { err: error });
       }
     });
 
@@ -521,10 +582,14 @@ export const initSocket = (server) => {
         if (!canDelete) return;
 
         await ChatMessage.findByIdAndDelete(message_id);
+        const attachmentUrl = extractOwnedChatAttachmentUrl(existingMsg.message_text);
+        if (attachmentUrl) {
+          deleteFromCloud(attachmentUrl).catch(() => {});
+        }
 
         io.to(room).emit('message_deleted', message_id);
       } catch (error) {
-        console.error('Socket error in delete_message:', error.message);
+        socketLog.error('Error in delete_message', { err: error });
       }
     });
 
@@ -550,11 +615,26 @@ export const initSocket = (server) => {
         const room = normalizeRoom(class_level);
         if (!room || room === 'GATE_MONITOR' || room.startsWith('USER_') || !(await canJoinRoom(socket.user, room))) return;
 
+        if (room === 'ALL' && !staff) {
+          socket.emit('call_error', {
+            message: 'Only staff members can start a campus-wide voice call.'
+          });
+          return;
+        }
+
+        if (activeCalls.has(room)) {
+          socket.emit('call_error', {
+            message: 'A voice call is already active in this room.'
+          });
+          return;
+        }
+
         const sender = getSocketSender(socket.user);
         const callData = {
           class_level: room,
           caller_name: sender.sender_name,
           hostEmail: socket.user?.email || '',
+          hostUserId: String(socket.user._id),
           hostSocketId: socket.id,
           startTime: Date.now()
         };
@@ -572,9 +652,9 @@ export const initSocket = (server) => {
         });
 
         socket.to(room).emit('incoming_call', callData);
-        console.log(`Incoming call notification sent in room ${room} from ${sender.sender_name} (Host: ${callData.hostEmail})`);
+        callLog.info('Call started', { room, host: sender.sender_name, email: callData.hostEmail });
       } catch (error) {
-        console.error('Socket error in start_call:', error.message);
+        callLog.error('Error in start_call', { err: error });
       }
     });
 
@@ -586,6 +666,11 @@ export const initSocket = (server) => {
         const room = normalizeRoom(class_level);
         if (!room || !(await canJoinRoom(socket.user, room))) return;
         if (!activeCalls.has(room)) return;
+
+        const activeCall = activeCalls.get(room);
+        if (activeCall?.hostUserId && activeCall.hostUserId === String(socket.user._id)) {
+          activeCall.hostSocketId = socket.id;
+        }
 
         const sender = getSocketSender(socket.user);
         if (!callParticipants.has(room)) {
@@ -617,7 +702,7 @@ export const initSocket = (server) => {
           });
         }
       } catch (error) {
-        console.error('Socket error in join_call:', error.message);
+        callLog.error('Error in join_call', { err: error });
       }
     });
 
@@ -629,7 +714,7 @@ export const initSocket = (server) => {
         if (!room) return;
         removeSocketFromCall(room, socket.id, { immediateHostEnd: true });
       } catch (error) {
-        console.error('Socket error in leave_call:', error.message);
+        callLog.error('Error in leave_call', { err: error });
       }
     });
 
@@ -653,7 +738,7 @@ export const initSocket = (server) => {
           offer
         });
       } catch (error) {
-        console.error('Socket error in webrtc_offer:', error.message);
+        callLog.error('Error in webrtc_offer', { err: error });
       }
     });
 
@@ -677,7 +762,7 @@ export const initSocket = (server) => {
           answer
         });
       } catch (error) {
-        console.error('Socket error in webrtc_answer:', error.message);
+        callLog.error('Error in webrtc_answer', { err: error });
       }
     });
 
@@ -701,7 +786,7 @@ export const initSocket = (server) => {
           candidate
         });
       } catch (error) {
-        console.error('Socket error in webrtc_ice_candidate:', error.message);
+        callLog.error('Error in webrtc_ice_candidate', { err: error });
       }
     });
 
@@ -719,14 +804,25 @@ export const initSocket = (server) => {
         activeCalls.delete(room);
         callParticipants.delete(room);
         io.to(room).emit('call_ended', { class_level: room });
-        console.log(`Call end broadcasted in room ${room}`);
+        callLog.info('Call ended', { room, by: socket.user?.email });
       } catch (error) {
-        console.error('Socket error in end_call:', error.message);
+        callLog.error('Error in end_call', { err: error });
       }
     });
 
-    socket.on('disconnect', () => {
-      console.log(`Socket disconnected: ${socket.id}`);
+    socket.on('disconnect', (reason) => {
+      if (roomJoinFlushTimer) {
+        clearTimeout(roomJoinFlushTimer);
+        roomJoinFlushTimer = null;
+      }
+      pendingJoinedRooms.clear();
+      socketLog.info('Disconnected', {
+        sid: socket.id,
+        user: socket.user?.email || 'unknown',
+        role: socket.user?.role || 'unknown',
+        reason,
+        clients: io.sockets.sockets.size
+      });
       removeUserFromRooms(socket.id);
 
       // Remove socket from any active call participant rosters
@@ -737,15 +833,16 @@ export const initSocket = (server) => {
       // Terminate any calls hosted by this socket after a 5-second grace period
       for (const [room, callData] of activeCalls.entries()) {
         if (callData.hostSocketId === socket.id) {
-          setTimeout(() => {
+          const graceTimer = setTimeout(() => {
             const currentCall = activeCalls.get(room);
             if (currentCall && currentCall.hostSocketId === socket.id) {
               activeCalls.delete(room);
               callParticipants.delete(room);
               io.to(room).emit('call_ended', { class_level: room });
-              console.log(`Grace period expired. Host disconnected, active call ended in room ${room}`);
+              callLog.info('Host disconnect grace expired; call ended', { room });
             }
           }, 5000);
+          graceTimer.unref?.();
         }
       }
     });

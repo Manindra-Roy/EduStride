@@ -32,7 +32,7 @@ const BILLING_MONTHS = [
   'July', 'August', 'September', 'October', 'November', 'December'
 ];
 
-const getMonthDisplayState = (monthEntry, effectiveMode = 'prepaid', ledgerYear = null) => {
+const getMonthDisplayState = (monthEntry, effectiveMode = 'prepaid', ledgerYear = null, student = null) => {
   if (monthEntry?.status === 'Paid') return 'Paid';
   if (monthEntry?.status === 'Partial/Pending') return 'Partial/Pending';
 
@@ -43,13 +43,25 @@ const getMonthDisplayState = (monthEntry, effectiveMode = 'prepaid', ledgerYear 
   if (mIdx < 0) return 'Unpaid';
 
   const rawYear = Number(ledgerYear) > 0 ? Number(ledgerYear) : currentYear;
-  const mYear = (rawYear === currentYear - 1 && currentMonthIdx <= 2 && mIdx <= 2) ? rawYear + 1 : rawYear;
+  const mYear = (rawYear < currentYear && mIdx <= 2) ? rawYear + 1 : rawYear;
   const isCurrent = mYear === currentYear && mIdx === currentMonthIdx;
   const isFuture = mYear > currentYear || (mYear === currentYear && mIdx > currentMonthIdx);
 
   if (effectiveMode === 'postpaid') {
     if (isCurrent) return 'Running';
     if (isFuture) return 'Upcoming';
+    const rawStart = student?.current_session_start || student?.joining_date;
+    if (rawStart) {
+      const startDate = new Date(rawStart);
+      if (!Number.isNaN(startDate.getTime())) {
+        const istStart = new Date(startDate.getTime() + 5.5 * 60 * 60 * 1000);
+        const startYear = istStart.getUTCFullYear();
+        const startMonth = istStart.getUTCMonth();
+        if (mYear < startYear || (mYear === startYear && mIdx < startMonth)) {
+          return 'Not Applicable';
+        }
+      }
+    }
     return 'Unpaid';
   }
   if (isFuture) return 'Upcoming';
@@ -133,18 +145,20 @@ const FeeLedgerPanel = () => {
     let pending = 0;
     let notDue = 0;
     selectedLedger.months.forEach(m => {
-      const mState = getMonthDisplayState(m, effMode, selectedLedger.year);
+      const mState = getMonthDisplayState(m, effMode, selectedLedger.year, selectedLedger.student_id);
       if (mState === 'Paid') paid++;
       else if (mState === 'Partial/Pending') pending++;
-      else if (mState === 'Running' || mState === 'Upcoming') notDue++;
+      else if (mState === 'Running' || mState === 'Upcoming' || mState === 'Not Applicable') notDue++;
       else unpaid++;
     });
     const monthlyFee = selectedLedger.student_id?.is_free_tier ? 0 : (selectedLedger.student_id?.monthly_fee || 0);
     return { paid, unpaid, pending, notDue, monthlyFee };
   }, [selectedLedger, campusBillingMode]);
 
-  // Fetch data
+  // Fetch data (sequence-guarded against rapid rosterScope toggles)
+  const fetchSeqRef = React.useRef(0);
   const fetchData = async () => {
+    const seq = ++fetchSeqRef.current;
     setLoading(true);
     try {
       if (user?.role === 'Student') {
@@ -159,10 +173,13 @@ const FeeLedgerPanel = () => {
           axios.get('/api/system/billing-mode').catch(() => null)
         ]);
         if (modeRes?.data?.billing_mode) {
+          if (seq !== fetchSeqRef.current) return;
           setCampusBillingMode(modeRes.data.billing_mode);
         } else if (res.data.billing_meta?.campus_billing_mode) {
+          if (seq !== fetchSeqRef.current) return;
           setCampusBillingMode(res.data.billing_meta.campus_billing_mode);
         }
+        if (seq !== fetchSeqRef.current) return;
         if (res.data.success) {
           setSelectedLedger(res.data.data);
           setStudentBillingMeta(res.data.billing_meta || null);
@@ -178,6 +195,7 @@ const FeeLedgerPanel = () => {
           axios.get('/api/system/billing-mode').catch(() => null)
         ]);
 
+        if (seq !== fetchSeqRef.current) return;
         const resolvedMode = modeRes?.data?.billing_mode || studentsRes.data?.campus_billing_mode || 'prepaid';
         setCampusBillingMode(resolvedMode);
 
@@ -197,7 +215,9 @@ const FeeLedgerPanel = () => {
                 fee_billing_mode: s.fee_billing_mode || 'inherit',
                 effective_billing_mode: s.effective_billing_mode || (s.fee_billing_mode && s.fee_billing_mode !== 'inherit' ? s.fee_billing_mode : resolvedMode),
                 active_billing_month: s.active_billing_month || null,
-                fee_status: s.fee_status || null
+                fee_status: s.fee_status || null,
+                joining_date: s.joining_date || null,
+                current_session_start: s.current_session_start || null
               }
             };
           }
@@ -242,7 +262,9 @@ const FeeLedgerPanel = () => {
     } catch (err) {
       console.error('Failed to load ledger information:', err);
     } finally {
-      setLoading(false);
+      if (seq === fetchSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -631,11 +653,11 @@ const FeeLedgerPanel = () => {
               </div>
 
               {loading ? (
-                <div className="glass-panel p-4 sm:p-6 rounded-2xl border border-dark-800 p-20 text-center shadow-2xl">
+                <div className="glass-panel py-20 px-6 rounded-2xl border border-dark-800 text-center shadow-2xl">
                   <div className="animate-spin rounded-full h-8 w-8 border-t-2 border-primary-500 mx-auto"></div>
                 </div>
               ) : filteredLedgers.length === 0 ? (
-                <div className="glass-panel p-4 sm:p-6 rounded-2xl border border-dark-800 p-20 text-center text-slate-500 text-sm shadow-2xl">
+                <div className="glass-panel py-20 px-6 rounded-2xl border border-dark-800 text-center text-slate-500 text-sm shadow-2xl">
                   No ledgers matching queries.
                 </div>
               ) : (
@@ -915,7 +937,7 @@ const FeeLedgerPanel = () => {
                       </div>
                       {selectedLedgerStats.notDue > 0 && (
                         <div>
-                          <span className="text-[10px] text-slate-500 block uppercase font-bold tracking-wider">Running</span>
+                          <span className="text-[10px] text-slate-500 block uppercase font-bold tracking-wider">Not Due</span>
                           <span className="text-sm font-extrabold text-sky-400 mt-0.5 block">{selectedLedgerStats.notDue} / 12</span>
                         </div>
                       )}

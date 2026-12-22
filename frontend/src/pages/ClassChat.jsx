@@ -170,6 +170,7 @@ const ClassChat = ({ setAppSidebarOpen }) => {
     handleEndCall,
     toggleMute,
     formatCallDuration,
+    formatRoomLabel,
     allowOnScreenToasts,
     toggleOnScreenToasts
   } = useCall();
@@ -199,9 +200,7 @@ const ClassChat = ({ setAppSidebarOpen }) => {
       if (autoJoinCallState && !activeCall) {
         joinCallInRoom(targetRoomState);
       }
-      if (autoJoinCallState) {
-        navigate(location.pathname, { replace: true, state: { targetRoom: targetRoomState } });
-      }
+      navigate(location.pathname, { replace: true, state: null });
     }
   }, [targetRoomState, autoJoinCallState, activeCall, joinCallInRoom, navigate, location.pathname]);
   const [messages, setMessages] = useState([]);
@@ -588,7 +587,7 @@ const ClassChat = ({ setAppSidebarOpen }) => {
       }
     };
     fetchRooms();
-  }, [user]);
+  }, [user?.id, user?.role, user?.studentProfile?._id, user?.studentProfile?.class_level]);
 
   // Fetch chat history from DB (merges safely with any messages received mid-fetch)
   const fetchChatHistory = async (room, isStillActive = () => true) => {
@@ -884,9 +883,12 @@ const ClassChat = ({ setAppSidebarOpen }) => {
   }, []);
 
   // Clean recording timers and active microphone stream on unmount
+  const isMountedRef = useRef(true);
   const recordingStreamRef = useRef(null);
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
       if (recordingTimerRef.current) clearInterval(recordingTimerRef.current);
       if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
         mediaRecorderRef.current.onstop = null;
@@ -940,6 +942,10 @@ const ClassChat = ({ setAppSidebarOpen }) => {
     try {
       const targetRoomAtStart = currentRoom;
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (!isMountedRef.current) {
+        stream.getTracks().forEach(track => track.stop());
+        return;
+      }
       recordingStreamRef.current = stream;
       audioChunksRef.current = [];
       const mediaRecorder = new MediaRecorder(stream);
@@ -1639,43 +1645,53 @@ const ClassChat = ({ setAppSidebarOpen }) => {
             )}
 
             {/* Incoming Call Notification Banner */}
-            {incomingCall && !activeCall && (
-              <div className="mx-4 mt-3 bg-dark-900/90 backdrop-blur-md border border-primary-500/30 p-4 rounded-2xl flex items-center justify-between gap-4 animate-scaleUp z-30 shadow-2xl shadow-primary-950/20">
-                <div className="flex items-center gap-3">
-                  <div className="p-3.5 rounded-xl bg-primary-600/10 text-primary-400 border border-primary-500/10 relative">
-                    <span className="absolute -top-0.5 -right-0.5 flex h-2 w-2">
-                      <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-                      <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
-                    </span>
-                    <Phone size={20} />
+            {incomingCall && !activeCall && (() => {
+              const targetCallRoom = incomingCall.class_level;
+              const targetCallLabel =
+                roomMetadataMap[targetCallRoom]?.name ||
+                (targetCallRoom === 'ALL'
+                  ? 'All Campus'
+                  : String(targetCallRoom || '').startsWith('BATCH_')
+                    ? 'Special Batch'
+                    : `Class ${targetCallRoom}`);
+              return (
+                <div className="mx-4 mt-3 bg-dark-900/90 backdrop-blur-md border border-primary-500/30 p-4 rounded-2xl flex items-center justify-between gap-4 animate-scaleUp z-30 shadow-2xl shadow-primary-950/20">
+                  <div className="flex items-center gap-3">
+                    <div className="p-3.5 rounded-xl bg-primary-600/10 text-primary-400 border border-primary-500/10 relative">
+                      <span className="absolute -top-0.5 -right-0.5 flex h-2 w-2">
+                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
+                        <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
+                      </span>
+                      <Phone size={20} />
+                    </div>
+                    <div>
+                      <h4 className="text-xs font-bold text-white font-outfit">Active Voice Call</h4>
+                      <p className="text-[11px] text-slate-400 mt-0.5 font-medium leading-none">
+                        {incomingCall.caller_name} is broadcasting in {targetCallLabel} Lounge.
+                      </p>
+                    </div>
                   </div>
-                  <div>
-                    <h4 className="text-xs font-bold text-white font-outfit">Active Voice Call</h4>
-                    <p className="text-[11px] text-slate-400 mt-0.5 font-medium leading-none">
-                      {incomingCall.caller_name} is broadcasting in this Lounge.
-                    </p>
+                  
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={() => setIncomingCall(null)}
+                      className="px-3 py-1.5 rounded-lg bg-transparent hover:bg-dark-950 text-xs font-semibold text-slate-400 hover:text-white border border-dark-850 transition cursor-pointer"
+                    >
+                      Dismiss
+                    </button>
+                    <button
+                      onClick={() => {
+                        joinCallInRoom(targetCallRoom);
+                        setIncomingCall(null);
+                      }}
+                      className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-bold text-white flex items-center gap-1.5 shadow-md shadow-emerald-950/20 transition cursor-pointer"
+                    >
+                      Join Call
+                    </button>
                   </div>
                 </div>
-                
-                <div className="flex items-center gap-2">
-                  <button
-                    onClick={() => setIncomingCall(null)}
-                    className="px-3 py-1.5 rounded-lg bg-transparent hover:bg-dark-950 text-xs font-semibold text-slate-400 hover:text-white border border-dark-850 transition cursor-pointer"
-                  >
-                    Dismiss
-                  </button>
-                  <button
-                    onClick={() => {
-                      handleStartCall(false);
-                      setIncomingCall(null);
-                    }}
-                    className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-bold text-white flex items-center gap-1.5 shadow-md shadow-emerald-950/20 transition cursor-pointer"
-                  >
-                    Join Call
-                  </button>
-                </div>
-              </div>
-            )}
+              );
+            })()}
 
             {/* Message Stream with Wallpaper */}
             <div 
@@ -1766,7 +1782,7 @@ const ClassChat = ({ setAppSidebarOpen }) => {
                               msg.sender_role === 'SuperAdmin' || msg.sender_role === 'Admin'
                                 ? 'bg-indigo-500/15 text-indigo-400 border border-indigo-550/20'
                                 : msg.sender_role === 'Teacher'
-                                  ? 'bg-amber-500/15 text-amber-400 border border-amber-550/20'
+                                  ? 'bg-amber-500/15 text-amber-400 border border-amber-500/20'
                                   : 'bg-primary-500/15 text-primary-400 border border-primary-550/20'
                             }`}>
                               {msg.sender_role === 'SuperAdmin' ? 'Admin' : msg.sender_role}
@@ -2015,7 +2031,7 @@ const ClassChat = ({ setAppSidebarOpen }) => {
                           replyToMessage.sender_role === 'SuperAdmin' || replyToMessage.sender_role === 'Admin'
                             ? 'bg-indigo-500/15 text-indigo-400 border border-indigo-550/20'
                             : replyToMessage.sender_role === 'Teacher'
-                              ? 'bg-amber-500/15 text-amber-400 border border-amber-550/20'
+                              ? 'bg-amber-500/15 text-amber-400 border border-amber-500/20'
                               : 'bg-primary-500/15 text-primary-400 border border-primary-550/20'
                         }`}>
                           {replyToMessage.sender_role === 'SuperAdmin' ? 'Admin' : replyToMessage.sender_role}
@@ -2396,7 +2412,7 @@ const ClassChat = ({ setAppSidebarOpen }) => {
 
       {/* --- PREMIUM CALLING OVERLAY SCREEN --- */}
       {activeCall && !isCallMinimized && (
-        <div className="fixed inset-0 z-[120] bg-dark-950/98 backdrop-blur-lg flex flex-col justify-between p-6 animate-fadeIn text-slate-100 select-none">
+        <div className="fixed inset-0 z-[120] bg-dark-950/[0.98] backdrop-blur-lg flex flex-col justify-between p-6 animate-fadeIn text-slate-100 select-none">
           {/* Ambient Background Glow */}
           <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-96 h-96 rounded-full bg-primary-650/10 blur-[150px] pointer-events-none z-0" />
 
@@ -2436,7 +2452,7 @@ const ClassChat = ({ setAppSidebarOpen }) => {
               </div>
               
               <div className="text-center">
-                <h2 className="text-base font-bold text-white font-outfit">Class {activeCall.room || currentRoom} Lounge Call</h2>
+                <h2 className="text-base font-bold text-white font-outfit">{roomMetadataMap[activeCall.room || currentRoom]?.name || formatRoomLabel(activeCall.room || currentRoom)} Lounge Call</h2>
                 <p className="text-xs text-primary-400 font-semibold mt-1.5">
                   {remoteParticipants > 0
                     ? `Live Audio • ${remoteParticipants + 1} participants connected`

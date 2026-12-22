@@ -105,6 +105,8 @@ class RealtimeSocketManager(
 
     private val lock = Any()
     private var socket: Socket? = null
+    private var currentToken: String = ""
+    private var currentServerUrl: String = ""
     private var joinedRooms: Set<String> = emptySet()
     private var activeChatRoom: String? = null
     private var activeChatHidden: Boolean = false
@@ -124,11 +126,13 @@ class RealtimeSocketManager(
 
         synchronized(lock) {
             joinedRooms = rooms.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
-            if (socket?.connected() == true) {
+            if (socket?.connected() == true && currentToken == token && currentServerUrl == serverUrl) {
                 emitRoomJoins(socket!!, joinedRooms)
                 return
             }
             disconnectLocked()
+            currentToken = token
+            currentServerUrl = serverUrl
 
             try {
                 val opts = IO.Options().apply {
@@ -167,6 +171,8 @@ class RealtimeSocketManager(
         socket?.off()
         socket?.disconnect()
         socket = null
+        currentToken = ""
+        currentServerUrl = ""
         _isConnected.value = false
     }
 
@@ -334,7 +340,12 @@ class RealtimeSocketManager(
         s.on(Socket.EVENT_CONNECT_ERROR) { args ->
             if (socket !== s) return@on
             _isConnected.value = false
-            Log.w(TAG, "Socket error: ${args.firstOrNull()}")
+            val rawErr = args.firstOrNull()?.toString().orEmpty()
+            Log.w(TAG, "Socket error: $rawErr")
+            val lower = rawErr.lowercase()
+            if (lower.contains("invalid") || lower.contains("expired") || lower.contains("authentication") || lower.contains("inactive") || lower.contains("invalidated")) {
+                s.disconnect()
+            }
         }
 
         s.on("new_message") { args ->

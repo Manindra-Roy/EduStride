@@ -16,6 +16,9 @@ import {
   appendBiometricExitRemark
 } from '../services/attendanceSync.js';
 import { dispatchGateNotification } from '../services/gateNotifier.js';
+import { createLogger } from '../utils/logger.js';
+
+const gateLog = createLogger('GATE');
 
 const router = express.Router();
 
@@ -291,6 +294,7 @@ const authenticateDevice = async (req, res, next) => {
     const device = await BiometricDevice.findOne({ device_id: deviceId });
 
     if (!device || !timingSafeEquals(device.api_key, String(apiKey).trim())) {
+      gateLog.warn('Invalid device credentials', { deviceId, ip: req.ip, reqId: req.requestId });
       return res.status(401).json({ success: false, message: 'Invalid device credentials' });
     }
 
@@ -304,6 +308,11 @@ const authenticateDevice = async (req, res, next) => {
 // ============================================================================
 // PART A: ESP32 HARDWARE DEVICE ENDPOINTS (x-device-id & x-device-key)
 // ============================================================================
+
+const parseStrictInt = (v) =>
+  v !== undefined && v !== null && String(v).trim() !== '' && Number.isInteger(Number(v))
+    ? Number(v)
+    : null;
 
 // @route   GET /api/biometric/device/status
 // @desc    ESP32 heartbeat & command polling endpoint (uses lightweight updateOne on routine ticks)
@@ -319,9 +328,9 @@ router.get('/device/status', authenticateDevice, async (req, res, next) => {
       const cleanFw = String(firmware).slice(0, 40);
       if (cleanFw !== device.firmware_version) updatePatch.firmware_version = cleanFw;
     }
-    if (templates !== undefined && !isNaN(Number(templates))) {
-      const cleanTpl = Number(templates);
-      if (cleanTpl !== device.total_templates) updatePatch.total_templates = cleanTpl;
+    const cleanTpl = parseStrictInt(templates);
+    if (cleanTpl !== null && cleanTpl >= 0 && cleanTpl !== device.total_templates) {
+      updatePatch.total_templates = cleanTpl;
     }
     if (tray) {
       const cleanTray = normalizeTrayState(tray);
@@ -662,29 +671,7 @@ router.post('/device/scan', authenticateDevice, async (req, res, next) => {
         durationMinutes = Math.max(0, Math.round((scanTime.getTime() - new Date(lastPriorLog.timestamp).getTime()) / 60000));
       }
 
-      // Automatically sync with the existing Attendance system on ENTRY (if enabled on device)
-      let attendanceMarked = false;
-      let attendanceSession = '';
-
-      if (eventType === 'ENTRY' && device.auto_mark_attendance) {
-        try {
-          const syncResult = await markBiometricAttendancePresent(
-            student,
-            ist.dateStr,
-            ist.time12Str,
-            ist.totalMinutes,
-            device.pinned_session_name
-          );
-          attendanceMarked = syncResult.marked;
-          attendanceSession = syncResult.session_name;
-        } catch (attErr) {
-          console.error('[Biometric Auto-Attendance Error]:', attErr.message);
-        }
-      } else if (eventType === 'EXIT' && device.auto_mark_attendance) {
-        attendanceSession = lastPriorLog?.attendance_session || '';
-        appendBiometricExitRemark(student, ist.dateStr, ist.time12Str, attendanceSession).catch(() => {});
-      }
-
+      // Create GateEntryLog FIRST so duplicate/failed scan_id never mutates Attendance
       const logPayload = {
         student: student._id,
         device_id: device.device_id,
@@ -695,8 +682,8 @@ router.post('/device/scan', authenticateDevice, async (req, res, next) => {
         timestamp: scanTime,
         paired_entry_time: pairedEntryTime,
         duration_minutes: durationMinutes,
-        attendance_marked: attendanceMarked,
-        attendance_session: attendanceSession
+        attendance_marked: false,
+        attendance_session: eventType === 'EXIT' ? (lastPriorLog?.attendance_session || '') : ''
       };
       if (cleanScanId) {
         logPayload.scan_id = cleanScanId;
@@ -732,6 +719,46 @@ router.post('/device/scan', authenticateDevice, async (req, res, next) => {
         throw createErr;
       }
 
+      // Automatically sync with the existing Attendance system AFTER GateEntryLog commit
+      let attendanceMarked = false;
+      let attendanceSession = logPayload.attendance_session;
+
+      if (eventType === 'ENTRY' && device.auto_mark_attendance) {
+        try {
+          const syncResult = await markBiometricAttendancePresent(
+            student,
+            ist.dateStr,
+            ist.time12Str,
+            ist.totalMinutes,
+            device.pinned_session_name
+          );
+          attendanceMarked = syncResult.marked;
+          attendanceSession = syncResult.session_name;
+          if (attendanceMarked || attendanceSession) {
+            await GateEntryLog.updateOne(
+              { _id: logDoc._id },
+              { $set: { attendance_marked: attendanceMarked, attendance_session: attendanceSession } }
+            );
+            logDoc.attendance_marked = attendanceMarked;
+            logDoc.attendance_session = attendanceSession;
+          }
+        } catch (attErr) {
+          gateLog.error('Auto-attendance sync error', { student: student.name, err: attErr });
+        }
+      } else if (eventType === 'EXIT' && device.auto_mark_attendance) {
+        appendBiometricExitRemark(student, ist.dateStr, ist.time12Str, attendanceSession).catch(() => {});
+      }
+
+      gateLog.info(`Scan ${eventType}`, {
+        device: device.device_id,
+        student: student.name,
+        class: student.class_level,
+        slot: slotId,
+        conf: confidenceVal,
+        att: attendanceMarked,
+        replay: Boolean(req.body?.offline_replay)
+      });
+
       // Dispatch parent notifications (Push + Email + optional SMS/WA) asynchronously unless paused
       dispatchGateNotification({
         logDoc,
@@ -740,7 +767,7 @@ router.post('/device/scan', authenticateDevice, async (req, res, next) => {
         dateStr: ist.dateStr,
         sendParentAlerts: device.parent_alerts_enabled !== false
       }).catch(err => {
-        console.error('[Biometric Gate Notification Dispatch Error]:', err.message);
+        gateLog.error('Gate notification dispatch error', { student: student.name, err });
       });
 
       return {
@@ -843,8 +870,8 @@ router.post('/device/command-ack', authenticateDevice, async (req, res, next) =>
       // Enrich duplicate-finger rejection with the actual enrolled student's name & class
       let enrichedMessage = message || '';
       let duplicateStudentName = '';
-      if (duplicate_slot_id !== undefined && Number.isInteger(Number(duplicate_slot_id))) {
-        const dupSlot = Number(duplicate_slot_id);
+      const dupSlot = parseStrictInt(duplicate_slot_id);
+      if (dupSlot !== null && dupSlot >= 1) {
         const dupTemplate = await FingerprintTemplate.findOne({
           device_id: device.device_id,
           slot_id: dupSlot
@@ -1053,11 +1080,8 @@ router.post('/device/sync-slots', authenticateDevice, async (req, res, next) => 
 
       const sensorVerified = req.body?.sensor_verified === true;
       const confirmEmpty = req.body?.confirm_empty === true;
-      const hasReportedCount =
-        req.body?.sensor_template_count !== undefined &&
-        req.body?.sensor_template_count !== null &&
-        Number.isInteger(Number(req.body.sensor_template_count));
-      const reportedSensorCount = hasReportedCount ? Number(req.body.sensor_template_count) : null;
+      const parsedSensorCount = parseStrictInt(req.body?.sensor_template_count);
+      const reportedSensorCount = parsedSensorCount !== null && parsedSensorCount >= 0 ? parsedSensorCount : null;
 
       // Guard against partial UART reads reporting fewer slots than the sensor's own template counter
       if (sensorVerified && reportedSensorCount !== null && reportedSensorCount > hwSlotSet.size) {
@@ -1445,10 +1469,12 @@ router.delete('/devices/:deviceId/templates/:studentId', protect, authorize('Sup
       }
 
       const filter = { device_id: deviceId, student: studentId };
-      if (slot_id !== undefined && Number.isInteger(Number(slot_id))) {
-        filter.slot_id = Number(slot_id);
-      } else if (finger_index !== undefined && Number.isInteger(Number(finger_index))) {
-        filter.finger_index = Number(finger_index);
+      const parsedSlotId = parseStrictInt(slot_id);
+      const parsedFingerIdx = parseStrictInt(finger_index);
+      if (parsedSlotId !== null && parsedSlotId >= 1) {
+        filter.slot_id = parsedSlotId;
+      } else if (parsedFingerIdx !== null && parsedFingerIdx >= 1 && parsedFingerIdx <= 3) {
+        filter.finger_index = parsedFingerIdx;
       }
 
       const templatesToRemove = await FingerprintTemplate.find(filter).populate('student', 'name');

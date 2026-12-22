@@ -15,6 +15,9 @@ import { sendEmail, buildMailFrom } from '../services/mailService.js';
 import { getISTParts } from '../services/attendanceSync.js';
 import { escapeHtml } from '../utils/html.js';
 import { verifyFileMagicBytes } from '../utils/fileValidation.js';
+import { createLogger } from '../utils/logger.js';
+
+const mailLog = createLogger('MAIL');
 
 const router = express.Router();
 
@@ -49,7 +52,7 @@ const storage = multer.diskStorage({
 const fileFilter = (req, file, cb) => {
   const allowedExtensions = ['.pdf', '.doc', '.docx', '.txt', '.png', '.jpg', '.jpeg', '.webp'];
   const ext = path.extname(file.originalname).toLowerCase();
-  const mime = (file.mimetype || '').toLowerCase();
+  const mime = (file.mimetype || '').split(';')[0].trim().toLowerCase();
   if (allowedExtensions.includes(ext) && ALLOWED_BATCH_MIMES.has(mime)) {
     cb(null, true);
   } else {
@@ -176,7 +179,12 @@ const computeBatchWithStats = (batch, { isStudent = false, selfStudentId = '' } 
       })
     : studentStats;
 
-  // For Student role, filter attendance_records and test_scores to ONLY their own entries
+  // For Student role, hide unpublished Drafting lessons and restrict records/scores to their own entries
+  if (isStudent) {
+    batchObj.extra_lessons = (batchObj.extra_lessons || []).filter(
+      l => l.workflow_stage !== 'Drafting'
+    );
+  }
   if (isStudent && selfStudentId) {
     batchObj.attendance_records = (batchObj.attendance_records || []).map(att => ({
       ...att,
@@ -345,6 +353,7 @@ router.put('/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, res,
     }
 
     const fieldsToUpdate = {};
+    const previousStudentIds = new Set((batch.students || []).map(s => s.toString()));
     if (name) fieldsToUpdate.name = name;
     if (subject) fieldsToUpdate.subject = subject;
     if (description !== undefined) fieldsToUpdate.description = description;
@@ -366,6 +375,20 @@ router.put('/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, res,
     })
       .populate('instructor', 'email role profile_pic')
       .populate('students', 'name roll_number class_level');
+
+    if (Array.isArray(students)) {
+      const nextStudentIds = new Set((batch.students || []).map(s => String(s._id || s)));
+      const removedStudentIds = Array.from(previousStudentIds).filter(id => !nextStudentIds.has(id));
+      if (removedStudentIds.length > 0) {
+        const removedUsers = await User.find({ studentProfile: { $in: removedStudentIds } }).select('_id').lean();
+        const io = getIO();
+        if (io) {
+          for (const u of removedUsers) {
+            io.in(`AUTH_USER_${u._id}`).socketsLeave(`BATCH_${batch._id}`);
+          }
+        }
+      }
+    }
 
     res.json({
       success: true,
@@ -395,11 +418,31 @@ router.delete('/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, r
       .filter(lesson => isOwnedUploadAsset(lesson))
       .map(lesson => lesson.file_url);
 
+    const batchRoomFilter = { class_level: { $in: [`BATCH_${batch._id}`, String(batch._id)] } };
+    const chatMessagesWithAttachments = await ChatMessage.find({
+      ...batchRoomFilter,
+      message_text: /"isAttachment":true/
+    }).select('message_text').lean();
+    for (const msg of chatMessagesWithAttachments) {
+      try {
+        const parsed = JSON.parse(msg.message_text);
+        const content = parsed?.isAttachment === true ? String(parsed.content || '').trim() : '';
+        if (content.startsWith('/uploads/chat/') || (content.includes('res.cloudinary.com/') && content.includes('chat_attachments'))) {
+          assetUrlsToDelete.push(content);
+        }
+      } catch {
+        // ignore non-JSON message
+      }
+    }
+
     // Commit DB deletions FIRST so a DB failure never leaves dead asset URLs
     await SpecialBatch.findByIdAndDelete(req.params.id);
-    await ChatMessage.deleteMany({
-      class_level: { $in: [`BATCH_${batch._id}`, String(batch._id)] }
-    });
+    await ChatMessage.deleteMany(batchRoomFilter);
+
+    const io = getIO();
+    if (io) {
+      io.socketsLeave(`BATCH_${batch._id}`);
+    }
 
     for (const fileUrl of assetUrlsToDelete) {
       await deleteFromCloud(fileUrl).catch(() => {});
@@ -472,6 +515,11 @@ router.delete('/:id/students/:studentId', protect, authorize('SuperAdmin', 'Teac
 
     batch.students = batch.students.filter(s => s.toString() !== req.params.studentId);
     await batch.save();
+
+    const removedUser = await User.findOne({ studentProfile: req.params.studentId }).select('_id').lean();
+    if (removedUser) {
+      getIO()?.in(`AUTH_USER_${removedUser._id}`).socketsLeave(`BATCH_${batch._id}`);
+    }
 
     const updatedBatch = await SpecialBatch.findById(req.params.id)
       .populate('instructor', 'email role profile_pic')
@@ -559,9 +607,10 @@ router.post('/:id/extra-lessons', protect, authorize('SuperAdmin', 'Teacher'), u
 
     await batch.save();
 
-    // Broadcast enriched new study material event via Socket.IO
+    const resolvedStage = workflow_stage || 'Notes Distributed';
+    // Broadcast enriched new study material event via Socket.IO (skip unpublished drafts)
     const io = getIO();
-    if (io) {
+    if (io && resolvedStage !== 'Drafting') {
       io.to(`BATCH_${batch._id}`).emit('new_study_material', {
         batchId: String(batch._id),
         batch_name: batch.name,
@@ -1009,7 +1058,7 @@ router.post('/:id/trigger-report', protect, authorize('SuperAdmin', 'Teacher'), 
         });
         sentCount++;
       } catch (err) {
-        console.error(`Failed to send email to ${targetEmail}:`, err.message);
+        mailLog.error('Batch progress email failed', { to: targetEmail, student: student.name, err });
         errors.push(`${student.name}: ${err.message}`);
       }
     }

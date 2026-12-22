@@ -1036,11 +1036,12 @@ private fun BulkAttendanceDialog(
     val api = EduStrideApp.instance.apiClient.api
     val scope = rememberCoroutineScope()
 
+    val activeStudents = remember(students) { students.filter { it.status.equals("Active", true) } }
     var date by remember { mutableStateOf(IstTime.todayIso()) }
     var sessionName by remember { mutableStateOf("Session 1") }
     var customSession by remember { mutableStateOf("") }
     var availableSessions by remember { mutableStateOf<List<AvailableSessionDto>>(emptyList()) }
-    var statusMap by remember { mutableStateOf(students.associate { it.id to "Present" }) }
+    var statusMap by remember(activeStudents) { mutableStateOf(activeStudents.associate { it.id to "Present" }) }
     var saving by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
@@ -1049,9 +1050,12 @@ private fun BulkAttendanceDialog(
             safeApiCall { api.getBulkAttendance(classLevel, date, targetSession) }.onSuccess { resp ->
                 availableSessions = resp.availableSessions
                 sessionName = resp.sessionName
-                val map = students.associate { it.id to "Present" }.toMutableMap()
+                val activeIds = activeStudents.map { it.id }.toSet()
+                val map = activeStudents.associate { it.id to "Present" }.toMutableMap()
                 if (resp.exists) {
-                    resp.records.forEach { r -> map[r.studentId] = r.status }
+                    resp.records.forEach { r ->
+                        if (r.studentId in activeIds) map[r.studentId] = r.status
+                    }
                 }
                 statusMap = map
             }
@@ -1093,14 +1097,14 @@ private fun BulkAttendanceDialog(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(customSession, { customSession = it }, label = { Text("Extra Class Session (optional)") }, singleLine = true, modifier = Modifier.weight(1f))
                     TextButton(onClick = {
-                        val allPresent = statusMap.values.all { it == "Present" }
-                        statusMap = students.associate { it.id to if (allPresent) "Absent" else "Present" }
+                        val allPresent = activeStudents.all { (statusMap[it.id] ?: "Present") == "Present" }
+                        statusMap = activeStudents.associate { it.id to if (allPresent) "Absent" else "Present" }
                     }) { Text("Toggle All") }
                 }
 
                 Spacer(Modifier.height(10.dp))
                 LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(students.filter { it.status.equals("Active", true) }, key = { it.id }) { st ->
+                    items(activeStudents, key = { it.id }) { st ->
                         val curStatus = statusMap[st.id] ?: "Present"
                         val isPresent = curStatus == "Present"
                         EduCard(
@@ -1136,8 +1140,9 @@ private fun BulkAttendanceDialog(
                             saving = true
                             errorMsg = null
                             val finalSession = customSession.trim().ifEmpty { sessionName }
-                            val listPayload = statusMap.map { (id, st) ->
-                                mapOf("student_id" to id, "status" to st, "attended" to (st == "Present" || st == "Late"))
+                            val listPayload = activeStudents.map { st ->
+                                val stStatus = statusMap[st.id] ?: "Present"
+                                mapOf("student_id" to st.id, "status" to stStatus, "attended" to (stStatus == "Present" || stStatus == "Late"))
                             }
                             safeApiCall("Failed to save attendance") {
                                 api.saveBulkAttendance(

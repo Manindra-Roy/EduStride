@@ -186,6 +186,10 @@ private fun StaffGateConsoleView(session: AppSessionState, user: UserDto) {
     }
 
     LaunchedEffect(user.id, dateFilter, classFilter, eventFilter, selectedDeviceId) { loadAll() }
+    LaunchedEffect(search) {
+        delay(300L)
+        loadAll()
+    }
 
     // Adaptive polling + real-time Socket.IO events
     LaunchedEffect(selectedDeviceId) {

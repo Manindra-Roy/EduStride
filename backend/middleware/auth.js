@@ -17,8 +17,10 @@ export const protect = async (req, res, next) => {
       if ((decoded.tv ?? 0) !== (req.user.tokenVersion || 0)) {
         return res.status(401).json({ success: false, message: 'Session expired or invalidated. Please log in again.' });
       }
-      if (req.user.role === 'Student' && req.user.studentProfile) {
-        const studentDoc = await Student.findById(req.user.studentProfile).select('status').lean();
+      if (req.user.role === 'Student') {
+        const studentDoc = req.user.studentProfile
+          ? await Student.findById(req.user.studentProfile).select('status').lean()
+          : null;
         if (!studentDoc || studentDoc.status !== 'Active') {
           return res.status(403).json({ success: false, message: 'This student account is inactive or graduated. Please contact administration.' });
         }

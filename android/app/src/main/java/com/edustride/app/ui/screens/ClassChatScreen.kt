@@ -92,13 +92,18 @@ fun ClassChatScreen(
         list
     }
 
-    var activeRoom by remember(initialRoom, rooms) {
+    var activeRoom by remember(initialRoom) {
         mutableStateOf(
             initialRoom?.takeIf { it.isNotBlank() }
                 ?: rooms.firstOrNull()?.roomKey
                 ?: session.classes.firstOrNull()?.uppercase()
                 ?: "VII"
         )
+    }
+    LaunchedEffect(rooms) {
+        if (activeRoom.isBlank() && rooms.isNotEmpty()) {
+            activeRoom = rooms.first().roomKey
+        }
     }
 
     var messages by remember { mutableStateOf<List<ChatMessageDto>>(emptyList()) }
@@ -147,9 +152,13 @@ fun ClassChatScreen(
     val listState = rememberLazyListState()
 
     fun stopPlayback() {
-        try { mediaPlayer?.stop(); mediaPlayer?.release() } catch (_: Exception) {}
+        val mp = mediaPlayer
         mediaPlayer = null
         playingMsgId = null
+        if (mp != null) {
+            try { mp.stop() } catch (_: Exception) {}
+            finally { try { mp.release() } catch (_: Exception) {} }
+        }
     }
 
     fun togglePlayVoice(msgId: String, url: String) {
@@ -175,9 +184,11 @@ fun ClassChatScreen(
     }
 
     fun startVoiceRecording() {
+        var outFile: File? = null
+        var rec: MediaRecorder? = null
         try {
-            val outFile = File(context.cacheDir, "voice_${System.currentTimeMillis()}.m4a")
-            val rec = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) MediaRecorder(context) else @Suppress("DEPRECATION") MediaRecorder()
+            outFile = File(context.cacheDir, "voice_${System.currentTimeMillis()}.m4a")
+            rec = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) MediaRecorder(context) else @Suppress("DEPRECATION") MediaRecorder()
             rec.apply {
                 setAudioSource(MediaRecorder.AudioSource.MIC)
                 setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
@@ -193,6 +204,10 @@ fun ClassChatScreen(
             recordingSeconds = 0
             isRecording = true
         } catch (_: Exception) {
+            try { rec?.release() } catch (_: Exception) {}
+            outFile?.delete()
+            mediaRecorder = null
+            recordedFile = null
             Toast.makeText(context, "Microphone unavailable", Toast.LENGTH_SHORT).show()
             isRecording = false
         }
@@ -201,8 +216,13 @@ fun ClassChatScreen(
     fun stopAndSendVoice(send: Boolean) {
         val file = recordedFile
         val dur = recordingSeconds
-        try { mediaRecorder?.stop(); mediaRecorder?.release() } catch (_: Exception) {}
+        val rec = mediaRecorder
         mediaRecorder = null
+        recordedFile = null
+        if (rec != null) {
+            try { rec.stop() } catch (_: Exception) {}
+            finally { try { rec.release() } catch (_: Exception) {} }
+        }
         isRecording = false
         recordingSeconds = 0
         if (!send || file == null || !file.exists()) {
@@ -277,6 +297,9 @@ fun ClassChatScreen(
 
     // Load room history from Room cache + network & join chat presence
     LaunchedEffect(activeRoom) {
+        members = emptyList()
+        typingUsers = emptyMap()
+        replyTarget = null
         val normalized = CacheRepository.normalizeRoomKey(activeRoom)
         messages = cache.getCachedMessages(normalized)
         socket.joinChatRoom(normalized, user.isStaff && stealthMode)

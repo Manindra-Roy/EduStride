@@ -594,8 +594,10 @@ class NativeVoiceCallManager(
             mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
             mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", "true"))
         }
-        localAudioSource?.dispose()
         localAudioTrack?.dispose()
+        localAudioTrack = null
+        localAudioSource?.dispose()
+        localAudioSource = null
         val source = factory.createAudioSource(constraints)
         val track = factory.createAudioTrack(LOCAL_AUDIO_TRACK_ID, source)
         track.setEnabled(true)
@@ -643,6 +645,7 @@ class NativeVoiceCallManager(
         )
         publishParticipantsLocked()
 
+        var createdPc: PeerConnection? = null
         val pc = factory.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
             override fun onIceCandidate(candidate: IceCandidate?) {
                 if (candidate == null) return
@@ -680,7 +683,7 @@ class NativeVoiceCallManager(
 
             override fun onConnectionChange(newState: PeerConnection.PeerConnectionState?) {
                 webrtcExecutor.execute {
-                    if (!peerConnections.containsKey(peer.socketId)) return@execute
+                    if (createdPc == null || peerConnections[peer.socketId] !== createdPc) return@execute
                     when (newState) {
                         PeerConnection.PeerConnectionState.CONNECTED -> {
                             peerMetaMap[peer.socketId]?.let { cur ->
@@ -699,7 +702,7 @@ class NativeVoiceCallManager(
 
             override fun onIceConnectionChange(newState: PeerConnection.IceConnectionState?) {
                 webrtcExecutor.execute {
-                    if (!peerConnections.containsKey(peer.socketId)) return@execute
+                    if (createdPc == null || peerConnections[peer.socketId] !== createdPc) return@execute
                     if (newState == PeerConnection.IceConnectionState.CONNECTED ||
                         newState == PeerConnection.IceConnectionState.COMPLETED
                     ) {
@@ -727,6 +730,7 @@ class NativeVoiceCallManager(
             pc.addTrack(track, listOf(LOCAL_STREAM_ID))
         }
 
+        createdPc = pc
         peerConnections[peer.socketId] = pc
         return pc
     }

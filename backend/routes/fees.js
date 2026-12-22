@@ -10,6 +10,9 @@ import {
   classifyLedgerMonthBillingState
 } from '../services/billingService.js';
 import { getISTParts } from '../services/attendanceSync.js';
+import { createLogger } from '../utils/logger.js';
+
+const feeLog = createLogger('FEES');
 
 const router = express.Router();
 
@@ -174,7 +177,7 @@ router.get('/ledger/:student_id', protect, async (req, res, next) => {
 // @access  Private (SuperAdmin/Teacher)
 router.put('/manual', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
-    const { student_id, month_name, status, amount_paid, transaction_method, receipt_id } = req.body;
+    const { student_id, month_name, status, amount_paid, transaction_method, receipt_id } = req.body || {};
 
     if (typeof student_id !== 'string' || typeof month_name !== 'string' || typeof status !== 'string') {
       res.status(400);
@@ -208,7 +211,8 @@ router.put('/manual', protect, authorize('SuperAdmin', 'Teacher'), async (req, r
         'months.$.payment_date': null,
         'months.$.amount_paid': 0,
         'months.$.receipt_id': null,
-        'months.$.transaction_method': null
+        'months.$.transaction_method': null,
+        'months.$.transactions': []
       };
     } else {
       const parsedAmount = amount_paid === undefined || amount_paid === null || amount_paid === ''
@@ -237,6 +241,14 @@ router.put('/manual', protect, authorize('SuperAdmin', 'Teacher'), async (req, r
       { $set: updateFields },
       { new: true }
     ).populate('student_id');
+
+    feeLog.info('Manual fee update', {
+      studentId: student_id,
+      month: month_name,
+      status,
+      amount: status === 'Unpaid' ? 0 : updateFields['months.$.amount_paid'],
+      by: req.user?.email
+    });
 
     res.json({ success: true, data: populatedLedger });
   } catch (error) {
@@ -291,6 +303,10 @@ router.put('/arrears', protect, authorize('SuperAdmin', 'Teacher'), async (req, 
       const currentBalance = Number(ledger.arrears_balance) || 0;
       const currentPaid = Number(ledger.arrears_paid) || 0;
       const remaining = Math.max(0, currentBalance - currentPaid);
+      if (ledger.arrears_status !== 'Pending' || remaining <= 0) {
+        res.status(400);
+        throw new Error('No pending arrears balance to pay');
+      }
       const parsedAmount = amount === undefined || amount === null || amount === ''
         ? remaining
         : Number(amount);
@@ -309,6 +325,14 @@ router.put('/arrears', protect, authorize('SuperAdmin', 'Teacher'), async (req, 
     }
 
     await ledger.save();
+    feeLog.info('Arrears updated', {
+      studentId: student_id.trim(),
+      action,
+      balance: ledger.arrears_balance,
+      paid: ledger.arrears_paid,
+      status: ledger.arrears_status,
+      by: req.user?.email
+    });
     const populatedLedger = await FeeLedger.findById(ledger._id).populate('student_id');
     res.json({ success: true, data: populatedLedger });
   } catch (error) {
@@ -331,16 +355,37 @@ router.post('/webhook', async (req, res, next) => {
 
     const providedSignature = req.headers['x-webhook-signature'] || req.headers['x-razorpay-signature'];
     const rawPayload = req.rawBody || Buffer.from(JSON.stringify(req.body || {}), 'utf8');
-    if (!verifyWebhookSignature(rawPayload, providedSignature, webhookSecret.trim())) {
-      return res.status(401).json({ success: false, message: 'Invalid webhook signature' });
-    }
+    const secret = webhookSecret.trim();
 
     // Replay-window check (mandatory in production, validated whenever provided)
-    const rawTs = req.headers['x-webhook-timestamp'] || req.body?.timestamp;
-    const hasTs = rawTs !== undefined && rawTs !== null && String(rawTs).trim() !== '';
+    const headerTs = req.headers['x-webhook-timestamp'];
+    const bodyTs = req.body?.timestamp;
+    const hasHeaderTs = headerTs !== undefined && headerTs !== null && String(headerTs).trim() !== '';
+    const hasBodyTs = bodyTs !== undefined && bodyTs !== null && String(bodyTs).trim() !== '';
+    const rawTs = hasHeaderTs ? headerTs : bodyTs;
+    const hasTs = hasHeaderTs || hasBodyTs;
+
     if (!hasTs && process.env.NODE_ENV === 'production') {
       return res.status(400).json({ success: false, message: 'Missing required x-webhook-timestamp header' });
     }
+
+    // Bind x-webhook-timestamp into the HMAC check so unsigned header swaps cannot bypass replay protection
+    let sigValid = false;
+    if (hasHeaderTs) {
+      const signedWithTs = Buffer.from(`${String(headerTs).trim()}.${rawPayload.toString('utf8')}`, 'utf8');
+      sigValid = verifyWebhookSignature(signedWithTs, providedSignature, secret);
+      if (!sigValid && hasBodyTs && String(bodyTs).trim() === String(headerTs).trim()) {
+        sigValid = verifyWebhookSignature(rawPayload, providedSignature, secret);
+      }
+    } else {
+      sigValid = verifyWebhookSignature(rawPayload, providedSignature, secret);
+    }
+
+    if (!sigValid) {
+      feeLog.warn('Webhook rejected: invalid signature', { ip: req.ip, reqId: req.requestId });
+      return res.status(401).json({ success: false, message: 'Invalid webhook signature' });
+    }
+
     if (hasTs) {
       const numericTs = Number(rawTs);
       const tsMs = numericTs > 1e12 ? numericTs : numericTs * 1000;
@@ -380,6 +425,7 @@ router.post('/webhook', async (req, res, next) => {
 
     const existingReceipt = (ledger.months || []).find(hasReceipt);
     if (existingReceipt) {
+      feeLog.info('Webhook duplicate skipped', { studentId: student_id, month: month_name, receiptId: cleanReceiptId });
       return res.status(200).json({
         success: true,
         duplicate: true,
@@ -396,23 +442,23 @@ router.post('/webhook', async (req, res, next) => {
     const now = new Date();
     const methodLabel = payment_method ? String(payment_method).trim() : 'Online Gateway';
 
-    // Atomic $inc + $push prevents concurrent partial-payment lost updates AND duplicate retry double-credits
+    // Atomic $inc + $push with arrayFilters prevents positional-$ misbinding, lost updates, AND duplicate retry double-credits
     const updatedLedger = await FeeLedger.findOneAndUpdate(
       {
         student_id,
-        'months.month_name': month_name,
+        months: { $elemMatch: { month_name } },
         'months.receipt_id': { $ne: cleanReceiptId },
         'months.transactions.receipt_id': { $ne: cleanReceiptId }
       },
       {
-        $inc: { 'months.$.amount_paid': parsedAmount },
+        $inc: { 'months.$[m].amount_paid': parsedAmount },
         $set: {
-          'months.$.payment_date': now,
-          'months.$.receipt_id': cleanReceiptId,
-          'months.$.transaction_method': methodLabel
+          'months.$[m].payment_date': now,
+          'months.$[m].receipt_id': cleanReceiptId,
+          'months.$[m].transaction_method': methodLabel
         },
         $push: {
-          'months.$.transactions': {
+          'months.$[m].transactions': {
             receipt_id: cleanReceiptId,
             amount: parsedAmount,
             payment_date: now,
@@ -420,7 +466,10 @@ router.post('/webhook', async (req, res, next) => {
           }
         }
       },
-      { new: true }
+      {
+        new: true,
+        arrayFilters: [{ 'm.month_name': month_name }]
+      }
     ).lean();
 
     if (!updatedLedger) {
@@ -441,13 +490,28 @@ router.post('/webhook', async (req, res, next) => {
       : 'Partial/Pending';
 
     if (updatedMonth && updatedMonth.status !== computedStatus) {
+      const statusElemMatch = computedStatus === 'Paid'
+        ? (expectedMonthlyFee <= 0 ? { month_name } : { month_name, amount_paid: { $gte: expectedMonthlyFee } })
+        : { month_name, amount_paid: { $lt: expectedMonthlyFee }, status: { $ne: 'Paid' } };
+
       const statusUpdated = await FeeLedger.findOneAndUpdate(
-        { student_id, 'months.month_name': month_name },
-        { $set: { 'months.$.status': computedStatus } },
-        { new: true }
+        { student_id, months: { $elemMatch: statusElemMatch } },
+        { $set: { 'months.$[m].status': computedStatus } },
+        {
+          new: true,
+          arrayFilters: [{ 'm.month_name': month_name }]
+        }
       ).lean();
       updatedMonth = (statusUpdated?.months || []).find(m => m.month_name === month_name) || updatedMonth;
     }
+
+    feeLog.info('Webhook payment processed', {
+      studentId: student_id,
+      month: month_name,
+      amount: parsedAmount,
+      receiptId: cleanReceiptId,
+      status: updatedMonth?.status
+    });
 
     res.status(200).json({
       success: true,

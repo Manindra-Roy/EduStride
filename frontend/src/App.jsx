@@ -244,44 +244,50 @@ const Layout = () => {
 const AppContent = () => {
   const { user, token, loading } = useAuth();
   const [showPreloader, setShowPreloader] = useState(true);
+  const systemThemeRef = useRef(null);
 
   // Apply saved theme immediately on mount to eliminate initial accent flash
   useEffect(() => {
     const saved = getSavedThemeAccent();
-    if (saved) applyThemeAccent(saved);
+    if (saved) applyThemeAccent(saved, { persist: false });
   }, []);
 
   useEffect(() => {
-    const applyActiveTheme = async () => {
-      let activeColor = getSavedThemeAccent() || 'indigo';
+    const applyActiveTheme = async (forceRefresh = false) => {
+      let activeColor = systemThemeRef.current || 'indigo';
+      let hasSystemTheme = systemThemeRef.current !== null;
 
-      try {
-        const sysResponse = await axios.get('/api/system/theme');
-        if (sysResponse.data.success) {
-          activeColor = sysResponse.data.theme_color;
+      if (forceRefresh || systemThemeRef.current === null) {
+        try {
+          const sysResponse = await axios.get('/api/system/theme', forceRefresh ? { skipDedup: true } : undefined);
+          if (sysResponse.data.success && sysResponse.data.theme_color) {
+            activeColor = sysResponse.data.theme_color;
+            systemThemeRef.current = activeColor;
+            hasSystemTheme = true;
+          }
+        } catch (err) {
+          console.error('Failed to fetch system default theme', err);
         }
-      } catch (err) {
-        console.error('Failed to fetch system default theme', err);
       }
 
       if (user) {
         if (user.theme_color) {
           activeColor = user.theme_color;
         }
+        applyThemeAccent(activeColor, { persist: true });
       } else {
-        const localColor = getSavedThemeAccent();
-        if (localColor) {
-          activeColor = localColor;
+        if (!hasSystemTheme) {
+          const localColor = getSavedThemeAccent();
+          if (localColor) activeColor = localColor;
         }
+        applyThemeAccent(activeColor, { persist: false });
       }
-
-      applyThemeAccent(activeColor);
     };
 
-    applyActiveTheme();
+    applyActiveTheme(false);
 
     const handleSystemThemeUpdate = () => {
-      applyActiveTheme();
+      applyActiveTheme(true);
     };
 
     window.addEventListener('systemThemeUpdated', handleSystemThemeUpdate);

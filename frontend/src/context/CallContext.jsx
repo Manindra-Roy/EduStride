@@ -83,7 +83,18 @@ export const CallProvider = ({ children }) => {
   const pendingIceCandidatesRef = useRef(new Map()); // Map<socketId, RTCIceCandidateInit[]>
   const startingCallRef = useRef(false);
   const activeCallsMapRef = useRef(new Map()); // room -> callData
+  const roomLabelsRef = useRef(new Map()); // room -> human-readable label (e.g. BATCH_id -> batch.name)
   const studentCallsEnabledRef = useRef(true);
+
+  const formatRoomLabel = useCallback((room) => {
+    const raw = String(room || '').trim();
+    if (!raw) return 'Classroom';
+    if (raw.toUpperCase() === 'ALL') return 'All Campus';
+    const mapped = roomLabelsRef.current.get(raw);
+    if (mapped) return mapped;
+    if (raw.startsWith('BATCH_')) return 'Special Batch';
+    return `Class ${raw}`;
+  }, []);
 
   useEffect(() => {
     studentCallsEnabledRef.current = studentCallsEnabled;
@@ -362,7 +373,7 @@ export const CallProvider = ({ children }) => {
           const count = (existing.count || 1) + 1;
           const updated = {
             ...existing,
-            title: `${count} New Messages in Class ${class_level}`,
+            title: `${count} New Messages in ${formatRoomLabel(class_level)}`,
             description,
             count,
             timerKey,
@@ -461,9 +472,9 @@ export const CallProvider = ({ children }) => {
       const joinedRooms = new Set();
       if (userRole === 'Student') {
         if (studentClassLevel) {
-          socket.emit('join_room', studentClassLevel);
-          socket.emit('join_room', studentClassLevel.trim().toUpperCase());
-          joinedRooms.add(studentClassLevel.trim());
+          const normClass = studentClassLevel.trim().toUpperCase();
+          socket.emit('join_room', normClass);
+          joinedRooms.add(normClass);
         }
         if (studentProfileId) {
           socket.emit('join_room', `USER_${studentProfileId}`);
@@ -475,6 +486,7 @@ export const CallProvider = ({ children }) => {
           if (batchRes.data.success && Array.isArray(batchRes.data.data)) {
             batchRes.data.data.forEach(b => {
               const bRoom = `BATCH_${b._id}`;
+              if (b.name) roomLabelsRef.current.set(bRoom, b.name);
               socket.emit('join_room', bRoom);
               joinedRooms.add(bRoom);
             });
@@ -488,40 +500,33 @@ export const CallProvider = ({ children }) => {
       } else {
         socket.emit('join_room', 'ALL');
         joinedRooms.add('All');
-        try {
-          const res = await axios.get('/api/classes');
-          if (effectCancelled) return;
-          if (res.data.success && Array.isArray(res.data.data)) {
-            res.data.data.forEach(room => {
-              socket.emit('join_room', room);
-              socket.emit('join_room', room.trim().toUpperCase());
-              joinedRooms.add(room.trim());
-            });
-          } else {
-            ['VII', 'VIII', 'IX', 'X'].forEach(room => {
-              socket.emit('join_room', room);
-              joinedRooms.add(room);
-            });
-          }
-        } catch {
-          if (effectCancelled) return;
+        const [classesResult, batchesResult] = await Promise.allSettled([
+          axios.get('/api/classes'),
+          axios.get('/api/special-batches')
+        ]);
+        if (effectCancelled) return;
+
+        if (classesResult.status === 'fulfilled' && classesResult.value.data.success && Array.isArray(classesResult.value.data.data)) {
+          classesResult.value.data.data.forEach(room => {
+            const normRoom = room.trim().toUpperCase();
+            if (!normRoom) return;
+            socket.emit('join_room', normRoom);
+            joinedRooms.add(normRoom);
+          });
+        } else {
           ['VII', 'VIII', 'IX', 'X'].forEach(room => {
             socket.emit('join_room', room);
             joinedRooms.add(room);
           });
         }
-        try {
-          const batchRes = await axios.get('/api/special-batches');
-          if (effectCancelled) return;
-          if (batchRes.data.success && Array.isArray(batchRes.data.data)) {
-            batchRes.data.data.forEach(b => {
-              const bRoom = `BATCH_${b._id}`;
-              socket.emit('join_room', bRoom);
-              joinedRooms.add(bRoom);
-            });
-          }
-        } catch {
-          // Non-fatal
+
+        if (batchesResult.status === 'fulfilled' && batchesResult.value.data.success && Array.isArray(batchesResult.value.data.data)) {
+          batchesResult.value.data.data.forEach(b => {
+            const bRoom = `BATCH_${b._id}`;
+            if (b.name) roomLabelsRef.current.set(bRoom, b.name);
+            socket.emit('join_room', bRoom);
+            joinedRooms.add(bRoom);
+          });
         }
       }
       if (!effectCancelled) {
@@ -708,7 +713,7 @@ export const CallProvider = ({ children }) => {
       if (shouldShowInAppToast) {
         addToast({
           id: `chat-${msg._id}-${Date.now()}`,
-          title: `New Message in Class ${msg.class_level}`,
+          title: `New Message in ${formatRoomLabel(msg.class_level)}`,
           description: `${msg.sender_name}: ${previewText}`,
           type: 'chat',
           link: '/chats',
@@ -718,7 +723,7 @@ export const CallProvider = ({ children }) => {
 
       if (shouldShowBrowserNotification) {
         sendBrowserNotification(
-          `Class ${msg.class_level} Chat`,
+          `${formatRoomLabel(msg.class_level)} Chat`,
           `${msg.sender_name}: ${previewText}`,
           `chat-${msg.class_level}`,
           null,
@@ -1034,6 +1039,7 @@ export const CallProvider = ({ children }) => {
     handleEndCall,
     toggleMute,
     formatCallDuration,
+    formatRoomLabel,
     addToast,
     removeToast,
     toasts,
@@ -1055,6 +1061,7 @@ export const CallProvider = ({ children }) => {
     handleEndCall,
     toggleMute,
     formatCallDuration,
+    formatRoomLabel,
     addToast,
     removeToast,
     toasts,
@@ -1088,7 +1095,7 @@ export const CallProvider = ({ children }) => {
               <div className="min-w-0">
                 <h4 className="text-xs font-bold text-white font-outfit truncate">Active Voice Call</h4>
                 <p className="text-[10px] text-slate-400 mt-0.5 leading-snug line-clamp-2">
-                  {incomingCall.caller_name} is broadcasting in Class {incomingCall.class_level} Lounge.
+                  {incomingCall.caller_name} is broadcasting in {formatRoomLabel(incomingCall.class_level)} Lounge.
                 </p>
               </div>
             </div>
@@ -1219,7 +1226,7 @@ export const CallProvider = ({ children }) => {
             <div className="min-w-0">
               <h4 className="text-xs font-bold text-white font-outfit truncate">Lounge Call Active</h4>
               <p className="text-[10px] text-slate-400 font-medium font-mono mt-0.5 truncate">
-                ⏱ {formatCallDuration(callDuration)} • {remoteStreams.length + 1} in call • Class {activeCall.room || currentRoom}
+                ⏱ {formatCallDuration(callDuration)} • {remoteStreams.length + 1} in call • {formatRoomLabel(activeCall.room || currentRoom)}
               </p>
             </div>
           </div>

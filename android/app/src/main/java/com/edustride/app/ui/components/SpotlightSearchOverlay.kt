@@ -276,7 +276,7 @@ fun SpotlightSearchOverlay(
                                             .clickable {
                                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                 onDismiss()
-                                                onNavigate("class/${st.classLevel}")
+                                                onNavigate("class/${android.net.Uri.encode(st.classLevel)}")
                                             }
                                             .padding(horizontal = 12.dp, vertical = 10.dp),
                                         verticalAlignment = Alignment.CenterVertically
@@ -349,7 +349,7 @@ fun SpotlightSearchOverlay(
                                                 onClick = {
                                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                     onDismiss()
-                                                    onNavigate("class/$cls")
+                                                    onNavigate("class/${android.net.Uri.encode(cls)}")
                                                 }
                                             )
                                         }

@@ -78,7 +78,7 @@ const Preloader = ({ loading, onFinished }) => {
       }`}
     >
       {/* Soft Ambient Center Glow */}
-      <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[500px] h-[500px] bg-primary-600/12 rounded-full blur-[160px] pointer-events-none animate-pulse-glow" />
+      <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[500px] h-[500px] bg-primary-600/[0.12] rounded-full blur-[160px] pointer-events-none animate-pulse-glow" />
 
       {/* Cinematic Centerpiece */}
       <div className="relative z-10 flex flex-col items-center max-w-sm w-full px-6 text-center">

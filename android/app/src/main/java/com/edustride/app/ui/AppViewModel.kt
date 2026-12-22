@@ -30,7 +30,7 @@ data class InAppBanner(
     val id: Long = System.currentTimeMillis(),
     val title: String,
     val message: String,
-    val targetRoute: String = "/"
+    val targetRoute: String = "dashboard"
 )
 
 data class AppSessionState(
@@ -119,7 +119,7 @@ class AppViewModel : ViewModel() {
                                     else -> "Sent ${it.displayName}"
                                 }
                             } ?: ev.message.messageText.take(80)
-                            val target = if (ev.message.classLevel.isNotBlank()) "chats?room=${ev.message.classLevel}" else "chats"
+                            val target = if (ev.message.classLevel.isNotBlank()) "chats?room=${android.net.Uri.encode(ev.message.classLevel)}" else "chats"
                             showBanner(roomLabel, "${ev.message.senderName}: $preview", target)
                         }
                     }
@@ -151,11 +151,14 @@ class AppViewModel : ViewModel() {
                                 }
                             }
                         }
+                        val staffClassRoute = _state.value.classes.firstOrNull()
+                            ?.let { "class/${android.net.Uri.encode(it)}" }
+                            ?: "dashboard"
                         when {
                             ev.rollback -> showBanner(
                                 "Session Rollback",
                                 "An academic session promotion was rolled back.",
-                                if (me.isStaff) "classes" else "dashboard"
+                                if (me.isStaff) staffClassRoute else "dashboard"
                             )
                             ev.newClass.isNotBlank() -> showBanner(
                                 "Session Promoted",
@@ -165,7 +168,7 @@ class AppViewModel : ViewModel() {
                             else -> showBanner(
                                 "Session Promotion Complete",
                                 "Processed ${ev.count} student(s) for Academic Year ${ev.academicYear}.",
-                                "classes"
+                                staffClassRoute
                             )
                         }
                     }
@@ -174,6 +177,10 @@ class AppViewModel : ViewModel() {
                 }
             }
         }
+    }
+
+    fun clearUpdateError() {
+        _state.update { it.copy(updateError = null) }
     }
 
     private fun showBanner(title: String, message: String, targetRoute: String) {
@@ -316,7 +323,9 @@ class AppViewModel : ViewModel() {
     }
 
     private suspend fun onAuthenticated(user: UserDto, token: String) {
-        SecureTokenStore.saveToken(app, token)
+        if (!SecureTokenStore.saveToken(app, token)) {
+            throw IllegalStateException("Unable to store secure session token on device")
+        }
         cache.saveObject("current_user", user)
         prefs.setUserAccent(user.themeColor)
         callManager.syncUserIdentity(user.email, user.displayName(), user.isStaff)

@@ -23,8 +23,12 @@ export const verifyFileMagicBytes = (filePath, originalName = '') => {
     const ext = path.extname(originalName || filePath).toLowerCase();
     const fd = fs.openSync(filePath, 'r');
     const header = Buffer.alloc(512);
-    const bytesRead = fs.readSync(fd, header, 0, 512, 0);
-    fs.closeSync(fd);
+    let bytesRead = 0;
+    try {
+      bytesRead = fs.readSync(fd, header, 0, 512, 0);
+    } finally {
+      fs.closeSync(fd);
+    }
 
     if (bytesRead === 0) return false;
     const buf = header.subarray(0, bytesRead);
@@ -42,8 +46,12 @@ export const verifyFileMagicBytes = (filePath, originalName = '') => {
       case '.pdf':
         return matchesAscii(buf, '%PDF-', 0);
       case '.doc':
+      case '.xls':
+      case '.ppt':
         return startsWithBytes(buf, [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]);
       case '.docx':
+      case '.xlsx':
+      case '.pptx':
         return startsWithBytes(buf, [0x50, 0x4b, 0x03, 0x04]) || startsWithBytes(buf, [0x50, 0x4b, 0x05, 0x06]);
       case '.mp3':
         return matchesAscii(buf, 'ID3', 0) || (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0);
@@ -81,6 +89,10 @@ const SAFE_ATTACHMENT_DATA_MIMES = new Set([
   'text/plain',
   'application/msword',
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.ms-excel',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.ms-powerpoint',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
   'audio/webm',
   'audio/ogg',
   'audio/mpeg',

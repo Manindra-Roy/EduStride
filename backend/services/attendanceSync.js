@@ -4,6 +4,9 @@ import Attendance from '../models/Attendance.js';
 import Timetable from '../models/Timetable.js';
 import { getIO } from '../config/socket.js';
 import { isSheetInCurrentSession } from './promotionService.js';
+import { createLogger } from '../utils/logger.js';
+
+const syncLog = createLogger('SYNC');
 
 const DAYS_OF_WEEK_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
@@ -31,7 +34,7 @@ const getCachedTimetableData = async () => {
 // Generic keyed async mutex for serializing Attendance sheet mutations across manual & biometric paths
 const sheetLocks = new Map();
 export const makeSheetLockKey = (class_level, dateStr, session_name) =>
-  `${String(class_level || '').trim().toUpperCase()}::${String(dateStr || '').trim()}::${String(session_name || 'Session 1').trim()}`;
+  `${String(class_level || '').trim().toUpperCase()}::${String(dateStr || '').trim()}::${String(session_name || 'Session 1').trim().toLowerCase()}`;
 
 export const withSheetLock = async (key, fn) => {
   const prev = sheetLocks.get(key) || Promise.resolve();
@@ -87,7 +90,7 @@ export const emitAttendanceUpdated = ({
     }
     emitter.emit('attendance_updated', payload);
   } catch (err) {
-    console.error('[Socket Attendance Emit Error]:', err.message);
+    syncLog.error('Socket attendance emit error', { err });
   }
 };
 
@@ -303,6 +306,7 @@ const runRecalculateRollNumbers = async (class_level) => {
 export const recalculateRollNumbers = async (class_level) => {
   if (!class_level) return;
   const key = String(class_level).trim().toUpperCase();
+  if (key === 'GRADUATED') return;
 
   if (rollRecalcActive.has(key)) {
     rollRecalcDirty.add(key);
@@ -316,7 +320,7 @@ export const recalculateRollNumbers = async (class_level) => {
         await runRecalculateRollNumbers(key);
       } while (rollRecalcDirty.has(key));
     } catch (error) {
-      console.error(`Error recalculating roll numbers for class ${key}:`, error);
+      syncLog.error('Error recalculating roll numbers', { class: key, err: error });
       throw error;
     } finally {
       rollRecalcActive.delete(key);
@@ -451,7 +455,7 @@ export const recalculateMonthlyAttendance = async (class_level, trackingMonth) =
         await runRecalculateMonthlyAttendance(class_level, trackingMonth);
       } while (monthlyRecalcDirty.has(key));
     } catch (error) {
-      console.error(`Error recalculating monthly attendance for ${key}:`, error);
+      syncLog.error('Error recalculating monthly attendance', { key, err: error });
     } finally {
       monthlyRecalcActive.delete(key);
     }
@@ -481,7 +485,7 @@ const runBiometricPostSync = async (current) => {
       source: 'biometric'
     });
   } catch (err) {
-    console.error('[Biometric Post-Sync Error]:', err.message);
+    syncLog.error('Biometric post-sync error', { err });
   }
 };
 
@@ -578,7 +582,7 @@ export const resolveActiveSessionForClass = async (class_level, dateStr, istMinu
       }
     }
   } catch (err) {
-    console.error('[Biometric Attendance Session Resolve Error]:', err.message);
+    syncLog.error('Biometric attendance session resolve error', { err });
   }
 
   return 'Session 1';
@@ -728,6 +732,6 @@ export const appendBiometricExitRemark = async (student, dateStr, time12Str, ses
       }
     });
   } catch (err) {
-    console.error('[Biometric Exit Remark Error]:', err.message);
+    syncLog.error('Biometric exit remark error', { err });
   }
 };

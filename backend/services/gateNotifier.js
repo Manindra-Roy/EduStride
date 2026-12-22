@@ -4,6 +4,9 @@ import { sendEmail, buildMailFrom } from './mailService.js';
 import { getIO } from '../config/socket.js';
 import { recordLogBroadcast } from './biometricRealtimeSync.js';
 import { escapeHtml } from '../utils/html.js';
+import { createLogger } from '../utils/logger.js';
+
+const gateLog = createLogger('GATE');
 
 const formatDuration = (mins) => {
   if (mins === null || mins === undefined || mins < 0) return '';
@@ -168,7 +171,7 @@ export const dispatchGateNotification = async ({ logDoc, student, time12Str, dat
     }
   } catch (err) {
     emailError = err.message || 'Email dispatch failed';
-    console.error(`[Gate Notifier] Email failed for ${student.name}:`, err.message);
+    gateLog.error('Gate email failed', { student: student.name, err });
   }
 
   // 4. Optional Automated SMS / WhatsApp Webhook (plug-and-play via .env)
@@ -197,7 +200,7 @@ export const dispatchGateNotification = async ({ logDoc, student, time12Str, dat
       });
       if (resp.ok) smsSent = true;
     } catch (err) {
-      console.error('[Gate Notifier] Optional SMS/WA webhook failed:', err.message);
+      gateLog.error('Optional SMS/WA webhook failed', { err });
     }
   }
 

@@ -325,7 +325,7 @@ class BackgroundSocketService : Service() {
                     }
                     val previewText = formatChatMessagePreview(messageText)
                     val displaySender = senderName.ifEmpty { "Someone" }
-                    val chatRoute = if (msgClass.isNotEmpty()) "/chats?room=$msgClass" else "/chats"
+                    val chatRoute = if (msgClass.isNotEmpty()) "/chats?room=${android.net.Uri.encode(msgClass)}" else "/chats"
 
                     showNotification(
                         title = roomTitle,
@@ -452,7 +452,7 @@ class BackgroundSocketService : Service() {
                         else -> "EduStride"
                     }
 
-                    val callRoute = if (callClass.isNotEmpty()) "/chats?room=$callClass" else "/chats"
+                    val callRoute = if (callClass.isNotEmpty()) "/chats?room=${android.net.Uri.encode(callClass)}" else "/chats"
                     showNotification(
                         title = "Incoming Voice Call",
                         message = "$callerName started a voice call in $roomLabel",

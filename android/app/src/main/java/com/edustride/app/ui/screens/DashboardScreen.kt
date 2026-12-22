@@ -223,7 +223,7 @@ private fun StaffDashboardView(
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     val firstClass = session.classes.firstOrNull() ?: "VII"
-                    AtelierDockTile("Roster", Icons.Default.Groups, c.accent) { onNavigate("class/$firstClass") }
+                    AtelierDockTile("Roster", Icons.Default.Groups, c.accent) { onNavigate("class/${android.net.Uri.encode(firstClass)}") }
                     AtelierDockTile("Batches", Icons.Default.Bolt, c.warning) { onNavigate("special-batches") }
                     AtelierDockTile("Schedule", Icons.Default.CalendarMonth, c.info) { onNavigate("timetable") }
                     AtelierDockTile("Fees", Icons.Default.Payments, c.success) { onNavigate("fees") }
@@ -319,7 +319,7 @@ private fun StaffDashboardView(
                     ) {
                         // Left: Campus Roster Pulse with mini avatar stack & sparkline
                         EduCard(
-                            onClick = { onNavigate("class/${session.classes.firstOrNull() ?: "VII"}") },
+                            onClick = { onNavigate("class/${android.net.Uri.encode(session.classes.firstOrNull() ?: "VII")}") },
                             contentPadding = 16.dp,
                             cornerRadius = 22.dp,
                             modifier = Modifier.weight(1.18f).fillMaxHeight()
@@ -459,7 +459,7 @@ private fun StaffDashboardView(
                                             shape = RoundedCornerShape(12.dp)
                                         )
                                         .clickable {
-                                            if (isFocused) onNavigate("class/$cls") else focusedSliceIdx = idx
+                                            if (isFocused) onNavigate("class/${android.net.Uri.encode(cls)}") else focusedSliceIdx = idx
                                         }
                                         .padding(horizontal = 10.dp, vertical = 8.dp),
                                     verticalAlignment = Alignment.CenterVertically
@@ -483,7 +483,7 @@ private fun StaffDashboardView(
                         EduPrimaryButton(
                             text = "Open Class ${focusedPair.first} Roster (${focusedPair.second} Students)",
                             icon = Icons.Default.Groups,
-                            onClick = { onNavigate("class/${focusedPair.first}") }
+                            onClick = { onNavigate("class/${android.net.Uri.encode(focusedPair.first)}") }
                         )
                     }
                 }
@@ -590,27 +590,29 @@ private fun StudentDashboardView(
             cache.readList<TimetableDayDto>("timetable_all", CacheRepository.listType<TimetableDayDto>())?.let { timetable = it }
             cache.readList<SpecialBatchDto>("special_batches_list", CacheRepository.listType<SpecialBatchDto>())?.let { batches = it }
 
-            launch {
-                safeApiCall { api.getStudentById(studentId) }.onSuccess { r ->
-                    r.data?.let { s ->
-                        student = s
-                        cache.saveObject("student_profile_$studentId", s)
-                        safeApiCall { api.getSubjects(s.classLevel) }.onSuccess { subjects = it.data ?: emptyList() }
+            kotlinx.coroutines.coroutineScope {
+                launch {
+                    safeApiCall { api.getStudentById(studentId) }.onSuccess { r ->
+                        r.data?.let { s ->
+                            student = s
+                            cache.saveObject("student_profile_$studentId", s)
+                            safeApiCall { api.getSubjects(s.classLevel) }.onSuccess { subjects = it.data ?: emptyList() }
+                        }
                     }
                 }
-            }
-            launch { safeApiCall { api.getStudentAttendance(studentId) }.onSuccess { dailyLogs = it.data ?: emptyList() } }
-            launch { safeApiCall { api.getStudyMaterials() }.onSuccess { materials = it.data ?: emptyList() } }
-            launch {
-                safeApiCall { api.getSpecialBatches() }.onSuccess {
-                    batches = it.data ?: emptyList()
-                    cache.saveObject("special_batches_list", batches)
+                launch { safeApiCall { api.getStudentAttendance(studentId) }.onSuccess { dailyLogs = it.data ?: emptyList() } }
+                launch { safeApiCall { api.getStudyMaterials() }.onSuccess { materials = it.data ?: emptyList() } }
+                launch {
+                    safeApiCall { api.getSpecialBatches() }.onSuccess {
+                        batches = it.data ?: emptyList()
+                        cache.saveObject("special_batches_list", batches)
+                    }
                 }
-            }
-            launch {
-                safeApiCall { api.getTimetable() }.onSuccess {
-                    timetable = it.data ?: emptyList()
-                    cache.saveObject("timetable_all", timetable)
+                launch {
+                    safeApiCall { api.getTimetable() }.onSuccess {
+                        timetable = it.data ?: emptyList()
+                        cache.saveObject("timetable_all", timetable)
+                    }
                 }
             }
             isRefreshing = false
@@ -661,7 +663,7 @@ private fun StudentDashboardView(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             QuickActionTile("My Class", Icons.Default.Groups, c.accent) {
-                                s?.classLevel?.takeIf { it.isNotBlank() }?.let { onNavigate("class/$it") }
+                                s?.classLevel?.takeIf { it.isNotBlank() }?.let { onNavigate("class/${android.net.Uri.encode(it)}") }
                             }
                             QuickActionTile("Chats", Icons.Default.Chat, Color(0xFF8B5CF6)) { onNavigate("chats") }
                             QuickActionTile("Gate", Icons.Default.Fingerprint, c.success) { onNavigate("biometric-gate") }
@@ -791,7 +793,7 @@ private fun StudentDashboardView(
                             Text(batch.subject, style = MaterialTheme.typography.bodySmall, color = c.accent)
                         }
                         Button(
-                            onClick = { onNavigate("chats?room=BATCH_${batch.id}") },
+                            onClick = { onNavigate("chats?room=${android.net.Uri.encode("BATCH_${batch.id}")}") },
                             shape = RoundedCornerShape(12.dp),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                         ) {

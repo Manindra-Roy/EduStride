@@ -206,6 +206,7 @@ private fun EduStrideNativeRoot(appViewModel: AppViewModel) {
                 errorMsg = session.updateError,
                 onStartDownload = { appViewModel.startUpdateDownload() },
                 onInstallReadyApk = { appViewModel.installDownloadedApk(it) },
+                onClearError = { appViewModel.clearUpdateError() },
                 onDismiss = { appViewModel.dismissUpdateSheet() }
             )
         }
@@ -259,14 +260,24 @@ private fun EduStrideNativeRoot(appViewModel: AppViewModel) {
     fun navigateTo(route: String) {
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         scope.launch { drawerState.close() }
-        navController.navigate(route) {
-            launchSingleTop = true
+        try {
+            navController.navigate(route) {
+                launchSingleTop = true
+            }
+        } catch (_: IllegalArgumentException) {
+            navController.navigate("dashboard") {
+                launchSingleTop = true
+            }
         }
     }
 
     LaunchedEffect(session.pendingDeepLinkRoute) {
         val target = session.pendingDeepLinkRoute ?: return@LaunchedEffect
-        navController.navigate(target) { launchSingleTop = true }
+        try {
+            navController.navigate(target) { launchSingleTop = true }
+        } catch (_: IllegalArgumentException) {
+            navController.navigate("dashboard") { launchSingleTop = true }
+        }
         appViewModel.consumeDeepLink(null)
     }
 
@@ -280,13 +291,13 @@ private fun EduStrideNativeRoot(appViewModel: AppViewModel) {
             add(DrawerEntry.Header("Academics"))
             if (user.isStaff) {
                 session.classes.forEach { cls ->
-                    add(DrawerEntry.Item("class/$cls", "Class $cls", Icons.Default.Groups))
+                    add(DrawerEntry.Item("class/${android.net.Uri.encode(cls)}", "Class $cls", Icons.Default.Groups))
                 }
                 add(DrawerEntry.Item("special-batches", "Special Batches", Icons.Default.Bolt))
             } else {
                 val myClass = user.studentProfileObj()?.classLevel
                 if (!myClass.isNullOrBlank()) {
-                    add(DrawerEntry.Item("class/$myClass", "My Class ($myClass)", Icons.Default.Groups))
+                    add(DrawerEntry.Item("class/${android.net.Uri.encode(myClass)}", "My Class ($myClass)", Icons.Default.Groups))
                 }
             }
             add(DrawerEntry.Item("lms", "LMS Center", Icons.Default.MenuBook))
@@ -369,7 +380,7 @@ private fun EduStrideNativeRoot(appViewModel: AppViewModel) {
                                 is DrawerEntry.Item -> {
                                     val selected = currentRoute == entry.route ||
                                         (entry.route.startsWith("class/") && currentRoute == "class/{classLevel}" &&
-                                            backStackEntry?.arguments?.getString("classLevel") == entry.route.removePrefix("class/")) ||
+                                            android.net.Uri.encode(backStackEntry?.arguments?.getString("classLevel").orEmpty()) == entry.route.removePrefix("class/")) ||
                                         (entry.route == "chats" && currentRoute.startsWith("chats"))
 
                                     Row(
@@ -474,7 +485,7 @@ private fun EduStrideNativeRoot(appViewModel: AppViewModel) {
                 composable("special-batches") {
                     SpecialBatchesScreen(
                         session = session,
-                        onOpenChatRoom = { room -> navigateTo("chats?room=$room") }
+                        onOpenChatRoom = { room -> navigateTo("chats?room=${android.net.Uri.encode(room)}") }
                     )
                 }
                 composable("timetable") {
@@ -811,7 +822,7 @@ private fun EduStrideNativeRoot(appViewModel: AppViewModel) {
                         appViewModel.callManager.dismissIncomingBanner()
                         val label = appViewModel.callManager.formatRoomLabel(info.room)
                         requestVoiceCall(info.room, asHost = false, roomLabel = label)
-                        navigateTo("chats?room=${info.room}")
+                        navigateTo("chats?room=${android.net.Uri.encode(info.room)}")
                     },
                     onDismiss = { appViewModel.callManager.dismissIncomingBanner() },
                     modifier = Modifier
@@ -917,6 +928,7 @@ private fun EduStrideNativeRoot(appViewModel: AppViewModel) {
             errorMsg = session.updateError,
             onStartDownload = { appViewModel.startUpdateDownload() },
             onInstallReadyApk = { appViewModel.installDownloadedApk(it) },
+            onClearError = { appViewModel.clearUpdateError() },
             onDismiss = { appViewModel.dismissUpdateSheet() }
         )
     }

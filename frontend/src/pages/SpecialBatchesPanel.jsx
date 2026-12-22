@@ -144,6 +144,7 @@ const SpecialBatchesPanel = () => {
   const [studentSearchFilter, setStudentSearchFilter] = useState('');
   const [classFilterForStudentPicker, setClassFilterForStudentPicker] = useState('All');
   const [submitting, setSubmitting] = useState(false);
+  const [sendingReports, setSendingReports] = useState(false);
 
   // Form states for Add LMS Lesson
   const [lessonForm, setLessonForm] = useState({
@@ -742,10 +743,10 @@ const SpecialBatchesPanel = () => {
 
   // Trigger Email Progress Report for Batch
   const handleTriggerBatchProgressReport = async () => {
-    if (!selectedBatchDetails || submitting) return;
+    if (!selectedBatchDetails || sendingReports) return;
     if (!window.confirm(`Send automated progress report emails to parents of all enrolled students in ${selectedBatchDetails.name}?`)) return;
     try {
-      setSubmitting(true);
+      setSendingReports(true);
       const res = await axios.post(`/api/special-batches/${selectedBatchDetails._id}/trigger-report`);
       if (res.data.success) {
         setSuccessMsg(`Progress report emails sent to ${res.data.sentCount} parents!`);
@@ -753,7 +754,7 @@ const SpecialBatchesPanel = () => {
     } catch (err) {
       setError(err.response?.data?.message || 'Failed to send progress reports');
     } finally {
-      setSubmitting(false);
+      setSendingReports(false);
       scheduleTimeout(() => setSuccessMsg(''), 5000);
     }
   };
@@ -828,16 +829,30 @@ const SpecialBatchesPanel = () => {
         )}
       </div>
 
-      {/* Global Alerts */}
-      {error && (
-        <div className="p-4 rounded-2xl bg-rose-500/10 border border-rose-500/20 text-rose-300 text-xs flex items-center justify-between animate-slideUp">
-          <div className="flex items-center gap-2.5">
-            <AlertCircle size={16} className="shrink-0 text-rose-400" />
-            <span>{error}</span>
+      {/* Global Alerts (floating above modal backdrops when any modal is open) */}
+      {error && (() => {
+        const anyModalOpen =
+          showCreateModal ||
+          showManageStudentsModal ||
+          showAddLessonModal ||
+          showAddTestModal ||
+          showAddScheduleModal;
+        return (
+          <div
+            className={
+              anyModalOpen
+                ? 'fixed top-4 left-1/2 -translate-x-1/2 z-[150] w-[calc(100%-2rem)] max-w-lg p-4 rounded-2xl bg-dark-900 border border-rose-500/40 text-rose-300 text-xs flex items-center justify-between shadow-2xl animate-slideUp'
+                : 'p-4 rounded-2xl bg-rose-500/10 border border-rose-500/20 text-rose-300 text-xs flex items-center justify-between animate-slideUp'
+            }
+          >
+            <div className="flex items-center gap-2.5">
+              <AlertCircle size={16} className="shrink-0 text-rose-400" />
+              <span>{error}</span>
+            </div>
+            <button onClick={() => setError('')} className="p-1 hover:text-white cursor-pointer"><X size={14} /></button>
           </div>
-          <button onClick={() => setError('')} className="p-1 hover:text-white cursor-pointer"><X size={14} /></button>
-        </div>
-      )}
+        );
+      })()}
 
       {successMsg && (
         <div className="p-4 rounded-2xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-300 text-xs flex items-center justify-between animate-slideUp">
@@ -1067,12 +1082,12 @@ const SpecialBatchesPanel = () => {
                     {canManage && (
                       <button
                         onClick={handleTriggerBatchProgressReport}
-                        disabled={submitting}
+                        disabled={sendingReports}
                         className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-dark-900 hover:bg-dark-800 disabled:opacity-50 disabled:cursor-not-allowed text-slate-200 hover:text-white border border-dark-750 font-medium text-xs transition cursor-pointer"
                         title="Send Batch Progress Report Emails to Parents"
                       >
                         <Mail size={14} className="text-amber-400" />
-                        <span>{submitting ? 'Sending...' : 'Email Reports'}</span>
+                        <span>{sendingReports ? 'Sending...' : 'Email Reports'}</span>
                       </button>
                     )}
                   </div>

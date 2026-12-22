@@ -13,6 +13,9 @@ import { protect, authorize } from '../middleware/auth.js';
 import { uploadToCloud, deleteFromCloud } from '../services/cloudStorage.js';
 import { disconnectUserSockets } from '../config/socket.js';
 import { verifyFileMagicBytes } from '../utils/fileValidation.js';
+import { createLogger, normalizeIp } from '../utils/logger.js';
+
+const authLog = createLogger('AUTH');
 
 const router = express.Router();
 
@@ -46,7 +49,7 @@ const storage = multer.diskStorage({
 const fileFilter = (req, file, cb) => {
   const allowedExtensions = ['.png', '.jpg', '.jpeg', '.gif', '.webp'];
   const ext = path.extname(file.originalname).toLowerCase();
-  const mime = (file.mimetype || '').toLowerCase();
+  const mime = (file.mimetype || '').split(';')[0].trim().toLowerCase();
   if (allowedExtensions.includes(ext) && ALLOWED_AVATAR_MIMES.has(mime)) {
     cb(null, true);
   } else {
@@ -187,6 +190,10 @@ router.post('/register', async (req, res, next) => {
           res.status(400);
           throw new Error(`No student profile found for Class ${cleanClass} and Roll No ${cleanRoll}. Please consult your Admin/Teacher.`);
         }
+        if (student.status !== 'Active') {
+          res.status(400);
+          throw new Error('Cannot bind login account to an inactive or graduated student profile');
+        }
       }
 
       // Check if profile is already claimed
@@ -244,20 +251,25 @@ router.post('/login', async (req, res, next) => {
     const cleanEmail = email.trim().toLowerCase();
     const user = await User.findOne({ email: cleanEmail }).populate('studentProfile');
     if (!user) {
+      authLog.warn('Login failed: unknown email', { email: cleanEmail, ip: normalizeIp(req.ip), reqId: req.requestId });
       res.status(401);
       throw new Error('Invalid email or password');
     }
 
     const isMatch = await bcrypt.compare(password, user.password);
     if (!isMatch) {
+      authLog.warn('Login failed: wrong password', { email: cleanEmail, role: user.role, ip: normalizeIp(req.ip), reqId: req.requestId });
       res.status(401);
       throw new Error('Invalid email or password');
     }
 
-    if (user.role === 'Student' && user.studentProfile && user.studentProfile.status !== 'Active') {
+    if (user.role === 'Student' && (!user.studentProfile || user.studentProfile.status !== 'Active')) {
+      authLog.warn('Login blocked: inactive or unlinked student', { email: cleanEmail, ip: normalizeIp(req.ip), reqId: req.requestId });
       res.status(403);
       throw new Error('This student account is inactive or graduated. Please contact administration.');
     }
+
+    authLog.info('Login success', { email: user.email, role: user.role, ip: normalizeIp(req.ip) });
 
     res.json({
       success: true,
@@ -283,6 +295,7 @@ router.post('/logout', protect, async (req, res, next) => {
   try {
     await User.findByIdAndUpdate(req.user.id, { $inc: { tokenVersion: 1 } });
     disconnectUserSockets(req.user.id);
+    authLog.info('Logout', { email: req.user.email, role: req.user.role });
     res.json({ success: true, message: 'Logged out and session revoked successfully' });
   } catch (error) {
     next(error);
@@ -454,6 +467,7 @@ router.put('/change-password', protect, async (req, res, next) => {
     user.tokenVersion = (user.tokenVersion || 0) + 1;
     await user.save();
     disconnectUserSockets(user._id);
+    authLog.info('Password changed', { email: user.email, role: user.role });
 
     res.json({
       success: true,
@@ -648,6 +662,7 @@ const handleAdminResetPassword = async (req, res, next) => {
     targetUser.tokenVersion = (targetUser.tokenVersion || 0) + 1;
     await targetUser.save();
     disconnectUserSockets(targetUser._id);
+    authLog.info('Admin password reset', { target: targetUser.email, targetRole: targetUser.role, by: req.user.email });
 
     res.json({
       success: true,

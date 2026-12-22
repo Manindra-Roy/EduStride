@@ -17,6 +17,10 @@ import { initBiometricRealtimeSync, closeBiometricRealtimeSync } from './service
 import { flushPendingBiometricSyncs } from './services/attendanceSync.js';
 import { uploadToCloud } from './services/cloudStorage.js';
 import { verifyFileMagicBytes } from './utils/fileValidation.js';
+import { createLogger, requestLogger, printStartupBanner } from './utils/logger.js';
+
+const serverLog = createLogger('SERVER');
+const secLog = createLogger('SEC');
 
 import authRoutes from './routes/auth.js';
 import studentRoutes from './routes/students.js';
@@ -39,7 +43,7 @@ import StudyMaterial from './models/StudyMaterial.js';
 
 // Fail fast if JWT_SECRET is missing or weak
 if (!process.env.JWT_SECRET || typeof process.env.JWT_SECRET !== 'string' || process.env.JWT_SECRET.trim().length < 16) {
-  console.error('[Startup Fatal] JWT_SECRET environment variable must be set and at least 16 characters long.');
+  serverLog.error('JWT_SECRET environment variable must be set and at least 16 characters long.');
   process.exit(1);
 }
 
@@ -62,7 +66,7 @@ const allowedOrigins = process.env.CORS_ORIGINS
     : '*');
 
 // Bounded Map-based sliding-window rate limiter with 60s cleanup & OOM eviction cap
-const createRateLimiter = ({ windowMs, maxRequests, message, keyGenerator = null, maxKeys = 50000 }) => {
+const createRateLimiter = ({ name = 'rate_limit', windowMs, maxRequests, message, keyGenerator = null, maxKeys = 50000 }) => {
   const hits = new Map(); // key -> number[] (timestamps)
   const cleanupTimer = setInterval(() => {
     const cutoff = Date.now() - windowMs;
@@ -89,6 +93,13 @@ const createRateLimiter = ({ windowMs, maxRequests, message, keyGenerator = null
     const recent = (hits.get(key) || []).filter(ts => ts > cutoff);
 
     if (recent.length >= maxRequests) {
+      secLog.warn('Rate limit exceeded', {
+        limiter: name,
+        key,
+        method: req.method,
+        path: req.originalUrl,
+        reqId: req.requestId
+      });
       return res.status(429).json({
         success: false,
         message: message || 'Too many requests, please try again later.'
@@ -107,36 +118,42 @@ const createRateLimiter = ({ windowMs, maxRequests, message, keyGenerator = null
 };
 
 const loginRateLimiter = createRateLimiter({
+  name: 'login',
   windowMs: 15 * 60 * 1000,
   maxRequests: 20,
   message: 'Too many login attempts from this IP. Please try again after 15 minutes.'
 });
 
 const authSensitiveRateLimiter = createRateLimiter({
+  name: 'auth_sensitive',
   windowMs: 15 * 60 * 1000,
   maxRequests: 30,
   message: 'Too many account security requests. Please try again shortly.'
 });
 
 const webhookRateLimiter = createRateLimiter({
+  name: 'webhook',
   windowMs: 60 * 1000,
   maxRequests: 120,
   message: 'Webhook rate limit exceeded.'
 });
 
 const apkDownloadRateLimiter = createRateLimiter({
+  name: 'apk_download',
   windowMs: 10 * 60 * 1000,
   maxRequests: 20,
   message: 'Too many APK download requests. Please try again shortly.'
 });
 
 const automationRateLimiter = createRateLimiter({
+  name: 'automations',
   windowMs: 10 * 60 * 1000,
   maxRequests: 30,
   message: 'Too many automation or broadcast requests. Please wait a few minutes.'
 });
 
 const chatUploadRateLimiter = createRateLimiter({
+  name: 'chat_upload',
   windowMs: 60 * 1000,
   maxRequests: 25,
   message: 'Too many chat file uploads. Please wait a moment.'
@@ -144,6 +161,7 @@ const chatUploadRateLimiter = createRateLimiter({
 
 // Outer IP cap prevents unauthenticated callers from rotating x-device-id to bypass per-device limits
 const biometricIpRateLimiter = createRateLimiter({
+  name: 'biometric_ip',
   windowMs: 60 * 1000,
   maxRequests: 1500,
   message: 'Too many biometric requests from this network.'
@@ -151,6 +169,7 @@ const biometricIpRateLimiter = createRateLimiter({
 
 // Keyed by x-device-id so multiple ESP32 scanners sharing a school Wi-Fi NAT IP never block each other during morning rush!
 const biometricDeviceRateLimiter = createRateLimiter({
+  name: 'biometric_device',
   windowMs: 60 * 1000,
   maxRequests: 480,
   keyGenerator: (req) => {
@@ -175,6 +194,9 @@ app.use((req, res, next) => {
   next();
 });
 
+// Request ID + structured HTTP monitoring
+app.use(requestLogger);
+
 // Middleware
 app.use(cors({ origin: allowedOrigins }));
 app.use(express.json({
@@ -189,10 +211,25 @@ app.use(express.urlencoded({ extended: true }));
 // Guard /uploads against unauthenticated downloads of unpublished 'Drafting' handouts
 app.use('/uploads', async (req, res, next) => {
   try {
-    const cleanRelPath = `/uploads${req.path}`;
-    if (!cleanRelPath.startsWith('/uploads/avatars/')) {
-      const isDraft = await StudyMaterial.exists({ file_url: cleanRelPath, status: 'Drafting' });
-      if (isDraft) {
+    let decodedPath;
+    try {
+      decodedPath = decodeURIComponent(req.path || '/');
+    } catch {
+      return res.status(400).json({ success: false, message: 'Malformed upload path.' });
+    }
+    if (decodedPath.includes('\0') || decodedPath.split('/').includes('..')) {
+      return res.status(400).json({ success: false, message: 'Invalid upload path.' });
+    }
+    const normalizedSubPath = path.posix.normalize(decodedPath.startsWith('/') ? decodedPath : `/${decodedPath}`);
+    const cleanRelPath = `/uploads${normalizedSubPath}`;
+    if (!cleanRelPath.toLowerCase().startsWith('/uploads/avatars/')) {
+      const escapedPath = cleanRelPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const pathRegex = new RegExp(`^${escapedPath}$`, 'i');
+      const [isDraftMaterial, isDraftBatchLesson] = await Promise.all([
+        StudyMaterial.exists({ file_url: pathRegex, status: 'Drafting' }),
+        SpecialBatch.exists({ extra_lessons: { $elemMatch: { file_url: pathRegex, workflow_stage: 'Drafting' } } })
+      ]);
+      if (isDraftMaterial || isDraftBatchLesson) {
         return res.status(403).json({
           success: false,
           message: 'Unpublished draft study materials are not publicly accessible.'
@@ -246,13 +283,15 @@ if (!fs.existsSync(chatUploadDir)) {
 }
 const ALLOWED_CHAT_EXTS = new Set([
   '.png', '.jpg', '.jpeg', '.gif', '.webp',
-  '.pdf', '.doc', '.docx', '.txt',
+  '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.txt',
   '.webm', '.ogg', '.mp3', '.wav', '.m4a', '.mp4'
 ]);
 const ALLOWED_CHAT_MIMES = new Set([
   'image/png', 'image/jpeg', 'image/jpg', 'image/gif', 'image/webp',
   'application/pdf', 'text/plain',
   'application/msword', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.ms-excel', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.ms-powerpoint', 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
   'audio/webm', 'video/webm', 'audio/ogg', 'audio/mpeg', 'audio/mp3', 'audio/wav', 'audio/x-wav', 'audio/mp4', 'video/mp4'
 ]);
 const chatUpload = multer({
@@ -400,12 +439,17 @@ app.use(errorHandler);
 const PORT = process.env.PORT || 5000;
 
 process.on('unhandledRejection', (reason) => {
-  console.error('[Unhandled Rejection]:', reason);
+  serverLog.error('Unhandled promise rejection', { err: reason });
+});
+
+process.on('uncaughtException', (err) => {
+  serverLog.error('Uncaught exception — exiting', { err });
+  process.exit(1);
 });
 
 const startServer = async () => {
   if (process.env.NODE_ENV === 'production' && !isCloudinaryConfigured) {
-    console.warn('[Storage Warning] Cloudinary is not configured in production; files written to local /uploads will be lost on Render restarts/deploys.');
+    serverLog.warn('Cloudinary not configured in production; local /uploads is ephemeral on Render');
   }
   await connectDB();
   initSocket(server);
@@ -413,14 +457,21 @@ const startServer = async () => {
   initCronJobs();
 
   server.listen(PORT, () => {
-    console.log(`Server running in ${process.env.NODE_ENV || 'development'} mode on port ${PORT}`);
+    printStartupBanner('EduStride Backend Ready', [
+      ['Environment', process.env.NODE_ENV || 'development'],
+      ['Server', `http://localhost:${PORT}`],
+      ['Database', `${mongoose.connection.host || 'localhost'}/${mongoose.connection.name || 'unknown'}`],
+      ['Storage', isCloudinaryConfigured ? 'Cloudinary' : 'Local /uploads'],
+      ['CORS', Array.isArray(allowedOrigins) ? allowedOrigins.join(', ') : allowedOrigins],
+      ['Logging', `level=${process.env.LOG_LEVEL || 'info'} format=${process.env.LOG_FORMAT || 'pretty'} tz=IST`]
+    ]);
   });
 };
 
 const shutdown = async (signal) => {
-  console.log(`[Shutdown] Received ${signal}, draining active requests...`);
+  serverLog.info('Graceful shutdown initiated', { signal });
   const forceTimer = setTimeout(() => {
-    console.error('[Shutdown] Forced exit after timeout.');
+    serverLog.error('Forced exit after shutdown timeout');
     process.exit(1);
   }, 10000);
   forceTimer.unref();
@@ -431,10 +482,10 @@ const shutdown = async (signal) => {
     await closeSocket();
     await new Promise((resolve) => server.close(() => resolve()));
     await mongoose.connection.close().catch(() => {});
-    console.log('[Shutdown] Server, Socket.IO, and MongoDB closed cleanly.');
+    serverLog.info('Server, Socket.IO, and MongoDB closed cleanly');
     process.exit(0);
   } catch (err) {
-    console.error('[Shutdown Error]:', err.message);
+    serverLog.error('Shutdown error', { err });
     process.exit(1);
   }
 };
@@ -443,6 +494,6 @@ process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('SIGINT', () => shutdown('SIGINT'));
 
 startServer().catch((err) => {
-  console.error('[Startup Fatal]:', err);
+  serverLog.error('Startup fatal error', { err });
   process.exit(1);
 });

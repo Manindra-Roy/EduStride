@@ -147,7 +147,7 @@ export const resolveLedgerMonthYear = (monthIdx, ledgerYear, currentYear, curren
   const baseYear = Number.isInteger(Number(ledgerYear)) && Number(ledgerYear) > 0
     ? Number(ledgerYear)
     : currentYear;
-  if (baseYear === currentYear - 1 && currentMonthIdx <= 2 && monthIdx <= 2) {
+  if (baseYear < currentYear && monthIdx <= 2) {
     return baseYear + 1;
   }
   return baseYear;

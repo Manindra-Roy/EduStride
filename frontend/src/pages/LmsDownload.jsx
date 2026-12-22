@@ -126,9 +126,11 @@ const LmsDownload = () => {
 
   const pipelineStates = ['Drafting', 'Notes Distributed', 'Assignment Assigned', 'Revised'];
 
-  // Fetch handouts
-  const fetchMaterials = async (signal) => {
-    setLoading(true);
+  // Fetch handouts (sequence-guarded + optional silent refresh)
+  const materialsSeqRef = React.useRef(0);
+  const fetchMaterials = async (signal, { silent = false } = {}) => {
+    const seq = ++materialsSeqRef.current;
+    if (!silent) setLoading(true);
     try {
       const params = {};
       if (user?.role !== 'Student' && selectedClass !== 'All') {
@@ -138,6 +140,7 @@ const LmsDownload = () => {
         params.subject = selectedSubject;
       }
       const res = await axios.get('/api/study-materials', { params, signal });
+      if (seq !== materialsSeqRef.current) return;
       if (res.data.success) {
         setMaterials(res.data.data);
       }
@@ -145,7 +148,7 @@ const LmsDownload = () => {
       if (err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') return;
       console.error('Failed to load study materials:', err);
     } finally {
-      if (!signal?.aborted) {
+      if (!signal?.aborted && seq === materialsSeqRef.current && !silent) {
         setLoading(false);
       }
     }
@@ -207,7 +210,7 @@ const LmsDownload = () => {
           status: 'Drafting'
         });
         setSelectedFile(null);
-        fetchMaterials();
+        fetchMaterials(undefined, { silent: true });
       }
     } catch (err) {
       setError(err.response?.data?.message || 'Upload failed');
@@ -222,7 +225,7 @@ const LmsDownload = () => {
       try {
         const res = await axios.delete(`/api/study-materials/${id}`);
         if (res.data.success) {
-          fetchMaterials();
+          fetchMaterials(undefined, { silent: true });
         }
       } catch {
         alert('Failed to delete handout');
@@ -235,7 +238,7 @@ const LmsDownload = () => {
     try {
       const res = await axios.put(`/api/study-materials/${id}`, { status: newStatus });
       if (res.data.success) {
-        fetchMaterials();
+        fetchMaterials(undefined, { silent: true });
       }
     } catch {
       alert('Failed to update curricular status');

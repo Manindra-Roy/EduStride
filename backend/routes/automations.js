@@ -14,6 +14,9 @@ import FeeLedger from '../models/FeeLedger.js';
 import Subject from '../models/Subject.js';
 import ClassLevel from '../models/ClassLevel.js';
 import { getIO } from '../config/socket.js';
+import { createLogger } from '../utils/logger.js';
+
+const mailLog = createLogger('MAIL');
 
 const router = express.Router();
 
@@ -130,10 +133,13 @@ router.post('/trigger-fee-nag', protect, authorize('SuperAdmin'), async (req, re
     }
 
     let sentCount = 0;
+    let skippedCount = 0;
+    let failedCount = 0;
     await runWithConcurrency(dueItems, 5, async ({ student, feeEval }) => {
       const parentEmail = resolveRecipientEmail(student, userEmails);
       if (!parentEmail) {
-        console.warn(`[Fee Nagging] Skipping ${student.name}: no registered email.`);
+        skippedCount++;
+        mailLog.warn('Fee nag skipped: no email', { student: student.name });
         return;
       }
 
@@ -160,9 +166,12 @@ router.post('/trigger-fee-nag', protect, authorize('SuperAdmin'), async (req, re
         await sendEmail(mailOptions);
         sentCount++;
       } catch (mailErr) {
-        console.error(`[Fee Nagging] Failed sending email to ${parentEmail} for ${student.name}:`, mailErr.message);
+        failedCount++;
+        mailLog.error('Fee nag send failed', { student: student.name, to: parentEmail, err: mailErr });
       }
     });
+
+    mailLog.info('Fee nag dispatch complete', { sent: sentCount, skipped: skippedCount, failed: failedCount, total: dueItems.length });
 
     res.json({
       success: true,
@@ -195,10 +204,13 @@ router.post('/trigger-attendance-alert', protect, authorize('SuperAdmin'), async
     const userEmails = await batchFetchUserEmails(flagged.map(item => item.student._id));
 
     let sentCount = 0;
+    let skippedCount = 0;
+    let failedCount = 0;
     await runWithConcurrency(flagged, 5, async ({ student, rate }) => {
       const parentEmail = resolveRecipientEmail(student, userEmails);
       if (!parentEmail) {
-        console.warn(`[Attendance Alert] Skipping ${student.name}: no registered email.`);
+        skippedCount++;
+        mailLog.warn('Attendance alert skipped: no email', { student: student.name });
         return;
       }
 
@@ -213,9 +225,12 @@ router.post('/trigger-attendance-alert', protect, authorize('SuperAdmin'), async
         await sendEmail(mailOptions);
         sentCount++;
       } catch (mailErr) {
-        console.error(`[Attendance Alert] Failed sending email to ${parentEmail} for ${student.name}:`, mailErr.message);
+        failedCount++;
+        mailLog.error('Attendance alert send failed', { student: student.name, to: parentEmail, err: mailErr });
       }
     });
+
+    mailLog.info('Attendance alert dispatch complete', { sent: sentCount, skipped: skippedCount, failed: failedCount, total: flagged.length });
 
     res.json({
       success: true,
@@ -265,8 +280,10 @@ router.post('/trigger-progress-report', protect, authorize('SuperAdmin'), async 
 
     const logs = [];
     let sentCount = 0;
+    let skippedCount = 0;
+    let failedCount = 0;
 
-    for (const student of recipients) {
+    await runWithConcurrency(recipients, 5, async (student) => {
       // 1. Calculate Monthly Attendance Rate
       const monthlyAttendance = student.attendance_history.find(h => h.month === currentMonthStr) || { total_classes: 0, attended: 0 };
       const totalClasses = monthlyAttendance.total_classes;
@@ -396,10 +413,12 @@ router.post('/trigger-progress-report', protect, authorize('SuperAdmin'), async 
           emailSent = true;
           sentCount++;
         } catch (mailErr) {
-          console.error(`[Progress Report] Failed sending email to ${parentEmail} for ${student.name}:`, mailErr.message);
+          failedCount++;
+          mailLog.error('Progress report send failed', { student: student.name, to: parentEmail, err: mailErr });
         }
       } else {
-        console.warn(`[Progress Report] Skipping email for ${student.name}: no registered email.`);
+        skippedCount++;
+        mailLog.warn('Progress report skipped: no email', { student: student.name });
       }
 
       // 5. Build WhatsApp quick-send link safely (guarding primary_contact)
@@ -421,7 +440,9 @@ router.post('/trigger-progress-report', protect, authorize('SuperAdmin'), async 
         averagePercentage,
         attendanceRate
       });
-    }
+    });
+
+    mailLog.info('Progress report dispatch complete', { sent: sentCount, skipped: skippedCount, failed: failedCount, total: recipients.length });
 
     res.json({
       success: true,
@@ -488,12 +509,15 @@ router.post('/send-custom-email', protect, authorize('SuperAdmin'), async (req, 
     const safeBodyHtml = escapeHtml(body);
 
     let sentCount = 0;
+    let skippedCount = 0;
+    let failedCount = 0;
     const sentList = [];
 
     await runWithConcurrency(recipients, 5, async (student) => {
       const parentEmail = resolveRecipientEmail(student, userEmails);
       if (!parentEmail) {
-        console.warn(`[Custom Email] Skipping ${student.name}: no registered email.`);
+        skippedCount++;
+        mailLog.warn('Custom email skipped: no email', { student: student.name });
         return;
       }
 
@@ -536,9 +560,12 @@ router.post('/send-custom-email', protect, authorize('SuperAdmin'), async (req, 
           email: parentEmail
         });
       } catch (mailErr) {
-        console.error(`[Custom Email] Failed sending email to ${parentEmail} for ${student.name}:`, mailErr.message);
+        failedCount++;
+        mailLog.error('Custom email send failed', { student: student.name, to: parentEmail, err: mailErr });
       }
     });
+
+    mailLog.info('Custom email dispatch complete', { target: isAllCampus ? 'all' : target, sent: sentCount, skipped: skippedCount, failed: failedCount, total: recipients.length });
 
     // Emit real-time notification socket event
     const io = getIO();

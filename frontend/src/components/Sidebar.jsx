@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { NavLink, useNavigate } from 'react-router-dom';
 import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
@@ -31,7 +31,6 @@ import { applyThemeAccent, getSavedThemeAccent, themes } from '../config/theme';
 const Sidebar = ({ isOpen, setIsOpen }) => {
   const { user, logout, refreshToken, updateUserProfilePic, updateUserThemeColor } = useAuth();
   const [showProfileModal, setShowProfileModal] = useState(false);
-  useEscapeKey(showProfileModal, () => setShowProfileModal(false));
   const [rawImageSrc, setRawImageSrc] = useState('');
   const [loadedImage, setLoadedImage] = useState(null);
   const [imageDimensions, setImageDimensions] = useState({ width: 0, height: 0 });
@@ -80,11 +79,11 @@ const Sidebar = ({ isOpen, setIsOpen }) => {
   const [passwordError, setPasswordError] = useState('');
   const [passwordSuccess, setPasswordSuccess] = useState('');
 
-  const handleCloseModal = () => {
+  const handleCloseModal = useCallback(() => {
     setShowProfileModal(false);
     setAvatarError('');
-    if (rawImageSrc) {
-      URL.revokeObjectURL(rawImageSrc);
+    if (rawImageSrcRef.current) {
+      URL.revokeObjectURL(rawImageSrcRef.current);
       setRawImageSrc('');
     }
     if (passwordTimerRef.current) {
@@ -102,7 +101,9 @@ const Sidebar = ({ isOpen, setIsOpen }) => {
     setPasswordError('');
     setPasswordSuccess('');
     setShowPasswordSection(false);
-  };
+  }, []);
+
+  useEscapeKey(showProfileModal, handleCloseModal);
 
   const handlePasswordChangeSubmit = async (e) => {
     e.preventDefault();
@@ -205,9 +206,9 @@ const Sidebar = ({ isOpen, setIsOpen }) => {
   };
 
   useEffect(() => {
-    const fetchClasses = async () => {
+    const fetchClasses = async (force = false) => {
       try {
-        const res = await axios.get('/api/classes');
+        const res = await axios.get('/api/classes', force ? { skipDedup: true } : undefined);
         if (res.data.success) {
           setClassesList(res.data.data);
         }
@@ -215,10 +216,10 @@ const Sidebar = ({ isOpen, setIsOpen }) => {
         console.error('Failed to load classes:', err);
       }
     };
-    fetchClasses();
+    fetchClasses(false);
 
     const handleClassesUpdate = () => {
-      fetchClasses();
+      fetchClasses(true);
     };
 
     window.addEventListener('classesUpdated', handleClassesUpdate);

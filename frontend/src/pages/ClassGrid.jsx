@@ -309,7 +309,6 @@ const ClassGrid = () => {
     if (!socket.connected) socket.connect();
 
     const joinClassRoom = () => {
-      socket.emit('join_room', class_level);
       socket.emit('join_room', class_level.trim().toUpperCase());
     };
     joinClassRoom();
@@ -608,7 +607,9 @@ const ClassGrid = () => {
   };
 
   // Fetch Saved Attendance for a Date & Session (Integrated with Timetable Schedule)
+  const attendanceFetchSeqRef = React.useRef(0);
   const fetchAttendanceForDate = async (targetDate, targetSession = '', studentsOverride = null) => {
+    const seq = ++attendanceFetchSeqRef.current;
     try {
       const sessNameParam = typeof targetSession === 'string' ? targetSession.trim() : (targetSession?.session_name || '').trim();
       const params = { class_level, date: targetDate };
@@ -616,6 +617,7 @@ const ClassGrid = () => {
         params.session_name = sessNameParam;
       }
       const res = await axios.get('/api/students/attendance/bulk', { params });
+      if (seq !== attendanceFetchSeqRef.current) return;
       const sourceStudents = Array.isArray(studentsOverride) && studentsOverride.length > 0 ? studentsOverride : students;
       const activeStudents = sourceStudents.filter(s => s.status === 'Active');
       if (res.data.success) {
