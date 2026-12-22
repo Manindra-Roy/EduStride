@@ -2,7 +2,9 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="icon" type="image/jpeg" href="/favicon.jpg" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
     
     <!-- Primary SEO Metadata -->
@@ -17,9 +19,12 @@
     <meta property="og:title" content="EduStride ERP & LMS Portal" />
     <meta property="og:description" content="Enterprise school management system with secure tuition ledger, progress-based roll numbers, automated schedules, and real-time class chats." />
     <meta property="og:image" content="/logo.jpg" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="EduStride — Enterprise ERP & LMS Portal" />
 
     <!-- Twitter -->
-    <meta property="twitter:card" content="summary" />
+    <meta property="twitter:card" content="summary_large_image" />
     <meta property="twitter:title" content="EduStride ERP & LMS Portal" />
     <meta property="twitter:description" content="Enterprise school management system with secure tuition ledger, progress-based roll numbers, automated schedules, and real-time class chats." />
     <meta property="twitter:image" content="/logo.jpg" />
@@ -122,6 +127,15 @@
           border-radius: 12px;
           object-fit: cover;
         }
+        .initial-logo-light {
+          display: none;
+        }
+        html.light .initial-logo-dark {
+          display: none;
+        }
+        html.light .initial-logo-light {
+          display: block;
+        }
         .initial-title {
           font-size: 24px;
           font-weight: 900;
@@ -209,7 +223,8 @@
           <div class="initial-logo-wrapper">
             <div class="initial-logo-glow"></div>
             <div class="initial-logo-box">
-              <img src="/favicon.jpg" alt="EduStride Logo" />
+              <img class="initial-logo-dark" src="/logo-dark.svg" alt="EduStride Logo" />
+              <img class="initial-logo-light" src="/logo-light.svg" alt="EduStride Logo" />
             </div>
           </div>
           <h1 class="initial-title">EduStride</h1>

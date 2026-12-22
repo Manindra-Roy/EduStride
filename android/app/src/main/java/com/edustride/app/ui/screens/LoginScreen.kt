@@ -168,7 +168,9 @@ fun LoginScreen(
                 contentAlignment = Alignment.Center
             ) {
                 Image(
-                    painter = painterResource(id = R.drawable.ic_launcher_logo),
+                    painter = painterResource(
+                        id = if (c.isDark) R.drawable.ic_launcher_logo else R.drawable.ic_launcher_logo_light
+                    ),
                     contentDescription = "EduStride Logo",
                     contentScale = ContentScale.Crop,
                     modifier = Modifier

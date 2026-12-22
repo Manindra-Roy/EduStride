@@ -1,10 +1,45 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100">
-    <!-- Dark circle container -->
-    <circle cx="50" cy="50" r="48" fill="#111224" stroke="#1e2f5e" stroke-width="2"/>
-    <!-- Left Chevron (Indigo) -->
-    <path d="M35 30 L55 50 L35 70 L28 63 L41 50 L28 37 Z" fill="#6366F1"/>
-    <!-- Right Chevron (Gold) -->
-    <path d="M52 30 L72 50 L52 70 L45 63 L58 50 L45 37 Z" fill="#FBBF24"/>
-    <!-- Horizon Line (White) -->
-    <rect x="25" y="76" width="50" height="4" rx="2" fill="#FFFFFF"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" fill="none">
+  <defs>
+    <linearGradient id="esf-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#171C3A"/>
+      <stop offset="55%" stop-color="#0E1226"/>
+      <stop offset="100%" stop-color="#080A16"/>
+    </linearGradient>
+    <radialGradient id="esf-aura" cx="68%" cy="30%" r="62%">
+      <stop offset="0%" stop-color="#6366F1" stop-opacity="0.30"/>
+      <stop offset="55%" stop-color="#F59E0B" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#080A16" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="esf-e" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#A5B4FC"/>
+      <stop offset="52%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#818CF8"/>
+    </linearGradient>
+    <linearGradient id="esf-s" x1="10%" y1="90%" x2="90%" y2="15%">
+      <stop offset="0%" stop-color="#F59E0B"/>
+      <stop offset="50%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#FDE68A"/>
+    </linearGradient>
+    <linearGradient id="esf-a" x1="12%" y1="88%" x2="88%" y2="12%">
+      <stop offset="0%" stop-color="#4F46E5"/>
+      <stop offset="42%" stop-color="#6366F1"/>
+      <stop offset="76%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#FEF08A"/>
+    </linearGradient>
+    <linearGradient id="esf-f" x1="12%" y1="88%" x2="88%" y2="12%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.16"/>
+      <stop offset="65%" stop-color="#FFFFFF" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.40"/>
+    </linearGradient>
+    <clipPath id="esf-ac">
+      <path d="M 20.83,73.92 Q 20.42,73.51 20.83,73.1 L 63.66,30.27 L 59,25.61 Q 58.42,25.02 59.23,24.85 L 79.01,20.55 Q 79.58,20.42 79.45,20.99 L 75.15,40.77 Q 74.98,41.58 74.39,41 L 69.73,36.34 L 26.9,79.17 Q 26.49,79.58 26.08,79.17 Z"/>
+    </clipPath>
+  </defs>
+  <rect width="100" height="100" rx="22" fill="url(#esf-bg)"/>
+  <rect width="100" height="100" rx="22" fill="url(#esf-aura)"/>
+  <rect x="0.75" y="0.75" width="98.5" height="98.5" rx="21.25" fill="none" stroke="rgba(255,255,255,0.10)" stroke-width="1.5"/>
+  <path d="M 20.7,31.28 Q 20.7,29.62 22.35,29.62 L 54.57,29.62 Q 55.4,29.62 54.81,30.21 L 47.29,37.73 Q 46.94,38.09 46.44,38.09 L 29.16,38.09 L 29.16,45.26 L 38.16,45.26 Q 38.82,45.26 38.35,45.73 L 30.71,53.37 Q 30.36,53.73 29.86,53.73 L 29.16,53.73 L 29.16,57.65 Q 29.16,58.14 28.81,58.49 L 21.17,66.14 Q 20.7,66.61 20.7,65.94 Z" fill="url(#esf-e)"/>
+  <path d="M 37.54,75.15 Q 37.07,75.62 37.74,75.62 L 68.72,75.62 Q 70.38,75.62 70.38,73.97 L 70.38,58.38 Q 70.38,57.22 69.56,56.4 L 63.51,50.36 Q 62.93,49.77 62.34,50.36 L 57.29,55.4 Q 56.94,55.75 57.29,56.11 L 61.91,60.73 L 61.91,67.16 L 46.03,67.16 Q 45.54,67.16 45.19,67.51 Z" fill="url(#esf-s)"/>
+  <path d="M 20.83,73.92 Q 20.42,73.51 20.83,73.1 L 63.66,30.27 L 59,25.61 Q 58.42,25.02 59.23,24.85 L 79.01,20.55 Q 79.58,20.42 79.45,20.99 L 75.15,40.77 Q 74.98,41.58 74.39,41 L 69.73,36.34 L 26.9,79.17 Q 26.49,79.58 26.08,79.17 Z" fill="url(#esf-a)"/>
+  <path d="M 20.83,73.92 Q 20.42,73.51 20.83,73.1 L 63.66,30.27 L 59,25.61 Q 58.42,25.02 59.23,24.85 L 79.01,20.55 Q 79.58,20.42 79.17,20.83 L 23.46,76.54 Z" fill="url(#esf-f)" clip-path="url(#esf-ac)"/>
 </svg>

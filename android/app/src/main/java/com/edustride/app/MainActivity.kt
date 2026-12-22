@@ -325,7 +325,9 @@ private fun EduStrideNativeRoot(appViewModel: AppViewModel) {
                                 .border(1.dp, c.accent.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
                         ) {
                             Image(
-                                painter = painterResource(id = R.drawable.ic_launcher_logo),
+                                painter = painterResource(
+                                    id = if (c.isDark) R.drawable.ic_launcher_logo else R.drawable.ic_launcher_logo_light
+                                ),
                                 contentDescription = "EduStride",
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize()

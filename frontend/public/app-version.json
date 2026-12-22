@@ -1,10 +1,10 @@
 {
-  "versionName": "3.8.0",
-  "versionCode": 16,
-  "apkFilename": "EduStride-v3.8.0.apk",
-  "downloadUrl": "https://edustride.in/EduStride-v3.8.0.apk",
+  "versionName": "3.8.1",
+  "versionCode": 17,
+  "apkFilename": "EduStride-v3.8.1.apk",
+  "downloadUrl": "https://edustride.in/EduStride-v3.8.1.apk",
   "fallbackDownloadUrl": "https://api.edustride.in/api/system/download-apk",
-  "releaseNotes": "v3.8.0: Student Session Promotion 2.0 (top-down campus promotion, dry-run preview, per-student exceptions, arrears carry-forward & 1-click rollback), Prepaid & Postpaid tuition billing with per-student overrides, quick-swipe attendance fix, exam score edit/delete, and Render cold-start improvements.",
+  "releaseNotes": "v3.8.1: Refined vectorized EduStride logo & adaptive Android launcher icons (with Material You monochrome support), theme-aware in-app branding, and updated status bar notification icon.",
   "forceUpdate": false,
   "minSupportedVersionCode": 1
 }

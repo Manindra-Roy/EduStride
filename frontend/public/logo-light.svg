@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" fill="none">
+  <defs>
+    <linearGradient id="esl-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#EEF2FF"/>
+    </linearGradient>
+    <linearGradient id="esl-e" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#312E81"/>
+      <stop offset="52%" stop-color="#4338CA"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+    <linearGradient id="esl-s" x1="10%" y1="90%" x2="90%" y2="15%">
+      <stop offset="0%" stop-color="#B45309"/>
+      <stop offset="50%" stop-color="#D97706"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+    <linearGradient id="esl-a" x1="12%" y1="88%" x2="88%" y2="12%">
+      <stop offset="0%" stop-color="#312E81"/>
+      <stop offset="42%" stop-color="#4F46E5"/>
+      <stop offset="76%" stop-color="#D97706"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+    <linearGradient id="esl-f" x1="12%" y1="88%" x2="88%" y2="12%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.34"/>
+    </linearGradient>
+    <clipPath id="esl-ac">
+      <path d="M 21.47,73.4 Q 21.07,73 21.47,72.59 L 63.37,30.7 L 58.81,26.14 Q 58.23,25.57 59.03,25.39 L 78.38,21.19 Q 78.94,21.07 78.81,21.62 L 74.61,40.97 Q 74.44,41.77 73.86,41.19 L 69.3,36.63 L 27.41,78.53 Q 27,78.94 26.6,78.53 Z"/>
+    </clipPath>
+  </defs>
+  <rect width="100" height="100" rx="22" fill="url(#esl-bg)"/>
+  <rect x="0.75" y="0.75" width="98.5" height="98.5" rx="21.25" fill="none" stroke="rgba(79,70,229,0.16)" stroke-width="1.5"/>
+  <path d="M 21.33,31.69 Q 21.33,30.07 22.95,30.07 L 54.47,30.07 Q 55.28,30.07 54.71,30.64 L 47.35,38 Q 47,38.35 46.52,38.35 L 29.61,38.35 L 29.61,45.37 L 38.42,45.37 Q 39.06,45.37 38.61,45.82 L 31.13,53.3 Q 30.78,53.65 30.29,53.65 L 29.61,53.65 L 29.61,57.48 Q 29.61,57.97 29.27,58.31 L 21.79,65.79 Q 21.33,66.25 21.33,65.6 Z" fill="url(#esl-e)"/>
+  <path d="M 37.81,74.61 Q 37.35,75.06 38,75.06 L 68.31,75.06 Q 69.94,75.06 69.94,73.44 L 69.94,58.2 Q 69.94,57.06 69.13,56.26 L 63.22,50.35 Q 62.65,49.77 62.07,50.35 L 57.13,55.29 Q 56.79,55.63 57.13,55.97 L 61.65,60.49 L 61.65,66.78 L 46.12,66.78 Q 45.63,66.78 45.29,67.13 Z" fill="url(#esl-s)"/>
+  <path d="M 21.47,73.4 Q 21.07,73 21.47,72.59 L 63.37,30.7 L 58.81,26.14 Q 58.23,25.57 59.03,25.39 L 78.38,21.19 Q 78.94,21.07 78.81,21.62 L 74.61,40.97 Q 74.44,41.77 73.86,41.19 L 69.3,36.63 L 27.41,78.53 Q 27,78.94 26.6,78.53 Z" fill="url(#esl-a)"/>
+  <path d="M 21.47,73.4 Q 21.07,73 21.47,72.59 L 63.37,30.7 L 58.81,26.14 Q 58.23,25.57 59.03,25.39 L 78.38,21.19 Q 78.94,21.07 78.53,21.47 L 24.03,75.97 Z" fill="url(#esl-f)" clip-path="url(#esl-ac)"/>
+</svg>

@@ -398,7 +398,7 @@ export const CallProvider = ({ children }) => {
         const notif = new Notification(title, {
           body,
           tag,
-          icon: icon || '/favicon.jpg',
+          icon: icon || '/icon-512.png',
           renotify: true
         });
         notif.onclick = () => {
