@@ -1,6 +1,12 @@
 import mongoose from 'mongoose';
 
 const fingerprintTemplateSchema = new mongoose.Schema({
+  institution: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Institution',
+    required: true,
+    index: true
+  },
   device_id: {
     type: String,
     required: true,
@@ -42,9 +48,9 @@ const fingerprintTemplateSchema = new mongoose.Schema({
   timestamps: true
 });
 
+fingerprintTemplateSchema.index({ institution: 1, student: 1 });
 fingerprintTemplateSchema.index({ device_id: 1, slot_id: 1 }, { unique: true });
 fingerprintTemplateSchema.index({ device_id: 1, student: 1, finger_index: 1 }, { unique: true });
-fingerprintTemplateSchema.index({ student: 1 });
 
 const FingerprintTemplate = mongoose.model('FingerprintTemplate', fingerprintTemplateSchema);
 

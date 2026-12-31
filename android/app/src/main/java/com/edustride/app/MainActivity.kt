@@ -214,6 +214,25 @@ private fun EduStrideNativeRoot(appViewModel: AppViewModel) {
     }
 
     val user = session.user!!
+    if (user.isPlatformAdmin && session.activeInstitutionId.isNullOrBlank()) {
+        com.edustride.app.ui.screens.PlatformAdminScreen(session = session, appViewModel = appViewModel)
+        if (session.showUpdateSheet && session.availableUpdate != null) {
+            AppUpdateSheet(
+                updateInfo = session.availableUpdate!!,
+                isDownloading = session.isDownloadingUpdate,
+                progress = session.updateProgress,
+                downloadedApk = session.downloadedUpdateFile,
+                errorMsg = session.updateError,
+                onStartDownload = { appViewModel.startUpdateDownload() },
+                onInstallReadyApk = { appViewModel.installDownloadedApk(it) },
+                onClearError = { appViewModel.clearUpdateError() },
+                onDismiss = { appViewModel.dismissUpdateSheet() }
+            )
+        }
+        return
+    }
+    val instDisplayName = session.institution?.name?.takeIf { it.isNotBlank() } ?: "EduStride"
+    val instTagline = session.institution?.tagline?.takeIf { it.isNotBlank() } ?: "NATIVE ERP & LMS"
     val context = LocalContext.current
     val callState by appViewModel.callState.collectAsStateWithLifecycle()
     val navController = rememberNavController()
@@ -346,17 +365,36 @@ private fun EduStrideNativeRoot(appViewModel: AppViewModel) {
                         }
                         Spacer(Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("EduStride", style = MaterialTheme.typography.titleLarge, color = c.textPrimary)
+                            Text(instDisplayName, style = MaterialTheme.typography.titleMedium, color = c.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Box(Modifier.size(6.dp).clip(CircleShape).background(if (session.socketConnected) c.success else c.warning))
                                 Spacer(Modifier.width(5.dp))
                                 Text(
-                                    if (session.socketConnected) "LIVE SYNC" else "CONNECTING",
+                                    if (session.socketConnected) "LIVE SYNC" else instTagline.uppercase(),
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = if (session.socketConnected) c.success else c.warning,
-                                    letterSpacing = 0.8.sp
+                                    color = if (session.socketConnected) c.success else c.textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    letterSpacing = 0.6.sp
                                 )
                             }
+                        }
+                    }
+
+                    if (user.isPlatformAdmin) {
+                        Spacer(Modifier.height(6.dp))
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch { drawerState.close() }
+                                appViewModel.exitInstitution()
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, c.accent.copy(alpha = 0.45f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Default.AdminPanelSettings, contentDescription = null, tint = c.accent, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Platform Console", color = c.accent, fontWeight = FontWeight.Bold)
                         }
                     }
 
@@ -462,11 +500,42 @@ private fun EduStrideNativeRoot(appViewModel: AppViewModel) {
             }
         }
     ) {
-        Box(modifier = Modifier.fillMaxSize().background(c.canvas)) {
-            AmbientMeshBackdrop()
-            NavHost(
-                navController = navController,
-                startDestination = "dashboard",
+        Column(modifier = Modifier.fillMaxSize().background(c.canvas)) {
+            if (user.isPlatformAdmin && !session.activeInstitutionId.isNullOrBlank()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(c.accentSoft)
+                        .statusBarsPadding()
+                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Default.AdminPanelSettings, contentDescription = null, tint = c.accent, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        "Platform Mode • ${session.institution?.code.orEmpty()}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = c.textPrimary,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        "Exit",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = c.accent,
+                        fontWeight = FontWeight.Black,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { appViewModel.exitInstitution() }
+                            .padding(horizontal = 8.dp, vertical = 2.dp)
+                    )
+                }
+            }
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                AmbientMeshBackdrop()
+                NavHost(
+                    navController = navController,
+                    startDestination = "dashboard",
                 enterTransition = { fadeIn(tween(190)) + slideInVertically(tween(190)) { it / 32 } },
                 exitTransition = { fadeOut(tween(140)) },
                 popEnterTransition = { fadeIn(tween(190)) },
@@ -562,7 +631,7 @@ private fun EduStrideNativeRoot(appViewModel: AppViewModel) {
                     .padding(horizontal = 14.dp, vertical = 10.dp)
             ) {
                 val title = when {
-                    currentRoute == "dashboard" -> "EduStride"
+                    currentRoute == "dashboard" -> instDisplayName
                     currentRoute.startsWith("class/") -> "Class ${backStackEntry?.arguments?.getString("classLevel").orEmpty()}"
                     currentRoute == "special-batches" -> "Batches"
                     currentRoute == "timetable" -> "Timetable"
@@ -845,7 +914,7 @@ private fun EduStrideNativeRoot(appViewModel: AppViewModel) {
                 }
 
                 // Floating In-App Live Notification Toast Banner
-                AnimatedVisibility(
+                androidx.compose.animation.AnimatedVisibility(
                     visible = session.activeBanner != null,
                     enter = fadeIn() + slideInVertically { -it },
                     exit = fadeOut() + slideOutVertically { -it },
@@ -884,6 +953,7 @@ private fun EduStrideNativeRoot(appViewModel: AppViewModel) {
                         }
                     }
                 }
+            }
             }
         }
 

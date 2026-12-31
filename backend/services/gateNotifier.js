@@ -1,7 +1,7 @@
 import User from '../models/User.js';
 import GateEntryLog from '../models/GateEntryLog.js';
 import { sendEmail, buildMailFrom } from './mailService.js';
-import { getIO } from '../config/socket.js';
+import { getIO, scopeRoom, emitToInstitutionRoom } from '../config/socket.js';
 import { recordLogBroadcast } from './biometricRealtimeSync.js';
 import { escapeHtml } from '../utils/html.js';
 import { createLogger } from '../utils/logger.js';
@@ -21,7 +21,17 @@ const formatDuration = (mins) => {
  * Parent Email via Brevo/SMTP, WhatsApp quick-send URL, and optional SMS/WA webhook).
  * Updates the GateEntryLog notification status in DB and emits live gate_scan_event to GATE_MONITOR.
  */
-export const dispatchGateNotification = async ({ logDoc, student, time12Str, dateStr, sendParentAlerts = true }) => {
+export const dispatchGateNotification = async ({
+  logDoc,
+  student,
+  institutionId = null,
+  institutionName = 'EduStride',
+  time12Str,
+  dateStr,
+  sendParentAlerts = true
+}) => {
+  const instId = institutionId || logDoc?.institution || student?.institution || null;
+  const instName = institutionName || 'EduStride';
   const isEntry = logDoc.event_type === 'ENTRY';
   const actionWord = isEntry ? 'Entered' : 'Exited';
   const durationLabel = !isEntry && logDoc.duration_minutes !== null
@@ -75,17 +85,17 @@ export const dispatchGateNotification = async ({ logDoc, student, time12Str, dat
       { new: true }
     ).populate('student', 'name roll_number class_level parent_name primary_contact');
 
-    if (io && pausedLog) {
+    if (pausedLog && instId) {
       recordLogBroadcast(pausedLog);
-      io.to('GATE_MONITOR').to(`USER_${student._id}`).emit('gate_scan_event', pausedLog);
+      emitToInstitutionRoom(instId, ['GATE_MONITOR', `USER_${student._id}`], 'gate_scan_event', pausedLog);
     }
     return pausedLog;
   }
 
-  // 2. Instant Mobile App / Web Push Notification via Socket.IO
-  if (io) {
-    const userRoom = `USER_${student._id}`;
-    const hasConnectedClient = (io.sockets?.adapter?.rooms?.get(userRoom)?.size || 0) > 0;
+  // 2. Instant Mobile App / Web Push Notification via Socket.IO (scoped to institution)
+  if (io && instId) {
+    const scopedUserRoom = scopeRoom(instId, `USER_${student._id}`);
+    const hasConnectedClient = (io.sockets?.adapter?.rooms?.get(scopedUserRoom)?.size || 0) > 0;
     const noticePayload = {
       subject,
       body: plainMessage,
@@ -94,7 +104,7 @@ export const dispatchGateNotification = async ({ logDoc, student, time12Str, dat
       event_type: logDoc.event_type,
       timestamp: logDoc.timestamp
     };
-    io.to(userRoom).emit('new_notice', noticePayload);
+    emitToInstitutionRoom(instId, `USER_${student._id}`, 'new_notice', noticePayload);
     pushSent = hasConnectedClient;
   }
 
@@ -123,15 +133,15 @@ export const dispatchGateNotification = async ({ logDoc, student, time12Str, dat
       const safeDuration = escapeHtml(formatDuration(logDoc.duration_minutes));
 
       await sendEmail({
-        from: buildMailFrom('EduStride Gate Security'),
+        from: buildMailFrom(`${instName} Gate Security`),
         to: emailTo,
         subject,
-        text: `${plainMessage}\n\nMonitor live attendance & schedules at https://edustride.in\n\nBest regards,\nEduStride Administration`,
+        text: `${plainMessage}\n\nMonitor live attendance & schedules at https://edustride.in\n\nBest regards,\n${instName} Administration`,
         html: `
           <div style="font-family: Arial, sans-serif; max-width: 560px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 14px; background-color: #ffffff; color: #1a202c;">
             <div style="text-align: center; border-bottom: 2px solid ${accentColor}; padding-bottom: 14px; margin-bottom: 18px;">
               <span style="display: inline-block; padding: 4px 12px; border-radius: 999px; background-color: ${accentColor}; color: #ffffff; font-size: 11px; font-weight: bold; letter-spacing: 1px;">${badgeLabel}</span>
-              <h2 style="color: #1e293b; margin: 10px 0 0 0; font-size: 20px;">EduStride Biometric Gate Alert</h2>
+              <h2 style="color: #1e293b; margin: 10px 0 0 0; font-size: 20px;">${escapeHtml(instName)} Biometric Gate Alert</h2>
             </div>
 
             <p style="font-size: 14px; margin: 0 0 12px 0;">Dear <strong>${safeParentName}</strong>,</p>
@@ -221,9 +231,9 @@ export const dispatchGateNotification = async ({ logDoc, student, time12Str, dat
     { new: true }
   ).populate('student', 'name roll_number class_level parent_name primary_contact');
 
-  if (io && updatedLog) {
+  if (updatedLog && instId) {
     recordLogBroadcast(updatedLog);
-    io.to('GATE_MONITOR').to(`USER_${student._id}`).emit('gate_scan_event', updatedLog);
+    emitToInstitutionRoom(instId, ['GATE_MONITOR', `USER_${student._id}`], 'gate_scan_event', updatedLog);
   }
 
   return updatedLog;

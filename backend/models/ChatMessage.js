@@ -1,6 +1,12 @@
 import mongoose from 'mongoose';
 
 const chatMessageSchema = new mongoose.Schema({
+  institution: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Institution',
+    required: true,
+    index: true
+  },
   class_level: {
     type: String,
     required: true
@@ -46,6 +52,6 @@ const chatMessageSchema = new mongoose.Schema({
   timestamps: true
 });
 
-chatMessageSchema.index({ class_level: 1, created_at: -1 });
+chatMessageSchema.index({ institution: 1, class_level: 1, created_at: -1 });
 
 export default mongoose.model('ChatMessage', chatMessageSchema);

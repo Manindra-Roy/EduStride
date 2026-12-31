@@ -4,6 +4,7 @@ import { getISTParts } from './attendanceSync.js';
 import Student from '../models/Student.js';
 import User from '../models/User.js';
 import FeeLedger from '../models/FeeLedger.js';
+import Institution from '../models/Institution.js';
 import SystemSetting from '../models/SystemSetting.js';
 import { getCampusBillingMode, evaluateStudentCurrentFeeStatus } from './billingService.js';
 import { createLogger } from '../utils/logger.js';
@@ -26,10 +27,13 @@ const resolveRecipientEmail = (student, userEmailByStudentId) => {
   return null;
 };
 
-const batchFetchUserEmails = async (studentIds) => {
+const batchFetchUserEmails = async (studentIds, institutionId = null) => {
   const map = new Map();
   if (!studentIds || studentIds.length === 0) return map;
-  const users = await User.find({ studentProfile: { $in: studentIds } })
+  const query = institutionId
+    ? { institution: institutionId, studentProfile: { $in: studentIds } }
+    : { studentProfile: { $in: studentIds } };
+  const users = await User.find(query)
     .select('studentProfile email')
     .lean();
   for (const u of users) {
@@ -40,14 +44,16 @@ const batchFetchUserEmails = async (studentIds) => {
   return map;
 };
 
-export const acquireCronLease = async (jobName, windowKey, ttlMs = 30 * 60 * 1000, model = SystemSetting) => {
+export const acquireCronLease = async (jobName, windowKey, ttlMs = 30 * 60 * 1000, model = SystemSetting, institutionId = null) => {
   const leaseKey = `cron_lease_${jobName}_${windowKey}`;
   const now = Date.now();
   const expiresAt = now + ttlMs;
+  const instFilter = institutionId ? { institution: institutionId } : { institution: null };
 
   try {
     const acquired = await model.findOneAndUpdate(
       {
+        ...instFilter,
         key: leaseKey,
         $or: [
           { value: null },
@@ -57,6 +63,7 @@ export const acquireCronLease = async (jobName, windowKey, ttlMs = 30 * 60 * 100
       },
       {
         $set: {
+          ...instFilter,
           key: leaseKey,
           value: { windowKey, status: 'running', acquiredAt: now, expiresAt }
         }
@@ -72,17 +79,19 @@ export const acquireCronLease = async (jobName, windowKey, ttlMs = 30 * 60 * 100
   }
 };
 
-export const completeCronLease = async (jobName, windowKey, model = SystemSetting) => {
+export const completeCronLease = async (jobName, windowKey, model = SystemSetting, institutionId = null) => {
   const leaseKey = `cron_lease_${jobName}_${windowKey}`;
+  const instFilter = institutionId ? { institution: institutionId } : { institution: null };
   await model.updateOne(
-    { key: leaseKey },
+    { ...instFilter, key: leaseKey },
     { $set: { 'value.status': 'completed', 'value.completedAt': Date.now() } }
   );
 };
 
-export const releaseCronLease = async (jobName, windowKey, model = SystemSetting) => {
+export const releaseCronLease = async (jobName, windowKey, model = SystemSetting, institutionId = null) => {
   const leaseKey = `cron_lease_${jobName}_${windowKey}`;
-  await model.deleteOne({ key: leaseKey });
+  const instFilter = institutionId ? { institution: institutionId } : { institution: null };
+  await model.deleteOne({ ...instFilter, key: leaseKey });
 };
 
 export const shouldRunCatchUp = (ist = getISTParts()) => {
@@ -97,77 +106,88 @@ export const shouldRunCatchUp = (ist = getISTParts()) => {
 };
 
 export const runFeeNaggingJob = async (ist = getISTParts()) => {
-  cronLog.info('Running fee nagging job', { month: ist.monthStr });
+  cronLog.info('Running multi-institution fee nagging job', { month: ist.monthStr });
   try {
-    if (!(await acquireCronLease('fee_nag', ist.monthStr))) {
-      cronLog.debug('Fee nagging job already claimed/completed for month', { month: ist.monthStr });
-      return { skipped: true, sent: 0 };
-    }
-    const [campusBillingMode, activeStudents] = await Promise.all([
-      getCampusBillingMode(),
-      Student.find({ status: 'Active', is_free_tier: { $ne: true } }).lean()
-    ]);
+    const institutions = await Institution.find({ status: 'Active' }).select('_id name code').lean();
+    let totalSent = 0;
+    let totalFailed = 0;
+    let skippedInstitutions = 0;
 
-    const activeIds = activeStudents.map(s => s._id);
-    const [ledgers, userEmails] = await Promise.all([
-      activeIds.length > 0 ? FeeLedger.find({ student_id: { $in: activeIds } }).lean() : [],
-      batchFetchUserEmails(activeIds)
-    ]);
-    const ledgerByStudentId = new Map(ledgers.map(l => [String(l.student_id), l]));
-
-    let sent = 0;
-    let failed = 0;
-    for (const student of activeStudents) {
-      const ledger = ledgerByStudentId.get(String(student._id)) || null;
-      if (!ledger) continue;
-
-      const feeEval = evaluateStudentCurrentFeeStatus(student, ledger, campusBillingMode, ist);
-      if (!feeEval.isBillableNow || !['Unpaid', 'Partial/Pending'].includes(feeEval.feeStatus)) {
+    for (const inst of institutions) {
+      const instName = inst.name || 'EduStride';
+      if (!(await acquireCronLease('fee_nag', ist.monthStr, 30 * 60 * 1000, SystemSetting, inst._id))) {
+        skippedInstitutions++;
         continue;
       }
+      const [campusBillingMode, activeStudents] = await Promise.all([
+        getCampusBillingMode(inst._id),
+        Student.find({ institution: inst._id, status: 'Active', is_free_tier: { $ne: true } }).lean()
+      ]);
 
-      const parentEmail = resolveRecipientEmail(student, userEmails);
-      if (!parentEmail) {
-        cronLog.warn('Fee nag skipped: no email', { student: student.name });
-        continue;
+      const activeIds = activeStudents.map(s => s._id);
+      const [ledgers, userEmails] = await Promise.all([
+        activeIds.length > 0 ? FeeLedger.find({ institution: inst._id, student_id: { $in: activeIds } }).lean() : [],
+        batchFetchUserEmails(activeIds, inst._id)
+      ]);
+      const ledgerByStudentId = new Map(ledgers.map(l => [String(l.student_id), l]));
+
+      let sent = 0;
+      let failed = 0;
+      for (const student of activeStudents) {
+        const ledger = ledgerByStudentId.get(String(student._id)) || null;
+        if (!ledger) continue;
+
+        const feeEval = evaluateStudentCurrentFeeStatus(student, ledger, campusBillingMode, ist);
+        if (!feeEval.isBillableNow || !['Unpaid', 'Partial/Pending'].includes(feeEval.feeStatus)) {
+          continue;
+        }
+
+        const parentEmail = resolveRecipientEmail(student, userEmails);
+        if (!parentEmail) {
+          cronLog.warn('Fee nag skipped: no email', { inst: inst.code, student: student.name });
+          continue;
+        }
+
+        const billingMonthName = feeEval.activeBillingMonth;
+        const monthRecord = feeEval.monthRecord;
+        const isPartial = feeEval.feeStatus === 'Partial/Pending';
+        const statusLabel = isPartial ? 'PARTIALLY PAID / PENDING' : 'UNPAID';
+        const billingTypeNote = feeEval.effectiveBillingMode === 'postpaid' ? 'Postpaid (completed month)' : 'Prepaid';
+        const monthlyFee = Number(student.monthly_fee) || 0;
+        const paidSoFar = Number(monthRecord?.amount_paid) || 0;
+        const balanceDue = Math.max(0, monthlyFee - paidSoFar);
+        const amountClause = isPartial && paidSoFar > 0
+          ? `remaining tuition balance of ₹${balanceDue} (₹${paidSoFar} paid of ₹${monthlyFee})`
+          : `tuition fee of ₹${monthlyFee}`;
+
+        const mailOptions = {
+          from: buildMailFrom(`${instName} Admin`),
+          to: parentEmail,
+          subject: `Urgent: Tuition Fee Outstanding for ${student.name} - ${billingMonthName}`,
+          text: `Dear ${student.parent_name},\n\nThis is a friendly reminder (${billingTypeNote}) that the ${amountClause} for ${student.name} (Class ${student.class_level}, Roll No ${student.roll_number}) for the month of ${billingMonthName} is currently ${statusLabel}. Please clear the outstanding balance via the student portal at edustride.in at your earliest convenience.\n\nBest regards,\n${instName} Administration`
+        };
+
+        try {
+          await sendEmail(mailOptions);
+          sent++;
+        } catch (mailErr) {
+          failed++;
+          cronLog.error('Fee nag send failed', { inst: inst.code, student: student.name, to: parentEmail, err: mailErr });
+        }
       }
 
-      const billingMonthName = feeEval.activeBillingMonth;
-      const monthRecord = feeEval.monthRecord;
-      const isPartial = feeEval.feeStatus === 'Partial/Pending';
-      const statusLabel = isPartial ? 'PARTIALLY PAID / PENDING' : 'UNPAID';
-      const billingTypeNote = feeEval.effectiveBillingMode === 'postpaid' ? 'Postpaid (completed month)' : 'Prepaid';
-      const monthlyFee = Number(student.monthly_fee) || 0;
-      const paidSoFar = Number(monthRecord?.amount_paid) || 0;
-      const balanceDue = Math.max(0, monthlyFee - paidSoFar);
-      const amountClause = isPartial && paidSoFar > 0
-        ? `remaining tuition balance of ₹${balanceDue} (₹${paidSoFar} paid of ₹${monthlyFee})`
-        : `tuition fee of ₹${monthlyFee}`;
-
-      const mailOptions = {
-        from: buildMailFrom('EduStride Admin'),
-        to: parentEmail,
-        subject: `Urgent: Tuition Fee Outstanding for ${student.name} - ${billingMonthName}`,
-        text: `Dear ${student.parent_name},\n\nThis is a friendly reminder (${billingTypeNote}) that the ${amountClause} for ${student.name} (Class ${student.class_level}, Roll No ${student.roll_number}) for the month of ${billingMonthName} is currently ${statusLabel}. Please clear the outstanding balance via the student portal at edustride.in at your earliest convenience.\n\nBest regards,\nEduStride Administration`
-      };
-
-      try {
-        await sendEmail(mailOptions);
-        sent++;
-        cronLog.debug('Fee nag sent', { student: student.name, to: parentEmail, month: billingMonthName });
-      } catch (mailErr) {
-        failed++;
-        cronLog.error('Fee nag send failed', { student: student.name, to: parentEmail, err: mailErr });
+      if (failed > 0 && sent === 0) {
+        await releaseCronLease('fee_nag', ist.monthStr, SystemSetting, inst._id).catch(() => {});
+        cronLog.warn('Fee nagging job had 100% send failures — lease released', { inst: inst.code, month: ist.monthStr, failed });
+      } else {
+        await completeCronLease('fee_nag', ist.monthStr, SystemSetting, inst._id).catch(() => {});
       }
+      totalSent += sent;
+      totalFailed += failed;
     }
-    if (failed > 0 && sent === 0) {
-      await releaseCronLease('fee_nag', ist.monthStr).catch(() => {});
-      cronLog.warn('Fee nagging job had 100% send failures — lease released for retry', { month: ist.monthStr, failed });
-      return { skipped: false, sent, failed, retryable: true };
-    }
-    await completeCronLease('fee_nag', ist.monthStr).catch(() => {});
-    cronLog.info('Fee nagging job completed', { month: ist.monthStr, sent, failed });
-    return { skipped: false, sent, failed };
+
+    cronLog.info('Fee nagging job completed', { month: ist.monthStr, institutions: institutions.length, skippedInstitutions, sent: totalSent, failed: totalFailed });
+    return { skipped: skippedInstitutions === institutions.length && institutions.length > 0, sent: totalSent, failed: totalFailed };
   } catch (error) {
     cronLog.error('Fee nagging job failed', { err: error });
     return { skipped: false, sent: 0, error: error.message };
@@ -175,61 +195,72 @@ export const runFeeNaggingJob = async (ist = getISTParts()) => {
 };
 
 export const runLowAttendanceJob = async (ist = getISTParts()) => {
-  cronLog.info('Running low attendance scanner', { date: ist.dateStr });
+  cronLog.info('Running multi-institution low attendance scanner', { date: ist.dateStr });
   try {
-    if (!(await acquireCronLease('low_attendance', ist.dateStr))) {
-      cronLog.debug('Low attendance scanner already claimed/completed for date', { date: ist.dateStr });
-      return { skipped: true, sent: 0 };
-    }
-    const currentMonthStr = ist.monthStr; // YYYY-MM in IST
-    const students = await Student.find({ status: 'Active' });
+    const institutions = await Institution.find({ status: 'Active' }).select('_id name code').lean();
+    const currentMonthStr = ist.monthStr;
+    let totalSent = 0;
+    let totalFailed = 0;
+    let skippedInstitutions = 0;
 
-    const lowAttendanceStudents = [];
-    for (const student of students) {
-      const monthlyAttendance = student.attendance_history.find(h => h.month === currentMonthStr);
-      if (monthlyAttendance && monthlyAttendance.total_classes > 0) {
-        const rate = (monthlyAttendance.attended / monthlyAttendance.total_classes) * 100;
-        if (rate < 75) {
-          lowAttendanceStudents.push({ student, rate });
-        }
-      }
-    }
-
-    const userEmails = await batchFetchUserEmails(lowAttendanceStudents.map(item => item.student._id));
-
-    let sent = 0;
-    let failed = 0;
-    for (const { student, rate } of lowAttendanceStudents) {
-      const parentEmail = resolveRecipientEmail(student, userEmails);
-      if (!parentEmail) {
-        cronLog.warn('Attendance alert skipped: no email', { student: student.name });
+    for (const inst of institutions) {
+      const instName = inst.name || 'EduStride';
+      if (!(await acquireCronLease('low_attendance', ist.dateStr, 30 * 60 * 1000, SystemSetting, inst._id))) {
+        skippedInstitutions++;
         continue;
       }
 
-      const mailOptions = {
-        from: buildMailFrom('EduStride Academic Office'),
-        to: parentEmail,
-        subject: `Alert: Low Attendance Notice - ${student.name}`,
-        text: `Dear ${student.parent_name},\n\nWe are writing to inform you that your ward, ${student.name} (Class ${student.class_level}, Roll No ${student.roll_number}), has a running attendance rate of ${rate.toFixed(1)}% for this month. This is below the required 75% threshold.\n\nPlease ensure they attend regular sessions. You can monitor daily attendance details on the student portal at edustride.in. Feel free to contact the class teacher if you have any queries.\n\nBest regards,\nAcademic Coordinator`
-      };
-
-      try {
-        await sendEmail(mailOptions);
-        sent++;
-        cronLog.debug('Attendance alert sent', { student: student.name, to: parentEmail, rate: `${rate.toFixed(1)}%` });
-      } catch (mailErr) {
-        failed++;
-        cronLog.error('Attendance alert send failed', { student: student.name, to: parentEmail, err: mailErr });
+      const students = await Student.find({ institution: inst._id, status: 'Active' });
+      const lowAttendanceStudents = [];
+      for (const student of students) {
+        const monthlyAttendance = student.attendance_history.find(h => h.month === currentMonthStr);
+        if (monthlyAttendance && monthlyAttendance.total_classes > 0) {
+          const rate = (monthlyAttendance.attended / monthlyAttendance.total_classes) * 100;
+          if (rate < 75) {
+            lowAttendanceStudents.push({ student, rate });
+          }
+        }
       }
+
+      const userEmails = await batchFetchUserEmails(lowAttendanceStudents.map(item => item.student._id), inst._id);
+
+      let sent = 0;
+      let failed = 0;
+      for (const { student, rate } of lowAttendanceStudents) {
+        const parentEmail = resolveRecipientEmail(student, userEmails);
+        if (!parentEmail) {
+          cronLog.warn('Attendance alert skipped: no email', { inst: inst.code, student: student.name });
+          continue;
+        }
+
+        const mailOptions = {
+          from: buildMailFrom(`${instName} Academic Office`),
+          to: parentEmail,
+          subject: `Alert: Low Attendance Notice - ${student.name}`,
+          text: `Dear ${student.parent_name},\n\nWe are writing to inform you that your ward, ${student.name} (Class ${student.class_level}, Roll No ${student.roll_number}), has a running attendance rate of ${rate.toFixed(1)}% for this month. This is below the required 75% threshold.\n\nPlease ensure they attend regular sessions. You can monitor daily attendance details on the student portal at edustride.in. Feel free to contact the class teacher if you have any queries.\n\nBest regards,\n${instName} Academic Coordinator`
+        };
+
+        try {
+          await sendEmail(mailOptions);
+          sent++;
+        } catch (mailErr) {
+          failed++;
+          cronLog.error('Attendance alert send failed', { inst: inst.code, student: student.name, to: parentEmail, err: mailErr });
+        }
+      }
+
+      if (failed > 0 && sent === 0) {
+        await releaseCronLease('low_attendance', ist.dateStr, SystemSetting, inst._id).catch(() => {});
+        cronLog.warn('Low attendance scanner had 100% send failures — lease released', { inst: inst.code, date: ist.dateStr, failed });
+      } else {
+        await completeCronLease('low_attendance', ist.dateStr, SystemSetting, inst._id).catch(() => {});
+      }
+      totalSent += sent;
+      totalFailed += failed;
     }
-    if (failed > 0 && sent === 0) {
-      await releaseCronLease('low_attendance', ist.dateStr).catch(() => {});
-      cronLog.warn('Low attendance scanner had 100% send failures — lease released for retry', { date: ist.dateStr, failed });
-      return { skipped: false, sent, failed, retryable: true };
-    }
-    await completeCronLease('low_attendance', ist.dateStr).catch(() => {});
-    cronLog.info('Low attendance scanner completed', { date: ist.dateStr, sent, failed });
-    return { skipped: false, sent, failed };
+
+    cronLog.info('Low attendance scanner completed', { date: ist.dateStr, institutions: institutions.length, skippedInstitutions, sent: totalSent, failed: totalFailed });
+    return { skipped: skippedInstitutions === institutions.length && institutions.length > 0, sent: totalSent, failed: totalFailed };
   } catch (error) {
     cronLog.error('Low attendance scanner failed', { err: error });
     return { skipped: false, sent: 0, error: error.message };

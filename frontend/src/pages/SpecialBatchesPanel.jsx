@@ -57,7 +57,7 @@ import {
 } from 'lucide-react';
 
 const SpecialBatchesPanel = () => {
-  const { user } = useAuth();
+  const { user, isCampusAdmin, isCampusStaff } = useAuth();
   const { isLight } = useTheme();
   const navigate = useNavigate();
 
@@ -183,9 +183,9 @@ const SpecialBatchesPanel = () => {
     instructor_name: ''
   });
 
-  const canManage = user?.role === 'SuperAdmin' || user?.role === 'Teacher';
+  const canManage = isCampusStaff;
   const canEditBatch = (batch) => {
-    if (user?.role === 'SuperAdmin') return true;
+    if (isCampusAdmin) return true;
     if (user?.role !== 'Teacher' || !batch) return false;
     const ownerId = batch.instructor?._id || batch.instructor;
     const myId = user?.id || user?._id;

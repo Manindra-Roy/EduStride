@@ -1,6 +1,12 @@
 import mongoose from 'mongoose';
 
 const gateEntryLogSchema = new mongoose.Schema({
+  institution: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Institution',
+    required: true,
+    index: true
+  },
   student: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'Student',
@@ -65,8 +71,8 @@ const gateEntryLogSchema = new mongoose.Schema({
   timestamps: true
 });
 
-gateEntryLogSchema.index({ date: -1, timestamp: -1 });
-gateEntryLogSchema.index({ student: 1, date: 1, timestamp: -1 });
+gateEntryLogSchema.index({ institution: 1, date: -1, timestamp: -1 });
+gateEntryLogSchema.index({ institution: 1, student: 1, date: 1, timestamp: -1 });
 gateEntryLogSchema.index({ scan_id: 1 }, { unique: true, sparse: true });
 
 export default mongoose.model('GateEntryLog', gateEntryLogSchema);

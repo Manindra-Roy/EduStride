@@ -1,6 +1,12 @@
 import mongoose from 'mongoose';
 
 const studyMaterialSchema = new mongoose.Schema({
+  institution: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Institution',
+    required: true,
+    index: true
+  },
   class_level: {
     type: String,
     required: true
@@ -34,6 +40,6 @@ const studyMaterialSchema = new mongoose.Schema({
   timestamps: true
 });
 
-studyMaterialSchema.index({ class_level: 1, subject: 1, uploaded_at: -1 });
+studyMaterialSchema.index({ institution: 1, class_level: 1, subject: 1, uploaded_at: -1 });
 
 export default mongoose.model('StudyMaterial', studyMaterialSchema);

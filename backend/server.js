@@ -34,13 +34,15 @@ import timetableRoutes from './routes/timetable.js';
 import systemRoutes from './routes/system.js';
 import specialBatchRoutes from './routes/specialBatches.js';
 import biometricRoutes from './routes/biometric.js';
+import platformRoutes from './routes/platform.js';
 import errorHandler from './middleware/error.js';
-import { protect } from './middleware/auth.js';
+import { protect, requireInstitution } from './middleware/auth.js';
 import ChatMessage from './models/ChatMessage.js';
 import ClassLevel from './models/ClassLevel.js';
 import SpecialBatch from './models/SpecialBatch.js';
 import Student from './models/Student.js';
 import StudyMaterial from './models/StudyMaterial.js';
+import User from './models/User.js';
 
 // Fail fast if JWT_SECRET is missing or weak
 if (!process.env.JWT_SECRET || typeof process.env.JWT_SECRET !== 'string' || process.env.JWT_SECRET.trim().length < 16) {
@@ -223,28 +225,31 @@ app.use('/uploads', async (req, res, next) => {
     }
     const normalizedSubPath = path.posix.normalize(decodedPath.startsWith('/') ? decodedPath : `/${decodedPath}`);
     const cleanRelPath = `/uploads${normalizedSubPath}`;
-    if (!cleanRelPath.toLowerCase().startsWith('/uploads/avatars/')) {
+    if (!cleanRelPath.toLowerCase().startsWith('/uploads/avatars/') && !cleanRelPath.toLowerCase().startsWith('/uploads/institution_logos/')) {
       const escapedPath = cleanRelPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const pathRegex = new RegExp(`^${escapedPath}$`, 'i');
-      const [isDraftMaterial, isDraftBatchLesson] = await Promise.all([
-        StudyMaterial.exists({ file_url: pathRegex, status: 'Drafting' }),
-        SpecialBatch.exists({ extra_lessons: { $elemMatch: { file_url: pathRegex, workflow_stage: 'Drafting' } } })
+      const [draftMaterial, draftBatchLesson] = await Promise.all([
+        StudyMaterial.findOne({ file_url: pathRegex, status: 'Drafting' }).select('institution').lean(),
+        SpecialBatch.findOne({ extra_lessons: { $elemMatch: { file_url: pathRegex, workflow_stage: 'Drafting' } } }).select('institution').lean()
       ]);
-      if (isDraftMaterial || isDraftBatchLesson) {
-        // Allow authenticated SuperAdmin / Teacher staff to download their own draft handouts
+      const draftDoc = draftMaterial || draftBatchLesson;
+      if (draftDoc) {
         let allowStaffDraft = false;
         const authHeader = req.headers.authorization || '';
         if (authHeader.startsWith('Bearer ')) {
           try {
             const token = authHeader.slice(7).trim();
             const decoded = jwt.verify(token, process.env.JWT_SECRET);
-            const requester = await User.findById(decoded.id).select('role tokenVersion').lean();
-            if (
-              requester &&
-              (requester.role === 'SuperAdmin' || requester.role === 'Teacher') &&
-              (decoded.tokenVersion ?? 0) === (requester.tokenVersion ?? 0)
-            ) {
-              allowStaffDraft = true;
+            const requester = await User.findById(decoded.id).select('role institution tokenVersion').lean();
+            if (requester && (decoded.tv ?? 0) === (requester.tokenVersion || 0)) {
+              if (requester.role === 'PlatformAdmin') {
+                allowStaffDraft = true;
+              } else if (
+                (requester.role === 'SuperAdmin' || requester.role === 'Teacher') &&
+                String(requester.institution) === String(draftDoc.institution)
+              ) {
+                allowStaffDraft = true;
+              }
             }
           } catch {
             allowStaffDraft = false;
@@ -297,6 +302,7 @@ app.use('/api/timetable', timetableRoutes);
 app.use('/api/system', systemRoutes);
 app.use('/api/special-batches', specialBatchRoutes);
 app.use('/api/biometric', biometricRoutes);
+app.use('/api/platform', platformRoutes);
 
 // Chat Attachment Upload Endpoint (multipart -> Cloudinary/local with magic-byte verification)
 const chatUploadDir = path.join(__dirname, 'uploads', 'chat');
@@ -338,7 +344,7 @@ const chatUpload = multer({
   limits: { fileSize: 5 * 1024 * 1024 }
 });
 
-app.post('/api/chats/upload', protect, chatUploadRateLimiter, chatUpload.single('file'), async (req, res, next) => {
+app.post('/api/chats/upload', protect, requireInstitution, chatUploadRateLimiter, chatUpload.single('file'), async (req, res, next) => {
   try {
     if (!req.file) {
       res.status(400);
@@ -365,8 +371,8 @@ app.post('/api/chats/upload', protect, chatUploadRateLimiter, chatUpload.single(
   }
 });
 
-// Chat History Router (authenticated + RBAC-enforced)
-app.get('/api/chats/:class_level', protect, async (req, res, next) => {
+// Chat History Router (authenticated + RBAC + tenant-enforced)
+app.get('/api/chats/:class_level', protect, requireInstitution, async (req, res, next) => {
   try {
     const rawParam = String(req.params.class_level || '').trim();
     if (!rawParam) {
@@ -378,36 +384,36 @@ app.get('/api/chats/:class_level', protect, async (req, res, next) => {
     let roomQuery = null;
 
     if (upperParam === 'ALL') {
-      if (req.user.role !== 'SuperAdmin' && req.user.role !== 'Teacher') {
+      if (req.user.role !== 'SuperAdmin' && req.user.role !== 'Teacher' && req.user.role !== 'PlatformAdmin') {
         return res.status(403).json({ success: false, message: 'Not authorized to access the broadcast channel history' });
       }
       isValidRoom = true;
-      roomQuery = { class_level: 'ALL' };
+      roomQuery = { institution: req.institutionId, class_level: 'ALL' };
     }
 
-    // Check standard class level first
-    const classExists = !isValidRoom ? await ClassLevel.findOne({ name: upperParam }) : null;
+    // Check standard class level first within institution
+    const classExists = !isValidRoom
+      ? await ClassLevel.findOne({ institution: req.institutionId, name: upperParam })
+      : null;
     if (classExists) {
       isValidRoom = true;
-      // Enforce class isolation for Students
       if (req.user.role === 'Student') {
         const studentProfile = req.user.studentProfile
-          ? await Student.findById(req.user.studentProfile).select('class_level').lean()
+          ? await Student.findOne({ _id: req.user.studentProfile, institution: req.institutionId }).select('class_level').lean()
           : null;
         const ownClass = studentProfile?.class_level?.trim().toUpperCase();
         if (!ownClass || ownClass !== upperParam) {
           return res.status(403).json({ success: false, message: 'Not authorized to access this class chat' });
         }
       }
-      roomQuery = { class_level: { $in: [rawParam, upperParam] } };
-    } else {
-      // Check if it matches a Special Batch by ID or formatted room name
+      roomQuery = { institution: req.institutionId, class_level: { $in: [rawParam, upperParam] } };
+    } else if (!isValidRoom) {
       let cleanBatchId = rawParam;
       if (/^batch_/i.test(rawParam)) {
         cleanBatchId = rawParam.slice(6);
       }
       if (/^[0-9a-fA-F]{24}$/.test(cleanBatchId)) {
-        const batchExists = await SpecialBatch.findById(cleanBatchId).select('_id students').lean();
+        const batchExists = await SpecialBatch.findOne({ _id: cleanBatchId, institution: req.institutionId }).select('_id students').lean();
         if (batchExists) {
           isValidRoom = true;
           if (req.user.role === 'Student') {
@@ -419,7 +425,7 @@ app.get('/api/chats/:class_level', protect, async (req, res, next) => {
             }
           }
           const normalizedBatchRoom = `BATCH_${cleanBatchId}`;
-          roomQuery = { class_level: { $in: [normalizedBatchRoom, rawParam, cleanBatchId] } };
+          roomQuery = { institution: req.institutionId, class_level: { $in: [normalizedBatchRoom, rawParam, cleanBatchId] } };
         }
       }
     }

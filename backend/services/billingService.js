@@ -11,18 +11,35 @@ export const VALID_STUDENT_BILLING_MODES = ['inherit', 'prepaid', 'postpaid'];
 
 const BILLING_MODE_SETTING_KEY = 'fee_billing_mode';
 
+const parseInstAndModel = (instOrModel, maybeModel) => {
+  if (
+    instOrModel &&
+    typeof instOrModel === 'object' &&
+    (typeof instOrModel.findOne === 'function' || typeof instOrModel.findOneAndUpdate === 'function')
+  ) {
+    return { institutionId: null, model: instOrModel };
+  }
+  return { institutionId: instOrModel || null, model: maybeModel || SystemSetting };
+};
+
 /**
  * Fetch the campus-wide default billing mode ('prepaid' or 'postpaid').
+ * Supports both getCampusBillingMode(institutionId, model) and legacy getCampusBillingMode(mockModel).
  */
-export const getCampusBillingMode = async (model = SystemSetting) => {
-  const doc = await model.findOne({ key: BILLING_MODE_SETTING_KEY }).lean();
+export const getCampusBillingMode = async (institutionIdOrModel = null, maybeModel = SystemSetting) => {
+  const { institutionId, model } = parseInstAndModel(institutionIdOrModel, maybeModel);
+  const query = institutionId
+    ? { institution: institutionId, key: BILLING_MODE_SETTING_KEY }
+    : { key: BILLING_MODE_SETTING_KEY };
+  const doc = await model.findOne(query).lean();
   return doc?.value === 'postpaid' ? 'postpaid' : 'prepaid';
 };
 
 /**
  * Update the campus-wide default billing mode ('prepaid' or 'postpaid').
+ * Supports both setCampusBillingMode(mode, institutionId, model) and legacy setCampusBillingMode(mode, mockModel).
  */
-export const setCampusBillingMode = async (mode, model = SystemSetting) => {
+export const setCampusBillingMode = async (mode, institutionIdOrModel = null, maybeModel = SystemSetting) => {
   const normalized = typeof mode === 'string' ? mode.trim().toLowerCase() : '';
   if (!VALID_CAMPUS_BILLING_MODES.includes(normalized)) {
     const err = new Error("billing_mode must be 'prepaid' or 'postpaid'");
@@ -30,11 +47,15 @@ export const setCampusBillingMode = async (mode, model = SystemSetting) => {
     throw err;
   }
 
-  await model.findOneAndUpdate(
-    { key: BILLING_MODE_SETTING_KEY },
-    { $set: { key: BILLING_MODE_SETTING_KEY, value: normalized } },
-    { upsert: true, new: true }
-  );
+  const { institutionId, model } = parseInstAndModel(institutionIdOrModel, maybeModel);
+  const filter = institutionId
+    ? { institution: institutionId, key: BILLING_MODE_SETTING_KEY }
+    : { key: BILLING_MODE_SETTING_KEY };
+  const update = institutionId
+    ? { $set: { institution: institutionId, key: BILLING_MODE_SETTING_KEY, value: normalized } }
+    : { $set: { key: BILLING_MODE_SETTING_KEY, value: normalized } };
+
+  await model.findOneAndUpdate(filter, update, { upsert: true, new: true });
 
   return normalized;
 };

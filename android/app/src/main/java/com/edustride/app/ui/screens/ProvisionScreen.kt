@@ -82,7 +82,7 @@ fun ProvisionScreen(
     var isLoadingLists by remember { mutableStateOf(false) }
 
     // Provision form state
-    var role by remember { mutableStateOf(if (isRootBootstrap) "SuperAdmin" else "Student") }
+    var role by remember { mutableStateOf(if (isRootBootstrap) "PlatformAdmin" else "Student") }
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var showPwd by remember { mutableStateOf(false) }
@@ -322,7 +322,7 @@ fun ProvisionScreen(
                                         val res = appViewModel.register(
                                             email = email,
                                             password = password,
-                                            role = if (isRootBootstrap) "SuperAdmin" else role,
+                                            role = if (isRootBootstrap) "PlatformAdmin" else role,
                                             classLevel = selectedClass,
                                             rollNumber = rollNumber,
                                             studentId = selectedStudentId.ifBlank { null },
@@ -349,7 +349,7 @@ fun ProvisionScreen(
                                 } else {
                                     Icon(Icons.Default.PersonAdd, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(8.dp))
-                                    Text(if (isRootBootstrap) "Create Root SuperAdmin" else "Create Account")
+                                    Text(if (isRootBootstrap) "Create Platform Owner" else "Create Account")
                                 }
                             }
                         }

@@ -446,4 +446,47 @@ interface EduStrideApi {
     suspend fun updateBillingMode(
         @Body body: Map<String, @JvmSuppressWildcards Any?>
     ): BillingModeResponse
+
+    // ========================
+    // INSTITUTION & PLATFORM
+    // ========================
+    @GET("api/auth/institution/{code}")
+    suspend fun lookupInstitution(@Path("code") code: String): InstitutionLookupResponse
+
+    @GET("api/system/institution")
+    suspend fun getActiveInstitution(): InstitutionLookupResponse
+
+    @PUT("api/system/institution")
+    suspend fun updateActiveInstitution(
+        @Body body: Map<String, @JvmSuppressWildcards Any?>
+    ): InstitutionLookupResponse
+
+    @GET("api/platform/overview")
+    suspend fun getPlatformOverview(): ApiDataResponse<PlatformOverviewDto>
+
+    @GET("api/platform/institutions")
+    suspend fun getPlatformInstitutions(): ApiDataResponse<List<PlatformInstitutionDto>>
+
+    @POST("api/platform/institutions")
+    suspend fun createPlatformInstitution(
+        @Body body: Map<String, @JvmSuppressWildcards Any?>
+    ): ApiDataResponse<PlatformInstitutionDto>
+
+    @PUT("api/platform/institutions/{id}")
+    suspend fun updatePlatformInstitution(
+        @Path("id") id: String,
+        @Body body: Map<String, @JvmSuppressWildcards Any?>
+    ): ApiDataResponse<PlatformInstitutionDto>
+
+    @POST("api/platform/institutions/{id}/reset-admin-password")
+    suspend fun resetInstitutionAdminPassword(
+        @Path("id") id: String,
+        @Body body: Map<String, @JvmSuppressWildcards Any?>
+    ): ApiMessageResponse
+
+    @DELETE("api/platform/institutions/{id}")
+    suspend fun deletePlatformInstitution(
+        @Path("id") id: String,
+        @Query("confirm_code") confirmCode: String
+    ): ApiMessageResponse
 }

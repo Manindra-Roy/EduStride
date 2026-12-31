@@ -151,6 +151,9 @@ fun ProfileSettingsDialog(
                     Spacer(Modifier.height(6.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         StatusPill(user.role, c.accent, c.accentSoft, leadingDot = true)
+                        session.institution?.let { inst ->
+                            StatusPill("${inst.name} (${inst.code})", c.success, c.successBg)
+                        }
                         user.studentProfileObj()?.let { sp ->
                             StatusPill("Class ${sp.classLevel} • #${sp.rollNumber}", c.info, c.infoBg)
                         }

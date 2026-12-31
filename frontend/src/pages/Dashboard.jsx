@@ -101,7 +101,7 @@ const normalizeChapterName = (name) => {
 };
 
 const Dashboard = () => {
-  const { user } = useAuth();
+  const { user, isCampusAdmin } = useAuth();
   const { isLight } = useTheme();
   const [loading, setLoading] = useState(true);
   const [classes, setClasses] = useState([]);
@@ -233,7 +233,7 @@ const Dashboard = () => {
           // Fetch global stats for Admin/Teacher in parallel
           const [studentsRes, feeStatsRes, classesRes] = await Promise.all([
             axios.get('/api/students?limit=1000'),
-            user.role === 'SuperAdmin' ? axios.get('/api/fees/stats') : Promise.resolve(null),
+            isCampusAdmin ? axios.get('/api/fees/stats') : Promise.resolve(null),
             axios.get('/api/classes')
           ]);
 
@@ -1147,7 +1147,7 @@ const Dashboard = () => {
             <Users size={14} className="text-primary-400 group-hover:scale-110 transition-transform shrink-0" />
             <span className="truncate">Class Roster</span>
           </Link>
-          {user?.role === 'SuperAdmin' && (
+          {isCampusAdmin && (
             <Link to="/fees" className="px-3 py-2.5 sm:px-3.5 sm:py-2 rounded-xl bg-dark-900/90 hover:bg-emerald-600/20 hover:border-emerald-500/40 border border-dark-800 text-xs font-semibold text-white transition flex items-center justify-center sm:justify-start gap-2 group shadow-sm active:scale-95">
               <CreditCard size={14} className="text-emerald-400 group-hover:scale-110 transition-transform shrink-0" />
               <span className="truncate">Fee Ledgers</span>
@@ -1161,7 +1161,7 @@ const Dashboard = () => {
             <BookOpen size={14} className="text-cyan-400 group-hover:scale-110 transition-transform shrink-0" />
             <span className="truncate">Study Materials</span>
           </Link>
-          {user?.role === 'SuperAdmin' && (
+          {isCampusAdmin && (
             <Link to="/automations" className="col-span-2 sm:col-span-1 px-3 py-2.5 sm:px-3.5 sm:py-2 rounded-xl bg-dark-900/90 hover:bg-amber-600/20 hover:border-amber-500/40 border border-dark-800 text-xs font-semibold text-white transition flex items-center justify-center sm:justify-start gap-2 group shadow-sm active:scale-95">
               <TrendingUp size={14} className="text-amber-400 group-hover:scale-110 transition-transform shrink-0" />
               <span className="truncate">Automations</span>
@@ -1171,7 +1171,7 @@ const Dashboard = () => {
       </div>
 
       {/* Analytics Cards Grid */}
-      <div className={`grid grid-cols-1 md:grid-cols-2 ${user?.role === 'SuperAdmin' ? 'lg:grid-cols-4' : 'lg:grid-cols-2'} gap-6`}>
+      <div className={`grid grid-cols-1 md:grid-cols-2 ${isCampusAdmin ? 'lg:grid-cols-4' : 'lg:grid-cols-2'} gap-6`}>
         {/* Total Students */}
         <div className="glass-card-hover p-4 sm:p-6 rounded-2xl relative overflow-hidden group">
           <div className="flex justify-between items-center mb-4">
@@ -1188,7 +1188,7 @@ const Dashboard = () => {
         </div>
 
         {/* Total Collected Revenue (SuperAdmin only) */}
-        {user?.role === 'SuperAdmin' && (
+        {isCampusAdmin && (
           <div className="glass-card-hover p-4 sm:p-6 rounded-2xl relative overflow-hidden group">
             <div className="flex justify-between items-center mb-4">
               <span className="text-xs font-bold uppercase tracking-wider text-slate-400 font-outfit">Collected Revenue</span>
@@ -1205,7 +1205,7 @@ const Dashboard = () => {
         )}
 
         {/* Outstanding Balance (SuperAdmin only) */}
-        {user?.role === 'SuperAdmin' && (
+        {isCampusAdmin && (
           <div className="glass-card-hover p-4 sm:p-6 rounded-2xl relative overflow-hidden group">
             <div className="flex justify-between items-center mb-4">
               <span className="text-xs font-bold uppercase tracking-wider text-slate-400 font-outfit">Outstanding Balance</span>
@@ -1311,7 +1311,7 @@ const Dashboard = () => {
               </div>
             </div>
           </div>
-          {user?.role === 'SuperAdmin' && (
+          {isCampusAdmin && (
             <Link to="/automations" className="w-full mt-4 text-center py-2 rounded-xl bg-dark-900 hover:bg-dark-800 border border-dark-850 text-xs font-semibold text-slate-300 transition duration-150 block">
               Manage Cron Systems
             </Link>

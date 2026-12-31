@@ -80,6 +80,12 @@ const pendingCommandSchema = new mongoose.Schema({
 }, { _id: false });
 
 const biometricDeviceSchema = new mongoose.Schema({
+  institution: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Institution',
+    required: true,
+    index: true
+  },
   device_id: {
     type: String,
     required: true,

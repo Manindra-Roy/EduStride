@@ -67,9 +67,9 @@ const formatDuration = (mins) => {
 };
 
 const BiometricGatePanel = () => {
-  const { user } = useAuth();
-  const isStaff = user?.role === 'SuperAdmin' || user?.role === 'Teacher';
-  const isSuperAdmin = user?.role === 'SuperAdmin';
+  const { user, isCampusAdmin, isCampusStaff } = useAuth();
+  const isStaff = isCampusStaff;
+  const isSuperAdmin = isCampusAdmin;
 
   const [activeTab, setActiveTab] = useState('feed'); // 'feed' | 'enroll'
   const [devices, setDevices] = useState([]);

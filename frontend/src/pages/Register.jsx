@@ -10,7 +10,7 @@ import { useEscapeKey } from '../utils/useEscapeKey';
 import axios from 'axios';
 
 const Register = () => {
-  const { user, register } = useAuth();
+  const { user, register, isCampusAdmin, isCampusStaff, activeInstitutionId } = useAuth();
   const navigate = useNavigate();
 
   const [initialized, setInitialized] = useState(true);
@@ -226,8 +226,8 @@ const Register = () => {
           setInitialized(res.data.initialized);
           
           if (!res.data.initialized) {
-            setRole('SuperAdmin');
-          } else if (user?.role === 'SuperAdmin') {
+            setRole('PlatformAdmin');
+          } else if (isCampusAdmin) {
             setRole('Teacher');
           } else if (user?.role === 'Teacher') {
             setRole('Student');
@@ -240,7 +240,7 @@ const Register = () => {
       }
     };
     checkInitStatus();
-  }, [user?.id, user?.role]);
+  }, [user?.id, user?.role, isCampusAdmin, activeInstitutionId]);
 
   // Protect student role redirection
   useEffect(() => {
@@ -265,10 +265,10 @@ const Register = () => {
   };
 
   useEffect(() => {
-    if (user?.role === 'SuperAdmin') {
+    if (isCampusAdmin) {
       fetchTeachers();
     }
-  }, [user?.id, user?.role]);
+  }, [user?.id, isCampusAdmin, activeInstitutionId]);
 
   const handleDeleteTeacher = async (teacherId, teacherEmail) => {
     if (!window.confirm(`Are you sure you want to delete the teacher account for ${teacherEmail}? This action cannot be undone.`)) {
@@ -308,10 +308,10 @@ const Register = () => {
 
 
   useEffect(() => {
-    if (user?.role === 'SuperAdmin' || user?.role === 'Teacher') {
+    if (isCampusStaff) {
       fetchStudents();
     }
-  }, [user?.id, user?.role]);
+  }, [user?.id, isCampusStaff, activeInstitutionId]);
 
   useEffect(() => {
     if (!user || role !== 'Student' || !classLevel) {
@@ -411,7 +411,7 @@ const Register = () => {
           setPassword('');
           setRollNumber('');
           setSelectedStudentId('');
-          if (role === 'Teacher' && user.role === 'SuperAdmin') {
+          if (role === 'Teacher' && isCampusAdmin) {
             fetchTeachers();
           } else if (role === 'Student') {
             fetchStudents();
@@ -421,7 +421,7 @@ const Register = () => {
         // Initial setup signup
         const result = await register(email, password, role, classLevel, rollNumber);
         if (result.success) {
-          navigate('/');
+          navigate(role === 'PlatformAdmin' ? '/platform' : '/');
         } else {
           setError(result.message);
         }
@@ -542,7 +542,7 @@ const Register = () => {
         <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[600px] h-[600px] rounded-full bg-primary-600/10 blur-[150px] pointer-events-none" />
       )}
 
-      <div className={`w-full ${user && (user.role === 'SuperAdmin' || user.role === 'Teacher') ? 'max-w-5xl' : 'max-w-md'} z-10 mx-auto transition-all duration-300`}>
+      <div className={`w-full ${user && isCampusStaff ? 'max-w-5xl' : 'max-w-md'} z-10 mx-auto transition-all duration-300`}>
         {user ? (
           <div className="relative overflow-hidden rounded-2xl bg-gradient-to-r from-primary-900/40 via-dark-900/30 to-indigo-900/20 border border-dark-800/80 p-6 sm:p-8 shadow-xl mb-6">
             <div className="absolute top-0 right-0 p-8 opacity-10 pointer-events-none">
@@ -566,7 +566,7 @@ const Register = () => {
               <Logo size={56} className="bg-dark-900/30 rounded-xl" />
             </div>
             <h2 className="text-3xl font-extrabold text-white tracking-tight font-outfit">Initialize Intranet Portal</h2>
-            <p className="text-slate-400 mt-1 text-sm font-medium">Setup the root SuperAdmin system account</p>
+            <p className="text-slate-400 mt-1 text-sm font-medium">Setup the root Platform Owner account</p>
           </div>
         )}
 
@@ -574,7 +574,7 @@ const Register = () => {
           <div className="absolute inset-0 bg-gradient-to-b from-white/5 to-transparent pointer-events-none rounded-2xl" />
 
           {/* Tabs - Show to SuperAdmin and Teacher */}
-          {user && (user.role === 'SuperAdmin' || user.role === 'Teacher') && (
+          {user && isCampusStaff && (
             <div className="flex overflow-x-auto gap-1.5 w-full scrollbar-none shrink-0 border-b border-dark-800 mb-6 bg-dark-900/40 p-1 rounded-xl">
               <button
                 type="button"
@@ -589,7 +589,7 @@ const Register = () => {
                 <span>Provision</span>
               </button>
               
-              {user.role === 'SuperAdmin' && (
+              {isCampusAdmin && (
                 <button
                   type="button"
                   onClick={() => { setActiveTab('teachers'); setError(''); setSuccess(''); }}
@@ -617,7 +617,7 @@ const Register = () => {
                 <span>Students</span>
               </button>
 
-              {user.role === 'SuperAdmin' && (
+              {isCampusAdmin && (
                 <button
                   type="button"
                   onClick={() => { setActiveTab('classes'); setError(''); setSuccess(''); }}
@@ -647,7 +647,7 @@ const Register = () => {
             </div>
           )}
 
-          {user && user.role === 'SuperAdmin' && activeTab === 'classes' ? (
+          {user && isCampusAdmin && activeTab === 'classes' ? (
             <div className="space-y-6 animate-fadeIn">
               {/* Add Class Form */}
               <form onSubmit={handleAddClass} className="flex flex-col sm:flex-row gap-2 p-4 rounded-xl bg-dark-900 border border-dark-850">
@@ -768,7 +768,7 @@ const Register = () => {
                 </table>
               </div>
             </div>
-          ) : user && (user.role === 'SuperAdmin' || user.role === 'Teacher') && activeTab === 'students' ? (
+          ) : user && isCampusStaff && activeTab === 'students' ? (
             <div className="space-y-4 animate-fadeIn">
               {loadingStudents ? (
                 <div className="py-12 flex flex-col items-center justify-center">
@@ -985,7 +985,7 @@ const Register = () => {
                 </>
               )}
             </div>
-          ) : user && user.role === 'SuperAdmin' && activeTab === 'teachers' ? (
+          ) : user && isCampusAdmin && activeTab === 'teachers' ? (
             <div className="space-y-4 animate-fadeIn">
               {loadingTeachers ? (
                 <div className="py-12 flex flex-col items-center justify-center">
@@ -1118,9 +1118,9 @@ const Register = () => {
                           disabled
                           className="w-full pl-11 pr-4 py-3 rounded-xl bg-dark-900 border border-dark-800 text-slate-450 text-sm outline-none appearance-none cursor-not-allowed"
                         >
-                          <option value="SuperAdmin">SuperAdmin (System Owner)</option>
+                          <option value="PlatformAdmin">PlatformAdmin (Platform Owner)</option>
                         </select>
-                      ) : user.role === 'SuperAdmin' ? (
+                      ) : isCampusAdmin ? (
                         <select
                           value={role}
                           onChange={(e) => setRole(e.target.value)}
@@ -1309,7 +1309,7 @@ const Register = () => {
                         <span className="text-xs text-white font-bold font-mono">{classes.length}</span>
                       </div>
 
-                      {user?.role === 'SuperAdmin' && (
+                      {isCampusAdmin && (
                         <div className="flex items-center justify-between">
                           <span className="text-xs text-slate-400">Provisioned Teachers:</span>
                           <span className="text-xs text-white font-bold font-mono">{teachers.length}</span>

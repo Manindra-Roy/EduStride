@@ -1,6 +1,12 @@
 import mongoose from 'mongoose';
 
 const subjectSchema = new mongoose.Schema({
+  institution: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Institution',
+    required: true,
+    index: true
+  },
   name: {
     type: String,
     required: true,
@@ -21,8 +27,8 @@ const subjectSchema = new mongoose.Schema({
   timestamps: true
 });
 
-// Compound index to ensure uniqueness of subject names per class
-subjectSchema.index({ name: 1, class_level: 1 }, { unique: true });
-subjectSchema.index({ class_level: 1, name: 1 });
+// Compound index to ensure uniqueness of subject names per class within each institution
+subjectSchema.index({ institution: 1, name: 1, class_level: 1 }, { unique: true });
+subjectSchema.index({ institution: 1, class_level: 1, name: 1 });
 
 export default mongoose.model('Subject', subjectSchema);

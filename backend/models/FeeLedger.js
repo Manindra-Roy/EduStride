@@ -36,6 +36,12 @@ const monthlyFeeSchema = new mongoose.Schema({
 }, { _id: false });
 
 const feeLedgerSchema = new mongoose.Schema({
+  institution: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Institution',
+    required: true,
+    index: true
+  },
   student_id: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'Student',
@@ -79,9 +85,10 @@ const feeLedgerSchema = new mongoose.Schema({
   timestamps: true
 });
 
-feeLedgerSchema.index({ 'months.month_name': 1, 'months.status': 1 });
-feeLedgerSchema.index({ year: 1, 'months.month_name': 1, 'months.status': 1 });
-feeLedgerSchema.index({ 'months.receipt_id': 1 });
-feeLedgerSchema.index({ 'months.transactions.receipt_id': 1 });
+feeLedgerSchema.index({ institution: 1, student_id: 1 }, { unique: true });
+feeLedgerSchema.index({ institution: 1, 'months.month_name': 1, 'months.status': 1 });
+feeLedgerSchema.index({ institution: 1, year: 1, 'months.month_name': 1, 'months.status': 1 });
+feeLedgerSchema.index({ institution: 1, 'months.receipt_id': 1 });
+feeLedgerSchema.index({ institution: 1, 'months.transactions.receipt_id': 1 });
 
 export default mongoose.model('FeeLedger', feeLedgerSchema);

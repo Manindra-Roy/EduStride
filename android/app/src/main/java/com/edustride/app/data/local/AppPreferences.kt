@@ -19,6 +19,12 @@ class AppPreferences(context: Context) {
         private const val KEY_IN_APP_TOASTS = "in_app_toasts"
         private const val KEY_BG_PUSH_ENABLED = "bg_push_enabled"
         private const val KEY_GATE_ALERTS_ENABLED = "gate_alerts_enabled"
+        const val KEY_ACTIVE_INST_ID = "active_institution_id"
+        private const val KEY_ACTIVE_INST_CODE = "active_institution_code"
+        private const val KEY_ACTIVE_INST_NAME = "active_institution_name"
+        private const val KEY_ACTIVE_INST_TAGLINE = "active_institution_tagline"
+        private const val KEY_ACTIVE_INST_LOGO = "active_institution_logo"
+        private const val KEY_LAST_INST_CODE = "last_institution_code"
     }
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -116,6 +122,43 @@ class AppPreferences(context: Context) {
             .apply()
     }
 
+    fun getActiveInstitutionId(): String = prefs.getString(KEY_ACTIVE_INST_ID, "").orEmpty().trim()
+    fun getActiveInstitutionCode(): String = prefs.getString(KEY_ACTIVE_INST_CODE, "").orEmpty().trim()
+    fun getActiveInstitutionName(): String = prefs.getString(KEY_ACTIVE_INST_NAME, "").orEmpty().trim()
+    fun getActiveInstitutionTagline(): String = prefs.getString(KEY_ACTIVE_INST_TAGLINE, "").orEmpty().trim()
+    fun getActiveInstitutionLogo(): String? = prefs.getString(KEY_ACTIVE_INST_LOGO, null)?.takeIf { it.isNotBlank() }
+
+    fun setActiveInstitution(id: String, code: String, name: String, tagline: String, logoUrl: String?) {
+        prefs.edit()
+            .putString(KEY_ACTIVE_INST_ID, id.trim())
+            .putString(KEY_ACTIVE_INST_CODE, code.trim().uppercase())
+            .putString(KEY_ACTIVE_INST_NAME, name.trim())
+            .putString(KEY_ACTIVE_INST_TAGLINE, tagline.trim())
+            .apply {
+                if (logoUrl.isNullOrBlank()) remove(KEY_ACTIVE_INST_LOGO) else putString(KEY_ACTIVE_INST_LOGO, logoUrl)
+            }
+            .apply()
+    }
+
+    fun clearActiveInstitution() {
+        prefs.edit()
+            .remove(KEY_ACTIVE_INST_ID)
+            .remove(KEY_ACTIVE_INST_CODE)
+            .remove(KEY_ACTIVE_INST_NAME)
+            .remove(KEY_ACTIVE_INST_TAGLINE)
+            .remove(KEY_ACTIVE_INST_LOGO)
+            .apply()
+    }
+
+    fun getLastInstitutionCode(): String = prefs.getString(KEY_LAST_INST_CODE, "").orEmpty().trim().uppercase()
+
+    fun setLastInstitutionCode(code: String) {
+        val clean = code.trim().uppercase()
+        prefs.edit().apply {
+            if (clean.isEmpty()) remove(KEY_LAST_INST_CODE) else putString(KEY_LAST_INST_CODE, clean)
+        }.apply()
+    }
+
     fun clearBackgroundSession() {
         prefs.edit()
             .remove(KEY_USER_ID)
@@ -123,6 +166,11 @@ class AppPreferences(context: Context) {
             .remove(KEY_USER_NAME)
             .remove(KEY_USER_CLASS)
             .remove(KEY_CHAT_STEALTH)
+            .remove(KEY_ACTIVE_INST_ID)
+            .remove(KEY_ACTIVE_INST_CODE)
+            .remove(KEY_ACTIVE_INST_NAME)
+            .remove(KEY_ACTIVE_INST_TAGLINE)
+            .remove(KEY_ACTIVE_INST_LOGO)
             .apply()
     }
 

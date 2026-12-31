@@ -2,7 +2,7 @@ import mongoose from 'mongoose';
 import Student from '../models/Student.js';
 import Attendance from '../models/Attendance.js';
 import Timetable from '../models/Timetable.js';
-import { getIO } from '../config/socket.js';
+import { emitToInstitutionRoom } from '../config/socket.js';
 import { isSheetInCurrentSession } from './promotionService.js';
 import { createLogger } from '../utils/logger.js';
 
@@ -10,31 +10,36 @@ const syncLog = createLogger('SYNC');
 
 const DAYS_OF_WEEK_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
-// Short-TTL in-memory Timetable cache to avoid re-querying MongoDB on every biometric scan
-let cachedTimetableData = null;
-let cachedTimetableExpiresAt = 0;
+// Short-TTL per-institution Timetable cache to avoid re-querying MongoDB on every biometric scan
+const cachedTimetableMap = new Map(); // instKey -> { data, expiresAt }
 const TIMETABLE_CACHE_TTL_MS = 60000;
 
-export const invalidateTimetableCache = () => {
-  cachedTimetableData = null;
-  cachedTimetableExpiresAt = 0;
+export const invalidateTimetableCache = (institutionId = null) => {
+  if (institutionId) {
+    cachedTimetableMap.delete(String(institutionId));
+  } else {
+    cachedTimetableMap.clear();
+  }
 };
 
-const getCachedTimetableData = async () => {
+const getCachedTimetableData = async (institutionId = null) => {
+  const key = institutionId ? String(institutionId) : 'default';
   const now = Date.now();
-  if (cachedTimetableData !== null && now < cachedTimetableExpiresAt) {
-    return cachedTimetableData;
+  const cached = cachedTimetableMap.get(key);
+  if (cached && now < cached.expiresAt) {
+    return cached.data;
   }
-  const timetableDoc = await Timetable.findOne().select('data').lean();
-  cachedTimetableData = Array.isArray(timetableDoc?.data) ? timetableDoc.data : [];
-  cachedTimetableExpiresAt = now + TIMETABLE_CACHE_TTL_MS;
-  return cachedTimetableData;
+  const filter = institutionId ? { institution: institutionId } : {};
+  const timetableDoc = await Timetable.findOne(filter).select('data').lean();
+  const data = Array.isArray(timetableDoc?.data) ? timetableDoc.data : [];
+  cachedTimetableMap.set(key, { data, expiresAt: now + TIMETABLE_CACHE_TTL_MS });
+  return data;
 };
 
 // Generic keyed async mutex for serializing Attendance sheet mutations across manual & biometric paths
 const sheetLocks = new Map();
-export const makeSheetLockKey = (class_level, dateStr, session_name) =>
-  `${String(class_level || '').trim().toUpperCase()}::${String(dateStr || '').trim()}::${String(session_name || 'Session 1').trim().toLowerCase()}`;
+export const makeSheetLockKey = (class_level, dateStr, session_name, institutionId = null) =>
+  `${institutionId ? String(institutionId) : 'default'}::${String(class_level || '').trim().toUpperCase()}::${String(dateStr || '').trim()}::${String(session_name || 'Session 1').trim().toLowerCase()}`;
 
 export const withSheetLock = async (key, fn) => {
   const prev = sheetLocks.get(key) || Promise.resolve();
@@ -58,6 +63,7 @@ export const withSheetLock = async (key, fn) => {
  * Dashboard (Admin/Teacher/Student), and Gate Scanner update live without refresh.
  */
 export const emitAttendanceUpdated = ({
+  institutionId = null,
   class_level,
   date,
   session_name,
@@ -67,8 +73,7 @@ export const emitAttendanceUpdated = ({
   source = 'manual'
 }) => {
   try {
-    const io = getIO();
-    if (!io || !class_level) return;
+    if (!institutionId || !class_level) return;
     const cleanClass = String(class_level).trim();
     const upperClass = cleanClass.toUpperCase();
     const payload = {
@@ -80,15 +85,15 @@ export const emitAttendanceUpdated = ({
       source,
       timestamp: new Date()
     };
-    let emitter = io.to(cleanClass).to(upperClass).to('GATE_MONITOR');
+    const rooms = [cleanClass, upperClass, 'GATE_MONITOR'];
     if (Array.isArray(student_ids) && student_ids.length > 0) {
       for (const sid of student_ids) {
-        if (sid) emitter = emitter.to(`USER_${sid}`);
+        if (sid) rooms.push(`USER_${sid}`);
       }
     } else if (student_id) {
-      emitter = emitter.to(`USER_${student_id}`);
+      rooms.push(`USER_${student_id}`);
     }
-    emitter.emit('attendance_updated', payload);
+    emitToInstitutionRoom(institutionId, rooms, 'attendance_updated', payload);
   } catch (err) {
     syncLog.error('Socket attendance emit error', { err });
   }
@@ -203,8 +208,9 @@ export const computeStudentProgressMetrics = (student) => {
   };
 };
 
-const runRecalculateRollNumbers = async (class_level) => {
-  const students = await Student.find({ class_level })
+const runRecalculateRollNumbers = async (class_level, institutionId = null) => {
+  const filter = institutionId ? { institution: institutionId, class_level } : { class_level };
+  const students = await Student.find(filter)
     .select('_id roll_number status test_scores attendance_history joining_date name')
     .lean();
   if (students.length === 0) return;
@@ -301,12 +307,13 @@ const runRecalculateRollNumbers = async (class_level) => {
 };
 
 /**
- * Recalculate dynamic merit-based roll numbers for a class level (serialized per class).
+ * Recalculate dynamic merit-based roll numbers for a class level (serialized per institution + class).
  */
-export const recalculateRollNumbers = async (class_level) => {
+export const recalculateRollNumbers = async (class_level, institutionId = null) => {
   if (!class_level) return;
-  const key = String(class_level).trim().toUpperCase();
-  if (key === 'GRADUATED') return;
+  const cleanCls = String(class_level).trim().toUpperCase();
+  if (cleanCls === 'GRADUATED') return;
+  const key = `${institutionId ? String(institutionId) : 'default'}::${cleanCls}`;
 
   if (rollRecalcActive.has(key)) {
     rollRecalcDirty.add(key);
@@ -317,7 +324,7 @@ export const recalculateRollNumbers = async (class_level) => {
     try {
       do {
         rollRecalcDirty.delete(key);
-        await runRecalculateRollNumbers(key);
+        await runRecalculateRollNumbers(cleanCls, institutionId);
       } while (rollRecalcDirty.has(key));
     } catch (error) {
       syncLog.error('Error recalculating roll numbers', { class: key, err: error });
@@ -331,11 +338,11 @@ export const recalculateRollNumbers = async (class_level) => {
   return job;
 };
 
-// Per-(class_level, trackingMonth) serialization + coalescing for monthly attendance aggregation
+// Per-(institution, class_level, trackingMonth) serialization + coalescing for monthly attendance aggregation
 const monthlyRecalcActive = new Map();
 const monthlyRecalcDirty = new Set();
 
-const runRecalculateMonthlyAttendance = async (class_level, trackingMonth) => {
+const runRecalculateMonthlyAttendance = async (class_level, trackingMonth, institutionId = null) => {
   const startOfMonth = new Date(`${trackingMonth}-01T00:00:00.000Z`);
   const year = parseInt(trackingMonth.split('-')[0], 10);
   const month = parseInt(trackingMonth.split('-')[1], 10);
@@ -344,17 +351,23 @@ const runRecalculateMonthlyAttendance = async (class_level, trackingMonth) => {
   const nextMonthStr = nextMonthVal < 10 ? `0${nextMonthVal}` : `${nextMonthVal}`;
   const endOfMonth = new Date(`${nextMonthYear}-${nextMonthStr}-01T00:00:00.000Z`);
 
+  const studentFilter = institutionId
+    ? { institution: institutionId, class_level, status: 'Active' }
+    : { class_level, status: 'Active' };
+  const sheetFilter = {
+    ...(institutionId ? { institution: institutionId } : {}),
+    class_level,
+    date: {
+      $gte: startOfMonth,
+      $lt: endOfMonth
+    }
+  };
+
   const [studentsInClass, monthlySheets] = await Promise.all([
-    Student.find({ class_level, status: 'Active' })
+    Student.find(studentFilter)
       .select('_id attendance_history.month current_session_start')
       .lean(),
-    Attendance.find({
-      class_level,
-      date: {
-        $gte: startOfMonth,
-        $lt: endOfMonth
-      }
-    })
+    Attendance.find(sheetFilter)
       .select('date records.student records.status')
       .lean()
   ]);
@@ -432,16 +445,16 @@ const runRecalculateMonthlyAttendance = async (class_level, trackingMonth) => {
   if (bulkOps.length > 0) {
     await Student.bulkWrite(bulkOps, { ordered: false });
   }
-  await recalculateRollNumbers(class_level);
+  await recalculateRollNumbers(class_level, institutionId);
 };
 
 /**
  * Recalculate monthly attendance_history for all active students in a class for YYYY-MM
- * serialized per (class_level, trackingMonth).
+ * serialized per (institution, class_level, trackingMonth).
  */
-export const recalculateMonthlyAttendance = async (class_level, trackingMonth) => {
+export const recalculateMonthlyAttendance = async (class_level, trackingMonth, institutionId = null) => {
   if (!class_level || !trackingMonth) return;
-  const key = `${String(class_level).trim().toUpperCase()}::${trackingMonth}`;
+  const key = `${institutionId ? String(institutionId) : 'default'}::${String(class_level).trim().toUpperCase()}::${trackingMonth}`;
 
   if (monthlyRecalcActive.has(key)) {
     monthlyRecalcDirty.add(key);
@@ -452,7 +465,7 @@ export const recalculateMonthlyAttendance = async (class_level, trackingMonth) =
     try {
       do {
         monthlyRecalcDirty.delete(key);
-        await runRecalculateMonthlyAttendance(class_level, trackingMonth);
+        await runRecalculateMonthlyAttendance(class_level, trackingMonth, institutionId);
       } while (monthlyRecalcDirty.has(key));
     } catch (error) {
       syncLog.error('Error recalculating monthly attendance', { key, err: error });
@@ -465,17 +478,17 @@ export const recalculateMonthlyAttendance = async (class_level, trackingMonth) =
   return job;
 };
 
-// Debounced per-(class_level, month) background recalculation so ESP32 gate scans respond in ~100ms
-// and burst arrivals coalesce into a single DB recalculation while notifying ALL scanned students.
-const biometricRecalcState = new Map(); // key -> { timer, studentIds: Set<string>, lastMeta }
+// Debounced per-(institution, class_level, month) background recalculation
+const biometricRecalcState = new Map();
 
 const runBiometricPostSync = async (current) => {
   if (!current || !current.lastMeta) return;
   const meta = current.lastMeta;
   const allStudentIds = Array.from(current.studentIds);
   try {
-    await recalculateMonthlyAttendance(meta.class_level, meta.trackingMonth);
+    await recalculateMonthlyAttendance(meta.class_level, meta.trackingMonth, meta.institutionId);
     emitAttendanceUpdated({
+      institutionId: meta.institutionId,
       class_level: meta.class_level,
       date: meta.dateStr,
       session_name: meta.session_name,
@@ -501,8 +514,8 @@ export const flushPendingBiometricSyncs = async () => {
   }
 };
 
-const scheduleBiometricPostSync = ({ class_level, trackingMonth, dateStr, session_name, student_id, student_name }) => {
-  const key = `${String(class_level).trim().toUpperCase()}::${trackingMonth}`;
+const scheduleBiometricPostSync = ({ institutionId, class_level, trackingMonth, dateStr, session_name, student_id, student_name }) => {
+  const key = `${institutionId ? String(institutionId) : 'default'}::${String(class_level).trim().toUpperCase()}::${trackingMonth}`;
   let entry = biometricRecalcState.get(key);
   if (!entry) {
     entry = { timer: null, studentIds: new Set(), lastMeta: null };
@@ -511,7 +524,7 @@ const scheduleBiometricPostSync = ({ class_level, trackingMonth, dateStr, sessio
   if (student_id) {
     entry.studentIds.add(String(student_id));
   }
-  entry.lastMeta = { class_level, trackingMonth, dateStr, session_name, student_id, student_name };
+  entry.lastMeta = { institutionId, class_level, trackingMonth, dateStr, session_name, student_id, student_name };
 
   if (entry.timer) {
     clearTimeout(entry.timer);
@@ -526,10 +539,8 @@ const scheduleBiometricPostSync = ({ class_level, trackingMonth, dateStr, sessio
 
 /**
  * Determine which session_name in today's Timetable matches a biometric scan.
- * Matches within ±45 minutes of a scheduled slot start, or falls back to the nearest slot
- * by time distance, or 'Session 1' if no slot exists.
  */
-export const resolveActiveSessionForClass = async (class_level, dateStr, istMinutesNow, sessionOverride = '') => {
+export const resolveActiveSessionForClass = async (class_level, dateStr, istMinutesNow, sessionOverride = '', institutionId = null) => {
   if (sessionOverride && sessionOverride.trim()) {
     return sessionOverride.trim();
   }
@@ -537,7 +548,7 @@ export const resolveActiveSessionForClass = async (class_level, dateStr, istMinu
   try {
     const normalizedDate = new Date(`${dateStr}T00:00:00.000Z`);
     const dayOfWeekName = DAYS_OF_WEEK_NAMES[normalizedDate.getUTCDay()];
-    const timetableData = await getCachedTimetableData();
+    const timetableData = await getCachedTimetableData(institutionId);
 
     if (timetableData.length > 0) {
       const dayData = timetableData.find(d => d.day && d.day.toLowerCase() === dayOfWeekName.toLowerCase());
@@ -592,19 +603,23 @@ export const resolveActiveSessionForClass = async (class_level, dateStr, istMinu
  * Automatically mark a scanned student as Present in the existing Attendance collection,
  * serialized per (class_level, dateStr, session_name) with E11000 retry protection.
  */
-export const markBiometricAttendancePresent = async (student, dateStr, time12Str, istMinutesNow, sessionOverride = '') => {
+export const markBiometricAttendancePresent = async (student, dateStr, time12Str, istMinutesNow, sessionOverride = '', institutionId = null) => {
+  const instId = institutionId || student.institution || null;
   const class_level = student.class_level;
   const normalizedDate = new Date(`${dateStr}T00:00:00.000Z`);
   const trackingMonth = dateStr.substring(0, 7);
-  const session_name = await resolveActiveSessionForClass(class_level, dateStr, istMinutesNow, sessionOverride);
-  const lockKey = makeSheetLockKey(class_level, dateStr, session_name);
+  const session_name = await resolveActiveSessionForClass(class_level, dateStr, istMinutesNow, sessionOverride, instId);
+  const lockKey = makeSheetLockKey(class_level, dateStr, session_name, instId);
 
   await withSheetLock(lockKey, async () => {
     const entryRemark = `Biometric Entry ${time12Str}`;
 
     const applyUpdateToSheet = async () => {
       for (let attempt = 0; attempt < 3; attempt++) {
-        const currentSheet = await Attendance.findOne({ class_level, date: normalizedDate, session_name });
+        const sheetQuery = instId
+          ? { institution: instId, class_level, date: normalizedDate, session_name }
+          : { class_level, date: normalizedDate, session_name };
+        const currentSheet = await Attendance.findOne(sheetQuery);
         if (!currentSheet) return false;
 
         const existingRec = currentSheet.records.find(r => r.student.toString() === student._id.toString());
@@ -634,7 +649,8 @@ export const markBiometricAttendancePresent = async (student, dateStr, time12Str
     const updatedExisting = await applyUpdateToSheet();
 
     if (!updatedExisting) {
-      const activeStudents = await Student.find({ class_level, status: 'Active' }).select('_id').lean();
+      const stuFilter = instId ? { institution: instId, class_level, status: 'Active' } : { class_level, status: 'Active' };
+      const activeStudents = await Student.find(stuFilter).select('_id').lean();
       const records = activeStudents.map(s => ({
         student: s._id,
         status: s._id.toString() === student._id.toString() ? 'Present' : 'Absent',
@@ -651,13 +667,13 @@ export const markBiometricAttendancePresent = async (student, dateStr, time12Str
 
       try {
         await Attendance.create({
+          institution: instId,
           class_level,
           date: normalizedDate,
           session_name,
           records
         });
       } catch (createErr) {
-        // Handle E11000 duplicate-key race (e.g. concurrent teacher manual sheet save)
         if (createErr?.code === 11000) {
           await applyUpdateToSheet();
         } else {
@@ -668,6 +684,7 @@ export const markBiometricAttendancePresent = async (student, dateStr, time12Str
   });
 
   scheduleBiometricPostSync({
+    institutionId: instId,
     class_level,
     trackingMonth,
     dateStr,
@@ -679,18 +696,17 @@ export const markBiometricAttendancePresent = async (student, dateStr, time12Str
   return { session_name, marked: true };
 };
 
-/**
- * Append biometric exit time into today's Attendance record remark (keeps status 'Present' intact),
- * serialized with manual and entry updates for the exact same sheet.
- */
-export const appendBiometricExitRemark = async (student, dateStr, time12Str, sessionName) => {
+export const appendBiometricExitRemark = async (student, dateStr, time12Str, sessionName, institutionId = null) => {
   try {
+    const instId = institutionId || student.institution || null;
     const normalizedDate = new Date(`${dateStr}T00:00:00.000Z`);
     let resolvedSession = (typeof sessionName === 'string' && sessionName.trim()) ? sessionName.trim() : '';
 
-    // Resolve concrete session_name BEFORE locking so lockKey matches manual & biometric entry locks!
     if (!resolvedSession) {
-      const latestSheet = await Attendance.findOne({ class_level: student.class_level, date: normalizedDate })
+      const sheetFilter = instId
+        ? { institution: instId, class_level: student.class_level, date: normalizedDate }
+        : { class_level: student.class_level, date: normalizedDate };
+      const latestSheet = await Attendance.findOne(sheetFilter)
         .sort({ updatedAt: -1 })
         .select('session_name')
         .lean();
@@ -698,15 +714,14 @@ export const appendBiometricExitRemark = async (student, dateStr, time12Str, ses
       resolvedSession = latestSheet.session_name;
     }
 
-    const lockKey = makeSheetLockKey(student.class_level, dateStr, resolvedSession);
+    const lockKey = makeSheetLockKey(student.class_level, dateStr, resolvedSession, instId);
 
     await withSheetLock(lockKey, async () => {
       for (let attempt = 0; attempt < 3; attempt++) {
-        const sheet = await Attendance.findOne({
-          class_level: student.class_level,
-          date: normalizedDate,
-          session_name: resolvedSession
-        });
+        const sheetQuery = instId
+          ? { institution: instId, class_level: student.class_level, date: normalizedDate, session_name: resolvedSession }
+          : { class_level: student.class_level, date: normalizedDate, session_name: resolvedSession };
+        const sheet = await Attendance.findOne(sheetQuery);
         if (!sheet) return;
 
         const existingRec = sheet.records.find(r => r.student.toString() === student._id.toString());
@@ -717,6 +732,7 @@ export const appendBiometricExitRemark = async (student, dateStr, time12Str, ses
         try {
           await sheet.save();
           emitAttendanceUpdated({
+            institutionId: instId,
             class_level: student.class_level,
             date: dateStr,
             session_name: sheet.session_name,

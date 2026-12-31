@@ -142,6 +142,12 @@ const scheduleSlotSchema = new mongoose.Schema({
 });
 
 const specialBatchSchema = new mongoose.Schema({
+  institution: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Institution',
+    required: true,
+    index: true
+  },
   name: {
     type: String,
     required: true,
@@ -185,7 +191,7 @@ const specialBatchSchema = new mongoose.Schema({
   }
 });
 
-specialBatchSchema.index({ students: 1, status: 1, created_at: -1 });
-specialBatchSchema.index({ instructor: 1, status: 1 });
+specialBatchSchema.index({ institution: 1, students: 1, status: 1, created_at: -1 });
+specialBatchSchema.index({ institution: 1, instructor: 1, status: 1 });
 
 export default mongoose.model('SpecialBatch', specialBatchSchema);

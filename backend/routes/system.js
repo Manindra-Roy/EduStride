@@ -1,16 +1,80 @@
 import express from 'express';
+import crypto from 'crypto';
 import fs from 'fs/promises';
+import fsSync from 'fs';
+import jwt from 'jsonwebtoken';
+import multer from 'multer';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { protect, authorize } from '../middleware/auth.js';
+import { protect, authorize, requireInstitution, serializeInstitution } from '../middleware/auth.js';
+import Institution from '../models/Institution.js';
 import SystemSetting from '../models/SystemSetting.js';
+import User from '../models/User.js';
 import { getStudentCallsEnabled, setStudentCallsEnabledCache } from '../config/socket.js';
 import { getCampusBillingMode, setCampusBillingMode } from '../services/billingService.js';
+import { uploadToCloud, deleteFromCloud } from '../services/cloudStorage.js';
+import { verifyFileMagicBytes } from '../utils/fileValidation.js';
 
 const router = express.Router();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+const logoUploadDir = path.join(__dirname, '../uploads/institution_logos');
+if (!fsSync.existsSync(logoUploadDir)) {
+  fsSync.mkdirSync(logoUploadDir, { recursive: true });
+}
+const ALLOWED_LOGO_MIMES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/gif', 'image/webp']);
+const ALLOWED_LOGO_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp']);
+const ALLOWED_THEMES = ['indigo', 'emerald', 'amber', 'rose', 'violet', 'cyan'];
+
+const logoUpload = multer({
+  storage: multer.diskStorage({
+    destination: (req, file, cb) => cb(null, logoUploadDir),
+    filename: (req, file, cb) => {
+      const ext = path.extname(file.originalname).toLowerCase();
+      cb(null, `inst-${crypto.randomUUID()}${ext}`);
+    }
+  }),
+  fileFilter: (req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    const mime = (file.mimetype || '').split(';')[0].trim().toLowerCase();
+    if (ALLOWED_LOGO_EXTS.has(ext) && ALLOWED_LOGO_MIMES.has(mime)) {
+      cb(null, true);
+    } else {
+      const err = new Error('Only image files (.png, .jpg, .jpeg, .gif, .webp) are allowed');
+      err.statusCode = 400;
+      cb(err, false);
+    }
+  },
+  limits: { fileSize: 5 * 1024 * 1024 }
+});
+
+const resolveOptionalInstitutionId = async (req) => {
+  const codeParam = typeof req.query?.code === 'string' ? req.query.code.trim().toUpperCase() : '';
+  if (codeParam) {
+    const inst = await Institution.findOne({ code: codeParam, status: 'Active' }).select('_id').lean();
+    if (inst) return inst._id;
+  }
+  const authHeader = req.headers.authorization || '';
+  if (authHeader.startsWith('Bearer ')) {
+    try {
+      const decoded = jwt.verify(authHeader.slice(7).trim(), process.env.JWT_SECRET);
+      const user = await User.findById(decoded.id).select('role institution tokenVersion').lean();
+      if (user && (decoded.tv ?? 0) === (user.tokenVersion || 0)) {
+        if (user.role === 'PlatformAdmin') {
+          const hdr = req.headers['x-institution-id'];
+          if (typeof hdr === 'string' && /^[0-9a-fA-F]{24}$/.test(hdr.trim())) return hdr.trim();
+          return null;
+        }
+        return user.institution || null;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+};
 
 const fileExists = async (p) => {
   try {
@@ -138,45 +202,144 @@ router.get('/download-apk', async (req, res, next) => {
   }
 });
 
-// @desc    Get default system theme color
-// @route   GET /api/system/theme
-// @access  Public
-router.get('/theme', async (req, res, next) => {
+// @desc    Get active institution profile
+// @route   GET /api/system/institution
+// @access  Private
+router.get('/institution', protect, requireInstitution, async (req, res, next) => {
   try {
-    const setting = await SystemSetting.findOne({ key: 'default_theme_color' });
-    const defaultColor = setting ? setting.value : 'indigo';
-    res.json({ success: true, theme_color: defaultColor });
+    const inst = await Institution.findById(req.institutionId);
+    if (!inst) {
+      res.status(404);
+      throw new Error('Institution not found');
+    }
+    res.json({ success: true, institution: serializeInstitution(inst) });
   } catch (error) {
     next(error);
   }
 });
 
-// @desc    Set default system theme color
+// @desc    Update active institution branding/contact profile
+// @route   PUT /api/system/institution
+// @access  Private (SuperAdmin only)
+router.put('/institution', protect, requireInstitution, authorize('SuperAdmin'), async (req, res, next) => {
+  try {
+    const inst = await Institution.findById(req.institutionId);
+    if (!inst) {
+      res.status(404);
+      throw new Error('Institution not found');
+    }
+    const { name, tagline, theme_color, contact_email, contact_phone, address } = req.body || {};
+    if (typeof name === 'string' && name.trim()) inst.name = name.trim();
+    if (typeof tagline === 'string') inst.tagline = tagline.trim() || 'Institutional Intranet Portal';
+    if (typeof contact_email === 'string') inst.contact_email = contact_email.trim().toLowerCase();
+    if (typeof contact_phone === 'string') inst.contact_phone = contact_phone.trim();
+    if (typeof address === 'string') inst.address = address.trim();
+    if (typeof theme_color === 'string' && ALLOWED_THEMES.includes(theme_color)) {
+      inst.theme_color = theme_color;
+      await SystemSetting.findOneAndUpdate(
+        { institution: inst._id, key: 'default_theme_color' },
+        { $set: { value: theme_color } },
+        { upsert: true }
+      );
+    }
+    await inst.save();
+    res.json({
+      success: true,
+      message: 'Institution profile updated successfully',
+      institution: serializeInstitution(inst)
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// @desc    Upload active institution logo
+// @route   POST /api/system/institution/logo
+// @access  Private (SuperAdmin only)
+router.post('/institution/logo', protect, requireInstitution, authorize('SuperAdmin'), logoUpload.single('logo'), async (req, res, next) => {
+  try {
+    if (!req.file) {
+      res.status(400);
+      throw new Error('Please upload an image file');
+    }
+    if (!verifyFileMagicBytes(req.file.path, req.file.originalname)) {
+      if (fsSync.existsSync(req.file.path)) fsSync.unlinkSync(req.file.path);
+      res.status(400);
+      throw new Error('Uploaded file content does not match a valid image signature');
+    }
+    const inst = await Institution.findById(req.institutionId);
+    if (!inst) {
+      if (fsSync.existsSync(req.file.path)) fsSync.unlinkSync(req.file.path);
+      res.status(404);
+      throw new Error('Institution not found');
+    }
+    const oldLogo = inst.logo_url;
+    const uploadedUrl = await uploadToCloud(req.file.path, 'institution_logos');
+    inst.logo_url = uploadedUrl;
+    await inst.save();
+    if (oldLogo) {
+      deleteFromCloud(oldLogo, { allowedLocalSubdir: 'institution_logos' }).catch(() => {});
+    }
+    res.json({
+      success: true,
+      logo_url: uploadedUrl,
+      institution: serializeInstitution(inst)
+    });
+  } catch (error) {
+    if (req.file?.path && fsSync.existsSync(req.file.path)) {
+      try { fsSync.unlinkSync(req.file.path); } catch { /* ignore */ }
+    }
+    next(error);
+  }
+});
+
+// @desc    Get default system theme color (scoped to caller's institution or ?code=XXX)
+// @route   GET /api/system/theme
+// @access  Public
+router.get('/theme', async (req, res, next) => {
+  try {
+    const instId = await resolveOptionalInstitutionId(req);
+    if (instId) {
+      const setting = await SystemSetting.findOne({ institution: instId, key: 'default_theme_color' }).lean();
+      if (setting?.value) {
+        return res.json({ success: true, theme_color: setting.value });
+      }
+      const inst = await Institution.findById(instId).select('theme_color').lean();
+      return res.json({ success: true, theme_color: inst?.theme_color || 'indigo' });
+    }
+    res.json({ success: true, theme_color: 'indigo' });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// @desc    Set default institution theme color
 // @route   PUT /api/system/theme
 // @access  Private (SuperAdmin or Teacher)
-router.put('/theme', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+router.put('/theme', protect, requireInstitution, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
     const { theme_color } = req.body || {};
     if (!theme_color) {
       res.status(400);
       throw new Error('Theme color is required');
     }
-
-    const allowedColors = ['indigo', 'emerald', 'amber', 'rose', 'violet', 'cyan'];
-    if (!allowedColors.includes(theme_color)) {
+    if (!ALLOWED_THEMES.includes(theme_color)) {
       res.status(400);
       throw new Error('Invalid theme color');
     }
 
-    const setting = await SystemSetting.findOneAndUpdate(
-      { key: 'default_theme_color' },
-      { $set: { value: theme_color } },
-      { upsert: true, new: true }
-    );
+    const [setting] = await Promise.all([
+      SystemSetting.findOneAndUpdate(
+        { institution: req.institutionId, key: 'default_theme_color' },
+        { $set: { value: theme_color } },
+        { upsert: true, new: true }
+      ),
+      Institution.updateOne({ _id: req.institutionId }, { $set: { theme_color } })
+    ]);
 
     res.json({
       success: true,
-      message: 'Default system theme color updated successfully',
+      message: 'Default institution theme color updated successfully',
       theme_color: setting.value
     });
   } catch (error) {
@@ -184,22 +347,23 @@ router.put('/theme', protect, authorize('SuperAdmin', 'Teacher'), async (req, re
   }
 });
 
-// @desc    Get voice call settings (whether students can initiate calls)
+// @desc    Get voice call settings (scoped to caller's institution)
 // @route   GET /api/system/call-settings
 // @access  Public
 router.get('/call-settings', async (req, res, next) => {
   try {
-    const enabled = await getStudentCallsEnabled();
+    const instId = await resolveOptionalInstitutionId(req);
+    const enabled = instId ? await getStudentCallsEnabled(instId) : true;
     res.json({ success: true, student_calls_enabled: enabled });
   } catch (error) {
     next(error);
   }
 });
 
-// @desc    Toggle student voice call initiation permission
+// @desc    Toggle student voice call initiation permission for caller's institution
 // @route   PUT /api/system/call-settings
 // @access  Private (SuperAdmin or Teacher)
-router.put('/call-settings', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+router.put('/call-settings', protect, requireInstitution, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
     const { student_calls_enabled } = req.body || {};
     if (typeof student_calls_enabled !== 'boolean') {
@@ -207,13 +371,16 @@ router.put('/call-settings', protect, authorize('SuperAdmin', 'Teacher'), async 
       throw new Error('student_calls_enabled boolean is required');
     }
 
-    const setting = await SystemSetting.findOneAndUpdate(
-      { key: 'student_calls_enabled' },
-      { $set: { value: student_calls_enabled } },
-      { upsert: true, new: true }
-    );
+    const [setting] = await Promise.all([
+      SystemSetting.findOneAndUpdate(
+        { institution: req.institutionId, key: 'student_calls_enabled' },
+        { $set: { value: student_calls_enabled } },
+        { upsert: true, new: true }
+      ),
+      Institution.updateOne({ _id: req.institutionId }, { $set: { 'settings.student_calls_enabled': student_calls_enabled } })
+    ]);
 
-    setStudentCallsEnabledCache(Boolean(setting.value));
+    setStudentCallsEnabledCache(req.institutionId, Boolean(setting.value));
 
     res.json({
       success: true,
@@ -225,24 +392,25 @@ router.put('/call-settings', protect, authorize('SuperAdmin', 'Teacher'), async 
   }
 });
 
-// @desc    Get campus-wide default tuition fee billing mode ('prepaid' or 'postpaid')
+// @desc    Get institution-wide default tuition fee billing mode ('prepaid' or 'postpaid')
 // @route   GET /api/system/billing-mode
 // @access  Private
-router.get('/billing-mode', protect, async (req, res, next) => {
+router.get('/billing-mode', protect, requireInstitution, async (req, res, next) => {
   try {
-    const billing_mode = await getCampusBillingMode();
+    const billing_mode = await getCampusBillingMode(req.institutionId);
     res.json({ success: true, billing_mode });
   } catch (error) {
     next(error);
   }
 });
 
-// @desc    Update campus-wide default tuition fee billing mode
+// @desc    Update institution-wide default tuition fee billing mode
 // @route   PUT /api/system/billing-mode
 // @access  Private (SuperAdmin only)
-router.put('/billing-mode', protect, authorize('SuperAdmin'), async (req, res, next) => {
+router.put('/billing-mode', protect, requireInstitution, authorize('SuperAdmin'), async (req, res, next) => {
   try {
-    const billing_mode = await setCampusBillingMode(req.body?.billing_mode);
+    const billing_mode = await setCampusBillingMode(req.body?.billing_mode, req.institutionId);
+    await Institution.updateOne({ _id: req.institutionId }, { $set: { 'settings.fee_billing_mode': billing_mode } });
     res.json({
       success: true,
       billing_mode,

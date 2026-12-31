@@ -1,7 +1,7 @@
 import BiometricDevice from '../models/BiometricDevice.js';
 import GateEntryLog from '../models/GateEntryLog.js';
 import FingerprintTemplate from '../models/FingerprintTemplate.js';
-import { getIO } from '../config/socket.js';
+import { getIO, scopeRoom, emitToInstitutionRoom } from '../config/socket.js';
 import { createLogger } from '../utils/logger.js';
 
 const syncLog = createLogger('SYNC');
@@ -154,11 +154,12 @@ const startDeviceWatcher = (backoffMs = 3000) => {
 
     deviceStream.on('change', async (change) => {
       try {
-        const io = getIO();
-        if (!roomHasListeners(io, 'GATE_MONITOR')) return;
-
         const doc = change.fullDocument;
-        if (!doc || !doc.device_id) return;
+        if (!doc || !doc.device_id || !doc.institution) return;
+
+        const io = getIO();
+        const instId = doc.institution;
+        if (!roomHasListeners(io, scopeRoom(instId, 'GATE_MONITOR'))) return;
 
         const updatedKeys = Object.keys(change.updateDescription?.updatedFields || {});
         const pendingCmdTouched =
@@ -171,7 +172,7 @@ const startDeviceWatcher = (backoffMs = 3000) => {
         const prevDeviceSig = lastDeviceSig.get(doc.device_id);
         if (prevDeviceSig !== deviceSig) {
           lastDeviceSig.set(doc.device_id, deviceSig);
-          io.to('GATE_MONITOR').emit('gate_device_updated', safeDevice);
+          emitToInstitutionRoom(instId, 'GATE_MONITOR', 'gate_device_updated', safeDevice);
         }
 
         if (pendingCmdTouched && doc.pending_command) {
@@ -179,8 +180,8 @@ const startDeviceWatcher = (backoffMs = 3000) => {
           const cmdSig = computeCmdSig(doc.device_id, cmd, safeDevice.queue_length);
           if (lastCmdSig.get(doc.device_id) !== cmdSig) {
             lastCmdSig.set(doc.device_id, cmdSig);
-            const enrolledCount = await FingerprintTemplate.countDocuments({ device_id: doc.device_id }).catch(() => null);
-            io.to('GATE_MONITOR').emit('gate_command_update', {
+            const enrolledCount = await FingerprintTemplate.countDocuments({ institution: instId, device_id: doc.device_id }).catch(() => null);
+            emitToInstitutionRoom(instId, 'GATE_MONITOR', 'gate_command_update', {
               device_id: doc.device_id,
               command_id: cmd.command_id || '',
               action: cmd.action || 'NONE',
@@ -237,11 +238,12 @@ const startGateLogWatcher = (backoffMs = 3000) => {
         if (!io) return;
 
         const doc = change.fullDocument;
-        if (!doc || !doc._id) return;
+        if (!doc || !doc._id || !doc.institution) return;
 
+        const instId = doc.institution;
         const studentId = doc.student ? String(doc.student) : '';
-        const hasStaff = roomHasListeners(io, 'GATE_MONITOR');
-        const hasStudent = studentId ? roomHasListeners(io, `USER_${studentId}`) : false;
+        const hasStaff = roomHasListeners(io, scopeRoom(instId, 'GATE_MONITOR'));
+        const hasStudent = studentId ? roomHasListeners(io, scopeRoom(instId, `USER_${studentId}`)) : false;
         if (!hasStaff && !hasStudent) return;
 
         const dedupeKey = computeLogKey(doc);
@@ -253,13 +255,10 @@ const startGateLogWatcher = (backoffMs = 3000) => {
           .lean();
         if (!populatedLog) return;
 
-        if (hasStaff && hasStudent) {
-          io.to('GATE_MONITOR').to(`USER_${studentId}`).emit('gate_scan_event', populatedLog);
-        } else if (hasStaff) {
-          io.to('GATE_MONITOR').emit('gate_scan_event', populatedLog);
-        } else if (hasStudent) {
-          io.to(`USER_${studentId}`).emit('gate_scan_event', populatedLog);
-        }
+        const targetRooms = [];
+        if (hasStaff) targetRooms.push('GATE_MONITOR');
+        if (hasStudent) targetRooms.push(`USER_${studentId}`);
+        emitToInstitutionRoom(instId, targetRooms, 'gate_scan_event', populatedLog);
       } catch (err) {
         syncLog.error('GateEntryLog change handler error', { err });
       }

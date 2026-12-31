@@ -1,7 +1,9 @@
 import React, { createContext, useState, useEffect, useContext, useRef, useCallback, useMemo } from 'react';
 import axios from 'axios';
 import { clearGetDedupCache } from '../utils/requestDedup';
+import { socket } from '../config/socket';
 
+const ACTIVE_INSTITUTION_KEY = 'edustride_active_institution_id';
 const AuthContext = createContext(null);
 
 export const AuthProvider = ({ children }) => {
@@ -12,17 +14,32 @@ export const AuthProvider = ({ children }) => {
     }
     return savedToken || null;
   });
+  const [activeInstitutionId, setActiveInstitutionId] = useState(() => {
+    const savedInstId = localStorage.getItem(ACTIVE_INSTITUTION_KEY);
+    if (savedInstId) {
+      axios.defaults.headers.common['X-Institution-Id'] = savedInstId;
+    }
+    return savedInstId || null;
+  });
   const [user, setUser] = useState(null);
+  const [institution, setInstitution] = useState(null);
   const [loading, setLoading] = useState(true);
   const skipNextLoadRef = useRef(false);
 
   const clearLocalSession = useCallback(() => {
     clearGetDedupCache();
     delete axios.defaults.headers.common['Authorization'];
+    delete axios.defaults.headers.common['X-Institution-Id'];
     localStorage.removeItem('token');
+    localStorage.removeItem(ACTIVE_INSTITUTION_KEY);
     localStorage.removeItem('edustride_chat_stealth');
+    if (socket.connected) {
+      socket.disconnect();
+    }
     setToken(null);
+    setActiveInstitutionId(null);
     setUser(null);
+    setInstitution(null);
   }, []);
 
   const logout = useCallback(({ revokeServer = true } = {}) => {
@@ -75,12 +92,46 @@ export const AuthProvider = ({ children }) => {
       try {
         const response = await axios.get('/api/auth/me');
         if (response.data.success) {
-          setUser(response.data.user);
+          const loadedUser = response.data.user;
+          const loadedInst = response.data.institution || null;
+          setUser(loadedUser);
+          setInstitution(loadedInst);
+
+          if (loadedUser?.role !== 'PlatformAdmin') {
+            localStorage.removeItem(ACTIVE_INSTITUTION_KEY);
+            delete axios.defaults.headers.common['X-Institution-Id'];
+            setActiveInstitutionId(null);
+          } else if (!loadedInst) {
+            localStorage.removeItem(ACTIVE_INSTITUTION_KEY);
+            delete axios.defaults.headers.common['X-Institution-Id'];
+            setActiveInstitutionId(null);
+          }
         } else {
           logout({ revokeServer: false });
         }
       } catch (err) {
         console.error('Failed to load user profile', err);
+        const status = err.response?.status;
+        // If PlatformAdmin's saved x-institution-id was deleted/invalid, clear just the institution selection and retry /me
+        if (
+          (status === 400 || status === 404) &&
+          localStorage.getItem(ACTIVE_INSTITUTION_KEY)
+        ) {
+          localStorage.removeItem(ACTIVE_INSTITUTION_KEY);
+          delete axios.defaults.headers.common['X-Institution-Id'];
+          setActiveInstitutionId(null);
+          try {
+            const retryRes = await axios.get('/api/auth/me');
+            if (retryRes.data?.success) {
+              setUser(retryRes.data.user);
+              setInstitution(retryRes.data.institution || null);
+              setLoading(false);
+              return;
+            }
+          } catch {
+            // fall through to logout
+          }
+        }
         // Clear half-authenticated local state so ProtectedRoute/Register never stay inconsistent
         logout({ revokeServer: false });
       } finally {
@@ -90,24 +141,53 @@ export const AuthProvider = ({ children }) => {
     loadUser();
   }, [token, logout]);
 
-  const login = useCallback(async (email, password) => {
+  const login = useCallback(async (email, password, institutionCode = '') => {
     try {
-      const response = await axios.post('/api/auth/login', { email, password });
+      const cleanCode = typeof institutionCode === 'string' ? institutionCode.trim().toUpperCase() : '';
+      const payload = { email, password };
+      if (cleanCode) {
+        payload.institution_code = cleanCode;
+      }
+      const response = await axios.post('/api/auth/login', payload);
       if (response.data.success) {
         const tokenVal = response.data.token;
+        const loggedUser = response.data.user;
+        const loggedInst = response.data.institution || null;
+
+        clearGetDedupCache();
         axios.defaults.headers.common['Authorization'] = `Bearer ${tokenVal}`;
         localStorage.setItem('token', tokenVal);
+
+        if (loggedUser?.role !== 'PlatformAdmin') {
+          localStorage.removeItem(ACTIVE_INSTITUTION_KEY);
+          delete axios.defaults.headers.common['X-Institution-Id'];
+          setActiveInstitutionId(null);
+        } else {
+          localStorage.removeItem(ACTIVE_INSTITUTION_KEY);
+          delete axios.defaults.headers.common['X-Institution-Id'];
+          setActiveInstitutionId(null);
+        }
+
         skipNextLoadRef.current = true;
-        setUser(response.data.user);
+        setUser(loggedUser);
+        setInstitution(loggedInst);
         setToken(tokenVal);
         setLoading(false);
-        return { success: true };
+        return { success: true, user: loggedUser, institution: loggedInst };
       }
       return {
         success: false,
         message: response.data?.message || 'Login failed. Please check credentials.'
       };
     } catch (err) {
+      if (err.response?.status === 409 && err.response?.data?.requires_institution_code) {
+        return {
+          success: false,
+          requiresInstitutionCode: true,
+          institutions: err.response.data.institutions || [],
+          message: err.response.data.message || 'Multiple institutions match this account. Please select your institution.'
+        };
+      }
       return {
         success: false,
         message: err.response?.data?.message || 'Login failed. Please check credentials.'
@@ -129,9 +209,10 @@ export const AuthProvider = ({ children }) => {
         localStorage.setItem('token', tokenVal);
         skipNextLoadRef.current = true;
         setUser(response.data.user);
+        setInstitution(response.data.institution || null);
         setToken(tokenVal);
         setLoading(false);
-        return { success: true };
+        return { success: true, user: response.data.user };
       }
       return {
         success: false,
@@ -143,6 +224,40 @@ export const AuthProvider = ({ children }) => {
         message: err.response?.data?.message || 'Registration failed.'
       };
     }
+  }, []);
+
+  const enterInstitution = useCallback((instObj) => {
+    const instId = instObj?.id || instObj?._id;
+    if (!instId) return;
+    const cleanId = String(instId);
+    clearGetDedupCache();
+    localStorage.setItem(ACTIVE_INSTITUTION_KEY, cleanId);
+    axios.defaults.headers.common['X-Institution-Id'] = cleanId;
+    setActiveInstitutionId(cleanId);
+    setInstitution(instObj);
+    if (socket.connected) {
+      socket.disconnect();
+    }
+    socket.connect();
+    window.dispatchEvent(new Event('systemThemeUpdated'));
+    window.dispatchEvent(new Event('classesUpdated'));
+  }, []);
+
+  const exitInstitution = useCallback(() => {
+    clearGetDedupCache();
+    localStorage.removeItem(ACTIVE_INSTITUTION_KEY);
+    delete axios.defaults.headers.common['X-Institution-Id'];
+    setActiveInstitutionId(null);
+    setInstitution(null);
+    if (socket.connected) {
+      socket.disconnect();
+    }
+    window.dispatchEvent(new Event('systemThemeUpdated'));
+  }, []);
+
+  const updateInstitution = useCallback((instObj) => {
+    if (!instObj) return;
+    setInstitution(prev => (prev ? { ...prev, ...instObj } : instObj));
   }, []);
 
   const updateUserProfilePic = useCallback((profile_pic) => {
@@ -158,6 +273,9 @@ export const AuthProvider = ({ children }) => {
       const response = await axios.get('/api/auth/me');
       if (response.data?.success && response.data.user) {
         setUser(response.data.user);
+        if (response.data.institution !== undefined) {
+          setInstitution(response.data.institution || null);
+        }
         return response.data.user;
       }
     } catch {
@@ -166,18 +284,49 @@ export const AuthProvider = ({ children }) => {
     return null;
   }, []);
 
+  const isPlatformAdmin = user?.role === 'PlatformAdmin';
+  const isCampusAdmin = user?.role === 'SuperAdmin' || (isPlatformAdmin && Boolean(activeInstitutionId));
+  const isCampusStaff = isCampusAdmin || user?.role === 'Teacher';
+
   const contextValue = useMemo(() => ({
     user,
     token,
     loading,
+    institution,
+    activeInstitutionId,
+    isPlatformAdmin,
+    isCampusAdmin,
+    isCampusStaff,
     login,
     register,
     logout,
     refreshToken,
     reloadUser,
+    enterInstitution,
+    exitInstitution,
+    updateInstitution,
     updateUserProfilePic,
     updateUserThemeColor
-  }), [user, token, loading, login, register, logout, refreshToken, reloadUser, updateUserProfilePic, updateUserThemeColor]);
+  }), [
+    user,
+    token,
+    loading,
+    institution,
+    activeInstitutionId,
+    isPlatformAdmin,
+    isCampusAdmin,
+    isCampusStaff,
+    login,
+    register,
+    logout,
+    refreshToken,
+    reloadUser,
+    enterInstitution,
+    exitInstitution,
+    updateInstitution,
+    updateUserProfilePic,
+    updateUserThemeColor
+  ]);
 
   return (
     <AuthContext.Provider value={contextValue}>

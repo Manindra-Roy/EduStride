@@ -53,7 +53,7 @@ const RemoteAudioPlayer = ({ stream }) => {
 };
 
 export const CallProvider = ({ children }) => {
-  const { user, loading: authLoading, logout, reloadUser } = useAuth();
+  const { user, loading: authLoading, logout, reloadUser, activeInstitutionId } = useAuth();
   const location = useLocation();
   const navigate = useNavigate();
 
@@ -439,7 +439,7 @@ export const CallProvider = ({ children }) => {
     // Wait until initial /api/auth/me resolves so page reload never wipes Android background sync session
     if (authLoading) return;
 
-    if (!userId) {
+    if (!userId || (userRole === 'PlatformAdmin' && !activeInstitutionId)) {
       handleEndCall(false);
       activeCallsMapRef.current.clear();
       roomLabelsRef.current.clear();
@@ -451,7 +451,9 @@ export const CallProvider = ({ children }) => {
       if (socket.connected) {
         socket.disconnect();
       }
-      nativeBridge.logoutUser();
+      if (!userId) {
+        nativeBridge.logoutUser();
+      }
       return;
     }
 
@@ -800,7 +802,7 @@ export const CallProvider = ({ children }) => {
         title: `Academic Announcement: ${data.subject}`,
         description: data.body,
         type: 'notice',
-        link: currentUser.role === 'SuperAdmin' ? '/automations' : '/'
+        link: (currentUser.role === 'SuperAdmin' || currentUser.role === 'PlatformAdmin') ? '/automations' : '/'
       });
       sendBrowserNotification(
         `EduStride Notice: ${data.subject}`,
@@ -897,6 +899,7 @@ export const CallProvider = ({ children }) => {
     authLoading,
     userId,
     userRole,
+    activeInstitutionId,
     studentProfileId,
     studentClassLevel,
     logout,

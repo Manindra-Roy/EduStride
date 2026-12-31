@@ -50,11 +50,15 @@ class ApiClient(
         }
 
         val token = SecureTokenStore.readToken(context)
+        val activeInstId = prefs.getActiveInstitutionId()
         val reqBuilder = original.newBuilder()
             .url(targetUrl)
             .header("Accept", "application/json")
         if (token.isNotEmpty() && original.header("Authorization").isNullOrBlank()) {
             reqBuilder.header("Authorization", "Bearer $token")
+        }
+        if (activeInstId.isNotEmpty() && original.header("X-Institution-Id").isNullOrBlank()) {
+            reqBuilder.header("X-Institution-Id", activeInstId)
         }
 
         val response = chain.proceed(reqBuilder.build())

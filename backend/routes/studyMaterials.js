@@ -6,12 +6,14 @@ import fs from 'fs';
 import { fileURLToPath } from 'url';
 import StudyMaterial from '../models/StudyMaterial.js';
 import Student from '../models/Student.js';
-import { protect, authorize } from '../middleware/auth.js';
+import { protect, authorize, requireInstitution } from '../middleware/auth.js';
 import { uploadToCloud, deleteFromCloud } from '../services/cloudStorage.js';
-import { getIO } from '../config/socket.js';
+import { emitToInstitutionRoom } from '../config/socket.js';
 import { verifyFileMagicBytes } from '../utils/fileValidation.js';
 
 const router = express.Router();
+
+router.use(protect, requireInstitution);
 
 const ALLOWED_MATERIAL_MIMES = new Set([
   'application/pdf',
@@ -66,15 +68,15 @@ const upload = multer({
 // @desc    Get study materials (with filters for student/class)
 // @route   GET /api/study-materials
 // @access  Private
-router.get('/', protect, async (req, res, next) => {
+router.get('/', async (req, res, next) => {
   try {
     const { class_level, subject } = req.query;
-    const query = {};
+    const query = { institution: req.institutionId };
 
     if (req.user.role === 'Student') {
       query.status = { $ne: 'Drafting' };
       if (req.user.studentProfile) {
-        const student = await Student.findById(req.user.studentProfile);
+        const student = await Student.findOne({ _id: req.user.studentProfile, institution: req.institutionId });
         if (student) {
           query.class_level = student.class_level;
         } else {
@@ -101,7 +103,7 @@ router.get('/', protect, async (req, res, next) => {
 // @desc    Upload new study material
 // @route   POST /api/study-materials/upload
 // @access  Private (Admin/Teacher)
-router.post('/upload', protect, authorize('SuperAdmin', 'Teacher'), upload.single('file'), async (req, res, next) => {
+router.post('/upload', authorize('SuperAdmin', 'Teacher'), upload.single('file'), async (req, res, next) => {
   let uploadedFileUrl = null;
   try {
     if (!req.file) {
@@ -134,6 +136,7 @@ router.post('/upload', protect, authorize('SuperAdmin', 'Teacher'), upload.singl
     uploadedFileUrl = await uploadToCloud(req.file.path, 'handouts');
 
     const material = await StudyMaterial.create({
+      institution: req.institutionId,
       class_level: cleanClass,
       subject: cleanSubject,
       chapter_name: cleanChapter,
@@ -142,18 +145,14 @@ router.post('/upload', protect, authorize('SuperAdmin', 'Teacher'), upload.singl
       file_name: req.file.originalname
     });
 
-    // Notify class students via Socket.IO if published/distributed
     if (material.status !== 'Drafting') {
-      const io = getIO();
-      if (io) {
-        io.to(cleanClass).emit('new_study_material', {
-          class_level: cleanClass,
-          subject: cleanSubject,
-          chapter_name: cleanChapter,
-          file_name: req.file.originalname,
-          material
-        });
-      }
+      emitToInstitutionRoom(req.institutionId, cleanClass, 'new_study_material', {
+        class_level: cleanClass,
+        subject: cleanSubject,
+        chapter_name: cleanChapter,
+        file_name: req.file.originalname,
+        material
+      });
     }
 
     res.status(201).json({
@@ -173,9 +172,9 @@ router.post('/upload', protect, authorize('SuperAdmin', 'Teacher'), upload.singl
 // @desc    Update study material (e.g., status/chapter) — whitelisted fields only
 // @route   PUT /api/study-materials/:id
 // @access  Private (Admin/Teacher)
-router.put('/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+router.put('/:id', authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
-    const material = await StudyMaterial.findById(req.params.id);
+    const material = await StudyMaterial.findOne({ _id: req.params.id, institution: req.institutionId });
     if (!material) {
       res.status(404);
       throw new Error('Study material not found');
@@ -198,25 +197,21 @@ router.put('/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, res,
       updateFields.status = status.trim();
     }
 
-    const updated = await StudyMaterial.findByIdAndUpdate(
-      req.params.id,
+    const updated = await StudyMaterial.findOneAndUpdate(
+      { _id: req.params.id, institution: req.institutionId },
       { $set: updateFields },
       { new: true, runValidators: true }
     );
 
-    // Notify class students if status is updated to something other than Drafting
     if (updateFields.status && updateFields.status !== 'Drafting' && oldStatus !== updateFields.status) {
-      const io = getIO();
-      if (io) {
-        io.to(updated.class_level).emit('new_study_material', {
-          class_level: updated.class_level,
-          subject: updated.subject,
-          chapter_name: updated.chapter_name,
-          file_name: updated.file_name,
-          material: updated,
-          isUpdate: true
-        });
-      }
+      emitToInstitutionRoom(req.institutionId, updated.class_level, 'new_study_material', {
+        class_level: updated.class_level,
+        subject: updated.subject,
+        chapter_name: updated.chapter_name,
+        file_name: updated.file_name,
+        material: updated,
+        isUpdate: true
+      });
     }
 
     res.json({ success: true, data: updated });
@@ -228,16 +223,16 @@ router.put('/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, res,
 // @desc    Delete study material
 // @route   DELETE /api/study-materials/:id
 // @access  Private (Admin/Teacher)
-router.delete('/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+router.delete('/:id', authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
-    const material = await StudyMaterial.findById(req.params.id);
+    const material = await StudyMaterial.findOne({ _id: req.params.id, institution: req.institutionId });
     if (!material) {
       res.status(404);
       throw new Error('Study material not found');
     }
 
     const fileUrl = material.file_url;
-    await StudyMaterial.findByIdAndDelete(req.params.id);
+    await StudyMaterial.findOneAndDelete({ _id: req.params.id, institution: req.institutionId });
     if (fileUrl) {
       await deleteFromCloud(fileUrl).catch(() => {});
     }

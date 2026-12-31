@@ -299,7 +299,7 @@ export default function ClassTimetable({
           )}
 
           {/* Modify Planner Button for Admin/Teacher */}
-          {onModifyClick && (userRole === 'SuperAdmin' || userRole === 'Teacher') && (
+          {onModifyClick && (userRole === 'SuperAdmin' || userRole === 'PlatformAdmin' || userRole === 'Teacher') && (
             <button
               type="button"
               onClick={onModifyClick}

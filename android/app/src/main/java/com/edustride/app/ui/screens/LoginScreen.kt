@@ -36,7 +36,10 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.edustride.app.BuildConfig
+import com.edustride.app.EduStrideApp
 import com.edustride.app.R
+import com.edustride.app.data.model.LoginInstitutionOption
+import com.edustride.app.data.model.LoginResult
 import com.edustride.app.ui.AppSessionState
 import com.edustride.app.ui.AppViewModel
 import com.edustride.app.ui.components.EduCard
@@ -57,12 +60,14 @@ fun LoginScreen(
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
 
+    var institutionCode by remember { mutableStateOf(EduStrideApp.instance.prefs.getLastInstitutionCode()) }
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var passwordVisible by remember { mutableStateOf(false) }
     var isSubmitting by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var showServerDialog by remember { mutableStateOf(false) }
+    var disambiguationOptions by remember { mutableStateOf<List<LoginInstitutionOption>?>(null) }
 
     val pulse = rememberInfiniteTransition(label = "logoGlow")
     val glowAlpha by pulse.animateFloat(
@@ -72,17 +77,28 @@ fun LoginScreen(
         label = "glowAlpha"
     )
 
-    fun submit() {
+    fun submit(codeOverride: String? = null) {
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         if (email.isBlank() || password.isBlank()) {
             errorMsg = "Please enter both email and password."
             return
         }
+        val targetCode = codeOverride ?: institutionCode
         scope.launch {
             isSubmitting = true
             errorMsg = null
-            val res = appViewModel.login(email, password)
-            res.onFailure { errorMsg = it.message ?: "Sign in failed" }
+            when (val res = appViewModel.login(email, password, targetCode.ifBlank { null })) {
+                is LoginResult.Success -> {
+                    disambiguationOptions = null
+                }
+                is LoginResult.RequiresInstitutionCode -> {
+                    errorMsg = res.message
+                    disambiguationOptions = res.institutions
+                }
+                is LoginResult.Failure -> {
+                    errorMsg = res.message
+                }
+            }
             isSubmitting = false
         }
     }
@@ -221,6 +237,23 @@ fun LoginScreen(
                 }
 
                 OutlinedTextField(
+                    value = institutionCode,
+                    onValueChange = { raw ->
+                        institutionCode = raw.uppercase().filter { it.isLetterOrDigit() || it == '_' || it == '-' }.take(24)
+                        errorMsg = null
+                    },
+                    label = { Text("Institution Code (Optional)") },
+                    placeholder = { Text("Leave blank if single campus") },
+                    leadingIcon = { Icon(Icons.Default.Apartment, contentDescription = null, tint = c.accent) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Spacer(Modifier.height(12.dp))
+
+                OutlinedTextField(
                     value = email,
                     onValueChange = { email = it; errorMsg = null },
                     label = { Text("Email Address") },
@@ -275,11 +308,11 @@ fun LoginScreen(
                     ) {
                         Icon(Icons.Default.AdminPanelSettings, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("Initialize Root SuperAdmin Account")
+                        Text("Initialize Platform Owner Account")
                     }
                 } else {
                     Text(
-                        "Forgot your password? Ask your Teacher or SuperAdmin to reset it from Provision Users.",
+                        "Forgot your password? Ask your campus Admin or Teacher to reset it from Provision Users.",
                         style = MaterialTheme.typography.bodySmall,
                         color = c.textMuted
                     )
@@ -293,6 +326,56 @@ fun LoginScreen(
                 color = c.textMuted
             )
         }
+    }
+
+    if (!disambiguationOptions.isNullOrEmpty()) {
+        AlertDialog(
+            onDismissRequest = { disambiguationOptions = null },
+            containerColor = c.surface,
+            shape = RoundedCornerShape(22.dp),
+            title = { Text("Select Your Institution", color = c.textPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Multiple campuses match this email and password. Choose which institution to open:",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = c.textSecondary
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    disambiguationOptions!!.forEach { opt ->
+                        Surface(
+                            onClick = {
+                                institutionCode = opt.code
+                                disambiguationOptions = null
+                                submit(opt.code)
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            color = c.surfaceElevated,
+                            border = BorderStroke(1.dp, c.accent.copy(alpha = 0.35f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Default.Apartment, contentDescription = null, tint = c.accent, modifier = Modifier.size(20.dp))
+                                Spacer(Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(opt.name, style = MaterialTheme.typography.titleSmall, color = c.textPrimary)
+                                    Text(opt.code, style = MaterialTheme.typography.labelSmall, color = c.accent)
+                                }
+                                Icon(Icons.Default.ChevronRight, contentDescription = null, tint = c.textMuted)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { disambiguationOptions = null }) {
+                    Text("Cancel", color = c.textMuted)
+                }
+            }
+        )
     }
 
     if (showServerDialog) {

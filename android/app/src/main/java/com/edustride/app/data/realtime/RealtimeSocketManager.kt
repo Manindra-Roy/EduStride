@@ -113,6 +113,7 @@ class RealtimeSocketManager(
     private var socket: Socket? = null
     private var currentToken: String = ""
     private var currentServerUrl: String = ""
+    private var currentInstitutionId: String = ""
     private var joinedRooms: Set<String> = emptySet()
     private var activeChatRoom: String? = null
     private var activeChatHidden: Boolean = false
@@ -128,17 +129,23 @@ class RealtimeSocketManager(
     fun connect(rooms: Collection<String>) {
         val token = SecureTokenStore.readToken(context)
         val serverUrl = prefs.getApiBaseUrl()
+        val instId = prefs.getActiveInstitutionId()
         if (token.isEmpty() || serverUrl.isEmpty()) return
 
         synchronized(lock) {
             joinedRooms = rooms.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
-            if (socket?.connected() == true && currentToken == token && currentServerUrl == serverUrl) {
+            if (socket?.connected() == true &&
+                currentToken == token &&
+                currentServerUrl == serverUrl &&
+                currentInstitutionId == instId
+            ) {
                 emitRoomJoins(socket!!, joinedRooms)
                 return
             }
             disconnectLocked()
             currentToken = token
             currentServerUrl = serverUrl
+            currentInstitutionId = instId
 
             try {
                 val opts = IO.Options().apply {
@@ -147,7 +154,10 @@ class RealtimeSocketManager(
                     reconnectionDelay = 2000L
                     reconnectionDelayMax = 15000L
                     timeout = 20000L
-                    auth = mapOf("token" to token)
+                    auth = buildMap {
+                        put("token", token)
+                        if (instId.isNotBlank()) put("institutionId", instId)
+                    }
                 }
                 val s = IO.socket(serverUrl, opts)
                 socket = s
@@ -179,6 +189,7 @@ class RealtimeSocketManager(
         socket = null
         currentToken = ""
         currentServerUrl = ""
+        currentInstitutionId = ""
         _isConnected.value = false
     }
 

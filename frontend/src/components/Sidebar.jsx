@@ -21,7 +21,10 @@ import {
   Palette,
   Calendar,
   Zap,
-  Fingerprint
+  Fingerprint,
+  Building2,
+  ShieldCheck,
+  Upload
 } from 'lucide-react';
 
 import Logo from './Logo';
@@ -29,7 +32,20 @@ import ThemeToggle from './ThemeToggle';
 import { applyThemeAccent, getSavedThemeAccent, themes } from '../config/theme';
 
 const Sidebar = ({ isOpen, setIsOpen }) => {
-  const { user, logout, refreshToken, updateUserProfilePic, updateUserThemeColor } = useAuth();
+  const {
+    user,
+    institution,
+    activeInstitutionId,
+    isPlatformAdmin,
+    isCampusAdmin,
+    isCampusStaff,
+    exitInstitution,
+    updateInstitution,
+    logout,
+    refreshToken,
+    updateUserProfilePic,
+    updateUserThemeColor
+  } = useAuth();
   const [showProfileModal, setShowProfileModal] = useState(false);
   const [rawImageSrc, setRawImageSrc] = useState('');
   const [loadedImage, setLoadedImage] = useState(null);
@@ -205,8 +221,78 @@ const Sidebar = ({ isOpen, setIsOpen }) => {
     }
   };
 
+  // Institution Branding Editor (SuperAdmin / PlatformAdmin in campus)
+  const [instForm, setInstForm] = useState({ name: '', tagline: '', contact_email: '', contact_phone: '', address: '' });
+  const [savingInst, setSavingInst] = useState(false);
+  const [uploadingInstLogo, setUploadingInstLogo] = useState(false);
+  const [instMsg, setInstMsg] = useState({ type: '', text: '' });
+
+  useEffect(() => {
+    if (showProfileModal && institution) {
+      setInstForm({
+        name: institution.name || '',
+        tagline: institution.tagline || 'Institutional Intranet Portal',
+        contact_email: institution.contact_email || '',
+        contact_phone: institution.contact_phone || '',
+        address: institution.address || ''
+      });
+      setInstMsg({ type: '', text: '' });
+    }
+  }, [showProfileModal, institution]);
+
+  const handleSaveInstitution = async (e) => {
+    e.preventDefault();
+    if (!isCampusAdmin) return;
+    setSavingInst(true);
+    setInstMsg({ type: '', text: '' });
+    try {
+      const res = await axios.put('/api/system/institution', {
+        name: instForm.name.trim(),
+        tagline: instForm.tagline.trim(),
+        contact_email: instForm.contact_email.trim(),
+        contact_phone: instForm.contact_phone.trim(),
+        address: instForm.address.trim()
+      });
+      if (res.data?.success && res.data.institution) {
+        updateInstitution(res.data.institution);
+        setInstMsg({ type: 'success', text: 'Institution branding updated.' });
+      }
+    } catch (err) {
+      setInstMsg({ type: 'error', text: err.response?.data?.message || 'Failed to update institution.' });
+    } finally {
+      setSavingInst(false);
+    }
+  };
+
+  const handleUploadInstitutionLogo = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file || !isCampusAdmin) return;
+    setUploadingInstLogo(true);
+    setInstMsg({ type: '', text: '' });
+    try {
+      const fd = new FormData();
+      fd.append('logo', file);
+      const res = await axios.post('/api/system/institution/logo', fd, {
+        headers: { 'Content-Type': 'multipart/form-data' }
+      });
+      if (res.data?.success && res.data.institution) {
+        updateInstitution(res.data.institution);
+        setInstMsg({ type: 'success', text: 'Institution logo updated.' });
+      }
+    } catch (err) {
+      setInstMsg({ type: 'error', text: err.response?.data?.message || 'Logo upload failed.' });
+    } finally {
+      setUploadingInstLogo(false);
+      e.target.value = '';
+    }
+  };
+
   useEffect(() => {
     const fetchClasses = async (force = false) => {
+      if (user?.role === 'PlatformAdmin' && !activeInstitutionId) {
+        setClassesList([]);
+        return;
+      }
       try {
         const res = await axios.get('/api/classes', force ? { skipDedup: true } : undefined);
         if (res.data.success) {
@@ -216,7 +302,7 @@ const Sidebar = ({ isOpen, setIsOpen }) => {
         console.error('Failed to load classes:', err);
       }
     };
-    fetchClasses(false);
+    fetchClasses(true);
 
     const handleClassesUpdate = () => {
       fetchClasses(true);
@@ -226,7 +312,7 @@ const Sidebar = ({ isOpen, setIsOpen }) => {
     return () => {
       window.removeEventListener('classesUpdated', handleClassesUpdate);
     };
-  }, []);
+  }, [activeInstitutionId, user?.role]);
 
   const handleLogout = () => {
     logout();
@@ -499,9 +585,14 @@ const Sidebar = ({ isOpen, setIsOpen }) => {
     return items;
   }, [classesList, user]);
 
+  const effectiveRole = isPlatformAdmin && activeInstitutionId ? 'SuperAdmin' : user?.role;
+  const instLogoUrl = institution?.logo_url ? resolveAssetUrl(institution.logo_url) : null;
+  const instName = institution?.name || 'EduStride';
+  const instTagline = institution?.tagline || 'ERP & LMS Suite';
+
   const filteredItems = useMemo(() => {
-    return navItems.filter(item => item.roles.includes(user?.role));
-  }, [navItems, user]);
+    return navItems.filter(item => item.roles.includes(effectiveRole));
+  }, [navItems, effectiveRole]);
 
   const toggleSidebar = () => setIsOpen(!isOpen);
 
@@ -517,12 +608,33 @@ const Sidebar = ({ isOpen, setIsOpen }) => {
         {/* Header */}
         <div className="flex flex-col flex-1 overflow-hidden min-h-0">
           <div className="h-20 flex items-center px-6 border-b border-dark-800/80 gap-3 shrink-0">
-            <Logo className="border border-primary-500/35 rounded-xl bg-dark-900/40 glow-indigo" size={40} />
-            <div>
-              <h1 className="text-lg font-bold tracking-tight text-white font-outfit">EduStride</h1>
-              <span className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold font-outfit">ERP & LMS Suite</span>
+            {instLogoUrl ? (
+              <img src={instLogoUrl} alt={instName} className="w-10 h-10 border border-primary-500/35 rounded-xl bg-dark-900/40 object-cover shrink-0 glow-indigo" />
+            ) : (
+              <Logo className="border border-primary-500/35 rounded-xl bg-dark-900/40 glow-indigo shrink-0" size={40} />
+            )}
+            <div className="min-w-0">
+              <h1 className="text-base font-bold tracking-tight text-white font-outfit truncate">{instName}</h1>
+              <span className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold font-outfit block truncate">{instTagline}</span>
             </div>
           </div>
+
+          {isPlatformAdmin && (
+            <div className="px-3.5 pt-3">
+              <button
+                type="button"
+                onClick={() => {
+                  setIsOpen(false);
+                  exitInstitution();
+                  navigate('/platform');
+                }}
+                className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-xl bg-primary-600/15 hover:bg-primary-600/25 border border-primary-500/30 text-primary-300 text-xs font-bold transition cursor-pointer"
+              >
+                <ShieldCheck size={14} />
+                <span>Platform Console</span>
+              </button>
+            </div>
+          )}
 
           {/* Navigation Links */}
           <nav className="p-3.5 space-y-1 overflow-y-auto flex-1 overscroll-contain">
@@ -778,7 +890,7 @@ const Sidebar = ({ isOpen, setIsOpen }) => {
               </div>
 
               {/* Admin/Teacher System Default Accent Option */}
-              {(user?.role === 'SuperAdmin' || user?.role === 'Teacher') && (
+              {isCampusStaff && (
                 <div className="pt-4 border-t border-dark-800/80 space-y-3">
                   <div className="flex items-center gap-2 text-slate-400">
                     <Palette size={14} className="text-amber-500" />
@@ -824,9 +936,89 @@ const Sidebar = ({ isOpen, setIsOpen }) => {
                 </div>
               )}
 
+              {/* Institution Branding & Profile (SuperAdmin / PlatformAdmin) */}
+              {isCampusAdmin && institution && (
+                <form onSubmit={handleSaveInstitution} className="pt-4 border-t border-dark-800/80 space-y-3 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-slate-400">
+                      <Building2 size={14} className="text-primary-400" />
+                      <h5 className="text-[10px] font-extrabold uppercase tracking-wider">Institution Branding</h5>
+                    </div>
+                    <span className="font-mono text-[10px] font-bold text-primary-400">{institution.code}</span>
+                  </div>
+                  {instMsg.text && (
+                    <div className={`p-2 rounded-lg text-[11px] font-semibold border ${
+                      instMsg.type === 'error'
+                        ? 'bg-rose-500/10 border-rose-500/20 text-rose-300'
+                        : 'bg-emerald-500/10 border-emerald-500/20 text-emerald-300'
+                    }`}>
+                      {instMsg.text}
+                    </div>
+                  )}
+                  <div className="flex items-center gap-3 p-2.5 rounded-xl bg-dark-900/40 border border-dark-850">
+                    {instLogoUrl ? (
+                      <img src={instLogoUrl} alt={instName} className="w-10 h-10 rounded-lg object-cover border border-white/10" />
+                    ) : (
+                      <Logo size={36} className="rounded-lg" />
+                    )}
+                    <div className="flex-1 min-w-0">
+                      <p className="text-[11px] font-semibold text-white truncate">{instName}</p>
+                      <p className="text-[10px] text-slate-500">PNG / JPG / WebP (max 5 MB)</p>
+                    </div>
+                    <label className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-dark-950 border border-dark-700 hover:border-primary-500/40 text-[10px] font-bold text-white cursor-pointer">
+                      <Upload size={11} />
+                      <span>{uploadingInstLogo ? '...' : 'Logo'}</span>
+                      <input type="file" accept="image/*" className="hidden" disabled={uploadingInstLogo} onChange={handleUploadInstitutionLogo} />
+                    </label>
+                  </div>
+                  <div className="grid grid-cols-1 gap-2">
+                    <input
+                      value={instForm.name}
+                      onChange={(e) => setInstForm({ ...instForm, name: e.target.value })}
+                      placeholder="Institution Name"
+                      required
+                      className="w-full px-3 py-2 rounded-lg bg-dark-900 border border-dark-850 text-white outline-none focus:border-primary-500"
+                    />
+                    <input
+                      value={instForm.tagline}
+                      onChange={(e) => setInstForm({ ...instForm, tagline: e.target.value })}
+                      placeholder="Portal Tagline"
+                      className="w-full px-3 py-2 rounded-lg bg-dark-900 border border-dark-850 text-white outline-none focus:border-primary-500"
+                    />
+                    <div className="grid grid-cols-2 gap-2">
+                      <input
+                        value={instForm.contact_email}
+                        onChange={(e) => setInstForm({ ...instForm, contact_email: e.target.value })}
+                        placeholder="Contact Email"
+                        className="w-full px-3 py-2 rounded-lg bg-dark-900 border border-dark-850 text-white outline-none focus:border-primary-500"
+                      />
+                      <input
+                        value={instForm.contact_phone}
+                        onChange={(e) => setInstForm({ ...instForm, contact_phone: e.target.value })}
+                        placeholder="Contact Phone"
+                        className="w-full px-3 py-2 rounded-lg bg-dark-900 border border-dark-850 text-white outline-none focus:border-primary-500"
+                      />
+                    </div>
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={savingInst}
+                    className="w-full py-2 rounded-xl bg-primary-600 hover:bg-primary-500 disabled:opacity-50 text-white font-bold text-[11px] transition cursor-pointer"
+                  >
+                    {savingInst ? 'Saving Branding...' : 'Save Institution Profile'}
+                  </button>
+                </form>
+              )}
+
               {/* Details List */}
               <div className="pt-4 border-t border-dark-800/80 space-y-3 text-xs">
                 <h5 className="text-xs font-semibold text-slate-400 uppercase tracking-wider mb-2">Account Meta Details</h5>
+                {institution && (
+                  <div className="flex justify-between p-2.5 rounded-lg bg-dark-900/40 border border-dark-850">
+                    <span className="text-slate-500">Institution</span>
+                    <span className="text-white font-medium text-right">{institution.name} <span className="font-mono text-primary-400 text-[10px]">({institution.code})</span></span>
+                  </div>
+                )}
                 <div className="flex justify-between p-2.5 rounded-lg bg-dark-900/40 border border-dark-850">
                   <span className="text-slate-500">Email Address</span>
                   <span className="text-white font-medium">{user?.email}</span>

@@ -8,9 +8,9 @@ import SpecialBatch from '../models/SpecialBatch.js';
 import Student from '../models/Student.js';
 import User from '../models/User.js';
 import ChatMessage from '../models/ChatMessage.js';
-import { protect, authorize } from '../middleware/auth.js';
+import { protect, authorize, requireInstitution } from '../middleware/auth.js';
 import { uploadToCloud, deleteFromCloud } from '../services/cloudStorage.js';
-import { getIO } from '../config/socket.js';
+import { getIO, emitToInstitutionRoom, scopeRoom } from '../config/socket.js';
 import { sendEmail, buildMailFrom } from '../services/mailService.js';
 import { getISTParts } from '../services/attendanceSync.js';
 import { escapeHtml } from '../utils/html.js';
@@ -20,6 +20,7 @@ import { createLogger } from '../utils/logger.js';
 const mailLog = createLogger('MAIL');
 
 const router = express.Router();
+router.use(protect, requireInstitution);
 
 const ALLOWED_BATCH_MIMES = new Set([
   'application/pdf',
@@ -68,10 +69,10 @@ const upload = multer({
   limits: { fileSize: 15 * 1024 * 1024 }
 });
 
-// Enforce batch ownership: SuperAdmin OR the batch's assigned instructor
+// Enforce batch ownership: SuperAdmin / PlatformAdmin OR the batch's assigned instructor
 const ensureBatchAccess = (req, batch) => {
   if (!req.user || !batch) return false;
-  if (req.user.role === 'SuperAdmin') return true;
+  if (req.user.role === 'SuperAdmin' || req.user.role === 'PlatformAdmin') return true;
   const instructorId = batch.instructor?._id?.toString() || batch.instructor?.toString() || '';
   return Boolean(instructorId && instructorId === req.user._id.toString());
 };
@@ -206,16 +207,16 @@ const computeBatchWithStats = (batch, { isStudent = false, selfStudentId = '' } 
 // @route   GET /api/special-batches
 // @desc    Get list of special batches (filtered by user role and membership)
 // @access  Private
-router.get('/', protect, async (req, res, next) => {
+router.get('/', async (req, res, next) => {
   try {
-    const filter = {};
+    const filter = { institution: req.institutionId };
     let selfStudentId = '';
 
     if (req.user.role === 'Student') {
       if (!req.user.studentProfile) {
         return res.json({ success: true, count: 0, data: [] });
       }
-      const studentProfile = await Student.findById(req.user.studentProfile).select('_id').lean();
+      const studentProfile = await Student.findOne({ _id: req.user.studentProfile, institution: req.institutionId }).select('_id').lean();
       if (!studentProfile) {
         return res.json({ success: true, count: 0, data: [] });
       }
@@ -262,9 +263,9 @@ router.get('/', protect, async (req, res, next) => {
 // @route   GET /api/special-batches/:id
 // @desc    Get single special batch details
 // @access  Private
-router.get('/:id', protect, async (req, res, next) => {
+router.get('/:id', async (req, res, next) => {
   try {
-    const batch = await SpecialBatch.findById(req.params.id)
+    const batch = await SpecialBatch.findOne({ _id: req.params.id, institution: req.institutionId })
       .populate('instructor', 'email role profile_pic')
       .populate('students', 'name roll_number class_level primary_contact')
       .populate('attendance_records.records.student', 'name roll_number class_level')
@@ -281,7 +282,7 @@ router.get('/:id', protect, async (req, res, next) => {
       if (!req.user.studentProfile) {
         return res.status(403).json({ success: false, message: 'You are not enrolled in this special batch' });
       }
-      const studentProfile = await Student.findById(req.user.studentProfile).select('_id').lean();
+      const studentProfile = await Student.findOne({ _id: req.user.studentProfile, institution: req.institutionId }).select('_id').lean();
       if (!studentProfile || !batch.students.some(s => s && s._id && s._id.toString() === studentProfile._id.toString())) {
         return res.status(403).json({ success: false, message: 'You are not enrolled in this special batch' });
       }
@@ -298,7 +299,7 @@ router.get('/:id', protect, async (req, res, next) => {
 // @route   POST /api/special-batches
 // @desc    Create a new special batch
 // @access  Private (SuperAdmin, Teacher)
-router.post('/', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+router.post('/', authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
     const { name, subject, description, students, schedule, status, batch_fee } = req.body || {};
 
@@ -306,23 +307,42 @@ router.post('/', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, n
       return res.status(400).json({ success: false, message: 'Batch name and subject are required' });
     }
 
+    const batchCount = await SpecialBatch.countDocuments({ institution: req.institutionId });
+    const maxBatches = req.institution?.limits?.max_batches ?? 20;
+    if (batchCount >= maxBatches) {
+      return res.status(403).json({
+        success: false,
+        message: `Special batch limit reached (${maxBatches}) for ${req.institution?.name || 'this institution'}.`
+      });
+    }
+
     const parsedFee = batch_fee !== undefined && batch_fee !== '' ? Number(batch_fee) : 0;
     if (!Number.isFinite(parsedFee) || parsedFee < 0) {
       return res.status(400).json({ success: false, message: 'batch_fee must be a non-negative finite number' });
     }
 
+    let validStudents = [];
+    if (Array.isArray(students) && students.length > 0) {
+      const candidateIds = students.map(s => String(s || '').trim()).filter(id => /^[0-9a-fA-F]{24}$/.test(id));
+      if (candidateIds.length > 0) {
+        const docs = await Student.find({ _id: { $in: candidateIds }, institution: req.institutionId }).select('_id').lean();
+        validStudents = docs.map(d => d._id);
+      }
+    }
+
     const newBatch = await SpecialBatch.create({
+      institution: req.institutionId,
       name,
       subject,
       description: description || '',
       instructor: req.user._id,
-      students: students || [],
+      students: validStudents,
       schedule: schedule || [],
       batch_fee: parsedFee,
       status: status || 'Active'
     });
 
-    const populatedBatch = await SpecialBatch.findById(newBatch._id)
+    const populatedBatch = await SpecialBatch.findOne({ _id: newBatch._id, institution: req.institutionId })
       .populate('instructor', 'email role profile_pic')
       .populate('students', 'name roll_number class_level');
 
@@ -339,11 +359,11 @@ router.post('/', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, n
 // @route   PUT /api/special-batches/:id
 // @desc    Update special batch details
 // @access  Private (SuperAdmin, owning Teacher)
-router.put('/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+router.put('/:id', authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
     const { name, subject, description, students, schedule, status, instructor, batch_fee } = req.body || {};
 
-    let batch = await SpecialBatch.findById(req.params.id);
+    let batch = await SpecialBatch.findOne({ _id: req.params.id, institution: req.institutionId });
     if (!batch) {
       return res.status(404).json({ success: false, message: 'Special batch not found' });
     }
@@ -357,7 +377,13 @@ router.put('/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, res,
     if (name) fieldsToUpdate.name = name;
     if (subject) fieldsToUpdate.subject = subject;
     if (description !== undefined) fieldsToUpdate.description = description;
-    if (students) fieldsToUpdate.students = students;
+    if (Array.isArray(students)) {
+      const candidateIds = students.map(s => String(s || '').trim()).filter(id => /^[0-9a-fA-F]{24}$/.test(id));
+      const docs = candidateIds.length > 0
+        ? await Student.find({ _id: { $in: candidateIds }, institution: req.institutionId }).select('_id').lean()
+        : [];
+      fieldsToUpdate.students = docs.map(d => d._id);
+    }
     if (schedule) fieldsToUpdate.schedule = schedule;
     if (status) fieldsToUpdate.status = status;
     if (batch_fee !== undefined) {
@@ -367,12 +393,16 @@ router.put('/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, res,
       }
       fieldsToUpdate.batch_fee = parsedFee;
     }
-    if (instructor && req.user.role === 'SuperAdmin') fieldsToUpdate.instructor = instructor;
+    if (instructor && (req.user.role === 'SuperAdmin' || req.user.role === 'PlatformAdmin')) {
+      const instTeacher = await User.findOne({ _id: instructor, institution: req.institutionId, role: { $in: ['SuperAdmin', 'Teacher'] } }).select('_id').lean();
+      if (instTeacher) fieldsToUpdate.instructor = instTeacher._id;
+    }
 
-    batch = await SpecialBatch.findByIdAndUpdate(req.params.id, { $set: fieldsToUpdate }, {
-      new: true,
-      runValidators: true
-    })
+    batch = await SpecialBatch.findOneAndUpdate(
+      { _id: req.params.id, institution: req.institutionId },
+      { $set: fieldsToUpdate },
+      { new: true, runValidators: true }
+    )
       .populate('instructor', 'email role profile_pic')
       .populate('students', 'name roll_number class_level');
 
@@ -380,11 +410,12 @@ router.put('/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, res,
       const nextStudentIds = new Set((batch.students || []).map(s => String(s._id || s)));
       const removedStudentIds = Array.from(previousStudentIds).filter(id => !nextStudentIds.has(id));
       if (removedStudentIds.length > 0) {
-        const removedUsers = await User.find({ studentProfile: { $in: removedStudentIds } }).select('_id').lean();
+        const removedUsers = await User.find({ institution: req.institutionId, studentProfile: { $in: removedStudentIds } }).select('_id').lean();
         const io = getIO();
         if (io) {
+          const scopedBatchRoom = scopeRoom(req.institutionId, `BATCH_${batch._id}`);
           for (const u of removedUsers) {
-            io.in(`AUTH_USER_${u._id}`).socketsLeave(`BATCH_${batch._id}`);
+            io.in(`AUTH_USER_${u._id}`).socketsLeave(scopedBatchRoom);
           }
         }
       }
@@ -403,9 +434,9 @@ router.put('/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, res,
 // @route   DELETE /api/special-batches/:id
 // @desc    Delete a special batch (and clean up uploaded assets & batch chat)
 // @access  Private (SuperAdmin, owning Teacher)
-router.delete('/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+router.delete('/:id', authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
-    const batch = await SpecialBatch.findById(req.params.id);
+    const batch = await SpecialBatch.findOne({ _id: req.params.id, institution: req.institutionId });
     if (!batch) {
       return res.status(404).json({ success: false, message: 'Special batch not found' });
     }
@@ -418,7 +449,7 @@ router.delete('/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, r
       .filter(lesson => isOwnedUploadAsset(lesson))
       .map(lesson => lesson.file_url);
 
-    const batchRoomFilter = { class_level: { $in: [`BATCH_${batch._id}`, String(batch._id)] } };
+    const batchRoomFilter = { institution: req.institutionId, class_level: { $in: [`BATCH_${batch._id}`, String(batch._id)] } };
     const chatMessagesWithAttachments = await ChatMessage.find({
       ...batchRoomFilter,
       message_text: /"isAttachment":true/
@@ -435,13 +466,12 @@ router.delete('/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, r
       }
     }
 
-    // Commit DB deletions FIRST so a DB failure never leaves dead asset URLs
-    await SpecialBatch.findByIdAndDelete(req.params.id);
+    await SpecialBatch.findOneAndDelete({ _id: req.params.id, institution: req.institutionId });
     await ChatMessage.deleteMany(batchRoomFilter);
 
     const io = getIO();
     if (io) {
-      io.socketsLeave(`BATCH_${batch._id}`);
+      io.socketsLeave(scopeRoom(req.institutionId, `BATCH_${batch._id}`));
     }
 
     for (const fileUrl of assetUrlsToDelete) {
@@ -457,14 +487,14 @@ router.delete('/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, r
 // @route   POST /api/special-batches/:id/students
 // @desc    Add students to special batch
 // @access  Private (SuperAdmin, owning Teacher)
-router.post('/:id/students', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+router.post('/:id/students', authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
     const { studentIds } = req.body || {};
     if (!studentIds || !Array.isArray(studentIds) || studentIds.length === 0) {
       return res.status(400).json({ success: false, message: 'Please provide array of student IDs' });
     }
 
-    const batch = await SpecialBatch.findById(req.params.id);
+    const batch = await SpecialBatch.findOne({ _id: req.params.id, institution: req.institutionId });
     if (!batch) {
       return res.status(404).json({ success: false, message: 'Special batch not found' });
     }
@@ -473,19 +503,22 @@ router.post('/:id/students', protect, authorize('SuperAdmin', 'Teacher'), async 
       return res.status(403).json({ success: false, message: 'Not authorized to modify this batch' });
     }
 
+    const cleanIds = studentIds
+      .map(rawId => (rawId === null || rawId === undefined ? '' : String(rawId).trim()))
+      .filter(id => /^[0-9a-fA-F]{24}$/.test(id));
+    const validDocs = cleanIds.length > 0
+      ? await Student.find({ _id: { $in: cleanIds }, institution: req.institutionId }).select('_id').lean()
+      : [];
+
     const currentStudentSet = new Set(batch.students.map(s => s.toString()));
-    for (const rawId of studentIds) {
-      if (rawId === null || rawId === undefined) continue;
-      const cleanId = String(rawId).trim();
-      if (/^[0-9a-fA-F]{24}$/.test(cleanId)) {
-        currentStudentSet.add(cleanId);
-      }
+    for (const d of validDocs) {
+      currentStudentSet.add(String(d._id));
     }
 
     batch.students = Array.from(currentStudentSet);
     await batch.save();
 
-    const updatedBatch = await SpecialBatch.findById(req.params.id)
+    const updatedBatch = await SpecialBatch.findOne({ _id: req.params.id, institution: req.institutionId })
       .populate('instructor', 'email role profile_pic')
       .populate('students', 'name roll_number class_level');
 
@@ -502,9 +535,9 @@ router.post('/:id/students', protect, authorize('SuperAdmin', 'Teacher'), async 
 // @route   DELETE /api/special-batches/:id/students/:studentId
 // @desc    Remove a student from special batch
 // @access  Private (SuperAdmin, owning Teacher)
-router.delete('/:id/students/:studentId', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+router.delete('/:id/students/:studentId', authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
-    const batch = await SpecialBatch.findById(req.params.id);
+    const batch = await SpecialBatch.findOne({ _id: req.params.id, institution: req.institutionId });
     if (!batch) {
       return res.status(404).json({ success: false, message: 'Special batch not found' });
     }
@@ -516,12 +549,12 @@ router.delete('/:id/students/:studentId', protect, authorize('SuperAdmin', 'Teac
     batch.students = batch.students.filter(s => s.toString() !== req.params.studentId);
     await batch.save();
 
-    const removedUser = await User.findOne({ studentProfile: req.params.studentId }).select('_id').lean();
+    const removedUser = await User.findOne({ institution: req.institutionId, studentProfile: req.params.studentId }).select('_id').lean();
     if (removedUser) {
-      getIO()?.in(`AUTH_USER_${removedUser._id}`).socketsLeave(`BATCH_${batch._id}`);
+      getIO()?.in(`AUTH_USER_${removedUser._id}`).socketsLeave(scopeRoom(req.institutionId, `BATCH_${batch._id}`));
     }
 
-    const updatedBatch = await SpecialBatch.findById(req.params.id)
+    const updatedBatch = await SpecialBatch.findOne({ _id: req.params.id, institution: req.institutionId })
       .populate('instructor', 'email role profile_pic')
       .populate('students', 'name roll_number class_level');
 
@@ -538,7 +571,7 @@ router.delete('/:id/students/:studentId', protect, authorize('SuperAdmin', 'Teac
 // @route   POST /api/special-batches/:id/extra-lessons
 // @desc    Add extra lesson / LMS study material (with optional file upload)
 // @access  Private (SuperAdmin, owning Teacher)
-router.post('/:id/extra-lessons', protect, authorize('SuperAdmin', 'Teacher'), upload.single('file'), async (req, res, next) => {
+router.post('/:id/extra-lessons', authorize('SuperAdmin', 'Teacher'), upload.single('file'), async (req, res, next) => {
   let uploadedFileUrl = null;
   try {
     const { title, subject, chapter_name, content, file_url: providedUrl, workflow_stage } = req.body || {};
@@ -547,7 +580,7 @@ router.post('/:id/extra-lessons', protect, authorize('SuperAdmin', 'Teacher'), u
       return res.status(400).json({ success: false, message: 'Lesson title is required' });
     }
 
-    const batch = await SpecialBatch.findById(req.params.id);
+    const batch = await SpecialBatch.findOne({ _id: req.params.id, institution: req.institutionId });
     if (!batch) {
       if (req.file && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
       return res.status(404).json({ success: false, message: 'Special batch not found' });
@@ -608,10 +641,8 @@ router.post('/:id/extra-lessons', protect, authorize('SuperAdmin', 'Teacher'), u
     await batch.save();
 
     const resolvedStage = workflow_stage || 'Notes Distributed';
-    // Broadcast enriched new study material event via Socket.IO (skip unpublished drafts)
-    const io = getIO();
-    if (io && resolvedStage !== 'Drafting') {
-      io.to(`BATCH_${batch._id}`).emit('new_study_material', {
+    if (resolvedStage !== 'Drafting') {
+      emitToInstitutionRoom(req.institutionId, `BATCH_${batch._id}`, 'new_study_material', {
         batchId: String(batch._id),
         batch_name: batch.name,
         class_level: `BATCH_${batch._id}`,
@@ -641,10 +672,10 @@ router.post('/:id/extra-lessons', protect, authorize('SuperAdmin', 'Teacher'), u
 // @route   PUT /api/special-batches/:id/extra-lessons/:lessonId
 // @desc    Update study material stage or details
 // @access  Private (SuperAdmin, owning Teacher)
-router.put('/:id/extra-lessons/:lessonId', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+router.put('/:id/extra-lessons/:lessonId', authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
     const { title, subject, chapter_name, content, workflow_stage } = req.body || {};
-    const batch = await SpecialBatch.findById(req.params.id);
+    const batch = await SpecialBatch.findOne({ _id: req.params.id, institution: req.institutionId });
     if (!batch) {
       return res.status(404).json({ success: false, message: 'Special batch not found' });
     }
@@ -679,9 +710,9 @@ router.put('/:id/extra-lessons/:lessonId', protect, authorize('SuperAdmin', 'Tea
 // @route   DELETE /api/special-batches/:id/extra-lessons/:lessonId
 // @desc    Delete study material
 // @access  Private (SuperAdmin, owning Teacher)
-router.delete('/:id/extra-lessons/:lessonId', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+router.delete('/:id/extra-lessons/:lessonId', authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
-    const batch = await SpecialBatch.findById(req.params.id);
+    const batch = await SpecialBatch.findOne({ _id: req.params.id, institution: req.institutionId });
     if (!batch) {
       return res.status(404).json({ success: false, message: 'Special batch not found' });
     }
@@ -717,14 +748,14 @@ router.delete('/:id/extra-lessons/:lessonId', protect, authorize('SuperAdmin', '
 // @route   POST /api/special-batches/:id/attendance
 // @desc    Record daily attendance sheet for special batch
 // @access  Private (SuperAdmin, owning Teacher)
-router.post('/:id/attendance', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+router.post('/:id/attendance', authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
     const { date, session_name, records } = req.body || {};
     if (!records || !Array.isArray(records)) {
       return res.status(400).json({ success: false, message: 'Attendance records array is required' });
     }
 
-    const batch = await SpecialBatch.findById(req.params.id);
+    const batch = await SpecialBatch.findOne({ _id: req.params.id, institution: req.institutionId });
     if (!batch) {
       return res.status(404).json({ success: false, message: 'Special batch not found' });
     }
@@ -783,7 +814,7 @@ router.post('/:id/attendance', protect, authorize('SuperAdmin', 'Teacher'), asyn
 
     await batch.save();
 
-    const updatedBatch = await SpecialBatch.findById(req.params.id)
+    const updatedBatch = await SpecialBatch.findOne({ _id: req.params.id, institution: req.institutionId })
       .populate('students', 'name roll_number class_level')
       .populate('attendance_records.records.student', 'name roll_number class_level');
 
@@ -834,7 +865,7 @@ router.post('/:id/test-scores', protect, authorize('SuperAdmin', 'Teacher'), asy
       });
     }
 
-    const batch = await SpecialBatch.findById(req.params.id);
+    const batch = await SpecialBatch.findOne({ _id: req.params.id, institution: req.institutionId });
     if (!batch) {
       return res.status(404).json({ success: false, message: 'Special batch not found' });
     }
@@ -863,7 +894,7 @@ router.post('/:id/test-scores', protect, authorize('SuperAdmin', 'Teacher'), asy
 
     await batch.save();
 
-    const updatedBatch = await SpecialBatch.findById(req.params.id)
+    const updatedBatch = await SpecialBatch.findOne({ _id: req.params.id, institution: req.institutionId })
       .populate('students', 'name roll_number class_level')
       .populate('test_scores.scores.student', 'name roll_number class_level');
 
@@ -880,9 +911,9 @@ router.post('/:id/test-scores', protect, authorize('SuperAdmin', 'Teacher'), asy
 // @route   DELETE /api/special-batches/:id/test-scores/:testId
 // @desc    Remove exam test record from special batch
 // @access  Private (SuperAdmin, owning Teacher)
-router.delete('/:id/test-scores/:testId', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+router.delete('/:id/test-scores/:testId', authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
-    const batch = await SpecialBatch.findById(req.params.id);
+    const batch = await SpecialBatch.findOne({ _id: req.params.id, institution: req.institutionId });
     if (!batch) {
       return res.status(404).json({ success: false, message: 'Special batch not found' });
     }
@@ -912,9 +943,9 @@ router.delete('/:id/test-scores/:testId', protect, authorize('SuperAdmin', 'Teac
 // @route   DELETE /api/special-batches/:id/schedule/:slotId
 // @desc    Remove timetable schedule slot from special batch
 // @access  Private (SuperAdmin, owning Teacher)
-router.delete('/:id/schedule/:slotId', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+router.delete('/:id/schedule/:slotId', authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
-    const batch = await SpecialBatch.findById(req.params.id);
+    const batch = await SpecialBatch.findOne({ _id: req.params.id, institution: req.institutionId });
     if (!batch) {
       return res.status(404).json({ success: false, message: 'Special batch not found' });
     }
@@ -944,9 +975,10 @@ router.delete('/:id/schedule/:slotId', protect, authorize('SuperAdmin', 'Teacher
 // @route   POST /api/special-batches/:id/trigger-report
 // @desc    Trigger email progress report for students in a special batch
 // @access  Private (SuperAdmin, owning Teacher)
-router.post('/:id/trigger-report', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+router.post('/:id/trigger-report', authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
-    const batch = await SpecialBatch.findById(req.params.id)
+    const instName = req.institution?.name || 'EduStride';
+    const batch = await SpecialBatch.findOne({ _id: req.params.id, institution: req.institutionId })
       .populate('students', 'name parent_name parent_email primary_contact class_level')
       .populate('attendance_records.records.student', 'name')
       .populate('test_scores.scores.student', 'name');
@@ -959,9 +991,9 @@ router.post('/:id/trigger-report', protect, authorize('SuperAdmin', 'Teacher'), 
       return res.status(403).json({ success: false, message: 'Not authorized to trigger reports for this batch' });
     }
 
-    // Batch-fetch linked User accounts in one query (eliminates N+1)
     const validStudents = (batch.students || []).filter(s => s && s._id);
     const linkedUsers = await User.find({
+      institution: req.institutionId,
       studentProfile: { $in: validStudents.map(s => s._id) }
     }).select('studentProfile email').lean();
     const userEmailByStudentId = new Map();
@@ -1051,7 +1083,7 @@ router.post('/:id/trigger-report', protect, authorize('SuperAdmin', 'Teacher'), 
 
       try {
         await sendEmail({
-          from: buildMailFrom('EduStride Special Batches'),
+          from: buildMailFrom(`${instName} Special Batches`),
           to: targetEmail,
           subject: `Academic Progress Update: ${student.name} - ${batch.name}`,
           html: reportHtml

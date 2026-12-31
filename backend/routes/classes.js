@@ -8,7 +8,7 @@ import StudyMaterial from '../models/StudyMaterial.js';
 import Timetable from '../models/Timetable.js';
 import ChatMessage from '../models/ChatMessage.js';
 import User from '../models/User.js';
-import { protect, authorize } from '../middleware/auth.js';
+import { protect, authorize, requireInstitution } from '../middleware/auth.js';
 import { invalidateTimetableCache } from '../services/attendanceSync.js';
 import { deleteFromCloud } from '../services/cloudStorage.js';
 import { disconnectUserSockets } from '../config/socket.js';
@@ -19,38 +19,41 @@ const seedLog = createLogger('SEED');
 const router = express.Router();
 
 const RESERVED_CLASS_NAMES = new Set(['GRADUATED', 'ALL', 'GATE_MONITOR']);
-const RESERVED_CLASS_PREFIXES = ['BATCH_', 'USER_', 'AUTH_USER_'];
+const RESERVED_CLASS_PREFIXES = ['BATCH_', 'USER_', 'AUTH_USER_', 'AUTH_INST_', 'INST_'];
 
 const isReservedClassName = (name) => {
   const upper = String(name || '').trim().toUpperCase();
   return RESERVED_CLASS_NAMES.has(upper) || RESERVED_CLASS_PREFIXES.some(p => upper.startsWith(p));
 };
 
-// Safe idempotent seeding if collection is empty (race-free via upsert)
-const seedDefaultClasses = async () => {
-  const count = await ClassLevel.countDocuments();
+// All class endpoints are scoped to the authenticated institution
+router.use(protect, requireInstitution);
+
+// Safe idempotent seeding if institution has no classes yet (race-free via upsert)
+const seedDefaultClasses = async (institutionId) => {
+  const count = await ClassLevel.countDocuments({ institution: institutionId });
   if (count === 0) {
     const defaults = ['VII', 'VIII', 'IX', 'X'].map((name, index) => ({
       updateOne: {
-        filter: { name },
-        update: { $setOnInsert: { name, order: index } },
+        filter: { institution: institutionId, name },
+        update: { $setOnInsert: { institution: institutionId, name, order: index } },
         upsert: true
       }
     }));
     await ClassLevel.bulkWrite(defaults, { ordered: false }).catch(err => {
       if (err?.code !== 11000) throw err;
     });
-    seedLog.info('Dynamic ClassLevels seeded', { classes: 'VII, VIII, IX, X' });
+    seedLog.info('Dynamic ClassLevels seeded', { inst: String(institutionId), classes: 'VII, VIII, IX, X' });
   }
 };
 
-// @desc    Get all class levels
+// @desc    Get all class levels for active institution
 // @route   GET /api/classes
-// @access  Public (so signup page can query them)
+// @access  Private
 router.get('/', async (req, res, next) => {
   try {
-    await seedDefaultClasses();
-    const classes = await ClassLevel.find();
+    await seedDefaultClasses(req.institutionId);
+    const classes = await ClassLevel.find({ institution: req.institutionId });
 
     // Sort class levels. If order is set, sort by order. Otherwise fallback to alphabetical/roman sorting.
     const sortedClasses = classes.sort((a, b) => {
@@ -90,7 +93,7 @@ router.get('/', async (req, res, next) => {
 // @desc    Create a new class level
 // @route   POST /api/classes
 // @access  Private (SuperAdmin only)
-router.post('/', protect, authorize('SuperAdmin'), async (req, res, next) => {
+router.post('/', authorize('SuperAdmin'), async (req, res, next) => {
   try {
     const { name } = req.body || {};
     if (typeof name !== 'string' || !name.trim()) {
@@ -103,16 +106,16 @@ router.post('/', protect, authorize('SuperAdmin'), async (req, res, next) => {
       res.status(400);
       throw new Error(`Class name '${cleanName}' is reserved by system routing`);
     }
-    const exists = await ClassLevel.findOne({ name: cleanName });
+    const exists = await ClassLevel.findOne({ institution: req.institutionId, name: cleanName });
     if (exists) {
       res.status(400);
       throw new Error('Class level already exists');
     }
 
-    const highest = await ClassLevel.findOne().sort({ order: -1 }).select('order').lean();
+    const highest = await ClassLevel.findOne({ institution: req.institutionId }).sort({ order: -1 }).select('order').lean();
     const nextOrder = highest && typeof highest.order === 'number' ? highest.order + 1 : 0;
 
-    const newClass = await ClassLevel.create({ name: cleanName, order: nextOrder });
+    const newClass = await ClassLevel.create({ institution: req.institutionId, name: cleanName, order: nextOrder });
     res.status(201).json({ success: true, data: newClass.name });
   } catch (error) {
     next(error);
@@ -122,7 +125,7 @@ router.post('/', protect, authorize('SuperAdmin'), async (req, res, next) => {
 // @desc    Update order of class levels
 // @route   PUT /api/classes/order
 // @access  Private (SuperAdmin only)
-router.put('/order', protect, authorize('SuperAdmin'), async (req, res, next) => {
+router.put('/order', authorize('SuperAdmin'), async (req, res, next) => {
   try {
     const { order } = req.body || {};
     if (!order || !Array.isArray(order) || !order.every(item => typeof item === 'string' && item.trim())) {
@@ -132,7 +135,7 @@ router.put('/order', protect, authorize('SuperAdmin'), async (req, res, next) =>
 
     const bulkOps = order.map((name, index) => ({
       updateOne: {
-        filter: { name: name.toUpperCase().trim() },
+        filter: { institution: req.institutionId, name: name.toUpperCase().trim() },
         update: { $set: { order: index } }
       }
     }));
@@ -150,7 +153,7 @@ router.put('/order', protect, authorize('SuperAdmin'), async (req, res, next) =>
 // @desc    Update a class level
 // @route   PUT /api/classes/:name
 // @access  Private (SuperAdmin only)
-router.put('/:name', protect, authorize('SuperAdmin'), async (req, res, next) => {
+router.put('/:name', authorize('SuperAdmin'), async (req, res, next) => {
   try {
     const oldName = req.params.name.toUpperCase().trim();
     const { newName } = req.body || {};
@@ -168,24 +171,21 @@ router.put('/:name', protect, authorize('SuperAdmin'), async (req, res, next) =>
       return res.json({ success: true, message: 'Class name is already the same.' });
     }
 
-    // Check if class exists
-    const classExists = await ClassLevel.findOne({ name: oldName });
+    const classExists = await ClassLevel.findOne({ institution: req.institutionId, name: oldName });
     if (!classExists) {
       res.status(404);
       throw new Error('Class level not found');
     }
 
-    // Check if new name already exists
-    const exists = await ClassLevel.findOne({ name: cleanNewName });
+    const exists = await ClassLevel.findOne({ institution: req.institutionId, name: cleanNewName });
     if (exists) {
       res.status(400);
       throw new Error('New class name already exists');
     }
 
-    // Pre-check target collisions in Attendance/Subject so rename never fails halfway with E11000
     const [targetAttendanceCount, targetSubjectCount] = await Promise.all([
-      Attendance.countDocuments({ class_level: cleanNewName }),
-      Subject.countDocuments({ class_level: cleanNewName })
+      Attendance.countDocuments({ institution: req.institutionId, class_level: cleanNewName }),
+      Subject.countDocuments({ institution: req.institutionId, class_level: cleanNewName })
     ]);
     if (targetAttendanceCount > 0 || targetSubjectCount > 0) {
       res.status(409);
@@ -197,12 +197,12 @@ router.put('/:name', protect, authorize('SuperAdmin'), async (req, res, next) =>
 
     const applyRenameCascade = async (session = null) => {
       const opts = session ? { session } : {};
-      await ClassLevel.updateOne({ _id: classExists._id }, { $set: { name: cleanNewName } }, opts);
-      await Student.updateMany({ class_level: oldName }, { $set: { class_level: cleanNewName } }, opts);
-      await Attendance.updateMany({ class_level: oldName }, { $set: { class_level: cleanNewName } }, opts);
-      await Subject.updateMany({ class_level: oldName }, { $set: { class_level: cleanNewName } }, opts);
-      await StudyMaterial.updateMany({ class_level: oldName }, { $set: { class_level: cleanNewName } }, opts);
-      await ChatMessage.updateMany({ class_level: oldClassChatRegex }, { $set: { class_level: cleanNewName } }, opts);
+      await ClassLevel.updateOne({ _id: classExists._id, institution: req.institutionId }, { $set: { name: cleanNewName } }, opts);
+      await Student.updateMany({ institution: req.institutionId, class_level: oldName }, { $set: { class_level: cleanNewName } }, opts);
+      await Attendance.updateMany({ institution: req.institutionId, class_level: oldName }, { $set: { class_level: cleanNewName } }, opts);
+      await Subject.updateMany({ institution: req.institutionId, class_level: oldName }, { $set: { class_level: cleanNewName } }, opts);
+      await StudyMaterial.updateMany({ institution: req.institutionId, class_level: oldName }, { $set: { class_level: cleanNewName } }, opts);
+      await ChatMessage.updateMany({ institution: req.institutionId, class_level: oldClassChatRegex }, { $set: { class_level: cleanNewName } }, opts);
     };
 
     let session = null;
@@ -221,8 +221,7 @@ router.put('/:name', protect, authorize('SuperAdmin'), async (req, res, next) =>
       if (session) await session.endSession().catch(() => {});
     }
 
-    // Cascade update to Timetable slots
-    const timetable = await Timetable.findOne();
+    const timetable = await Timetable.findOne({ institution: req.institutionId });
     if (timetable && Array.isArray(timetable.data)) {
       let updated = false;
       const updatedData = timetable.data.map(dayObj => {
@@ -241,14 +240,16 @@ router.put('/:name', protect, authorize('SuperAdmin'), async (req, res, next) =>
         timetable.data = updatedData;
         timetable.markModified('data');
         await timetable.save();
-        invalidateTimetableCache();
+        invalidateTimetableCache(req.institutionId);
       }
     }
 
-    // Refresh cached class_level in connected students' Socket.IO sessions
-    const renamedStudents = await Student.find({ class_level: cleanNewName }).select('_id').lean();
+    const renamedStudents = await Student.find({ institution: req.institutionId, class_level: cleanNewName }).select('_id').lean();
     if (renamedStudents.length > 0) {
-      const linkedUsers = await User.find({ studentProfile: { $in: renamedStudents.map(s => s._id) } }).select('_id').lean();
+      const linkedUsers = await User.find({
+        institution: req.institutionId,
+        studentProfile: { $in: renamedStudents.map(s => s._id) }
+      }).select('_id').lean();
       for (const u of linkedUsers) {
         disconnectUserSockets(String(u._id));
       }
@@ -263,37 +264,34 @@ router.put('/:name', protect, authorize('SuperAdmin'), async (req, res, next) =>
 // @desc    Delete a class level
 // @route   DELETE /api/classes/:name
 // @access  Private (SuperAdmin only)
-router.delete('/:name', protect, authorize('SuperAdmin'), async (req, res, next) => {
+router.delete('/:name', authorize('SuperAdmin'), async (req, res, next) => {
   try {
     const name = req.params.name.toUpperCase().trim();
 
-    // Check if class exists
-    const classExists = await ClassLevel.findOne({ name });
+    const classExists = await ClassLevel.findOne({ institution: req.institutionId, name });
     if (!classExists) {
       res.status(404);
       throw new Error('Class level not found');
     }
 
-    // Prevent deletion if students are assigned to this class
-    const studentCount = await Student.countDocuments({ class_level: name });
+    const studentCount = await Student.countDocuments({ institution: req.institutionId, class_level: name });
     if (studentCount > 0) {
       res.status(400);
       throw new Error(`Cannot delete Class ${name} because there are active student profiles bound to it.`);
     }
 
-    // Prevent deletion if study materials are still uploaded under this class
-    const materialsCount = await StudyMaterial.countDocuments({ class_level: name });
+    const materialsCount = await StudyMaterial.countDocuments({ institution: req.institutionId, class_level: name });
     if (materialsCount > 0) {
       res.status(400);
       throw new Error(`Cannot delete Class ${name} because there are study materials bound to it.`);
     }
 
-    await ClassLevel.deleteOne({ name });
+    await ClassLevel.deleteOne({ institution: req.institutionId, name });
 
-    // Clean up orphaned subjects, attendance sheets, chat history (+ uploaded attachments), and timetable slots
     const escapedName = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const chatRegex = new RegExp(`^${escapedName}$`, 'i');
     const chatAttachments = await ChatMessage.find({
+      institution: req.institutionId,
       class_level: chatRegex,
       message_text: /"isAttachment":true/
     }).select('message_text').lean();
@@ -311,16 +309,16 @@ router.delete('/:name', protect, authorize('SuperAdmin'), async (req, res, next)
     }
 
     await Promise.all([
-      Subject.deleteMany({ class_level: name }),
-      Attendance.deleteMany({ class_level: name }),
-      ChatMessage.deleteMany({ class_level: chatRegex })
+      Subject.deleteMany({ institution: req.institutionId, class_level: name }),
+      Attendance.deleteMany({ institution: req.institutionId, class_level: name }),
+      ChatMessage.deleteMany({ institution: req.institutionId, class_level: chatRegex })
     ]);
 
     for (const fileUrl of attachmentUrls) {
       await deleteFromCloud(fileUrl).catch(() => {});
     }
 
-    const timetable = await Timetable.findOne();
+    const timetable = await Timetable.findOne({ institution: req.institutionId });
     if (timetable && Array.isArray(timetable.data)) {
       let changed = false;
       const updatedData = timetable.data.map(dayObj => {
@@ -333,7 +331,7 @@ router.delete('/:name', protect, authorize('SuperAdmin'), async (req, res, next)
         timetable.data = updatedData;
         timetable.markModified('data');
         await timetable.save();
-        invalidateTimetableCache();
+        invalidateTimetableCache(req.institutionId);
       }
     }
 

@@ -148,7 +148,7 @@ const CallDurationBadge = ({ formatCallDuration }) => {
 };
 
 const ClassChat = ({ setAppSidebarOpen }) => {
-  const { user } = useAuth();
+  const { user, isCampusAdmin, isCampusStaff } = useAuth();
   const myDisplayName = getDisplayName(user);
   const myUserId = user?.id || user?._id || null;
   const {
@@ -641,7 +641,7 @@ const ClassChat = ({ setAppSidebarOpen }) => {
         class_level: currentRoom,
         sender_name: myDisplayName,
         sender_role: user?.role,
-        is_hidden: (user?.role === 'SuperAdmin' || user?.role === 'Teacher') && isStealthModeRef.current
+        is_hidden: isCampusStaff && isStealthModeRef.current
       });
     };
 
@@ -1230,7 +1230,7 @@ const ClassChat = ({ setAppSidebarOpen }) => {
               </div>
             )}
             <div className="overflow-hidden">
-              <h3 className="text-sm font-bold font-outfit truncate">{user?.role === 'SuperAdmin' ? 'System Admin' : user?.role}</h3>
+              <h3 className="text-sm font-bold font-outfit truncate">{isCampusAdmin ? 'System Admin' : user?.role}</h3>
               <span className="text-[10px] text-slate-400 font-medium leading-none block mt-0.5">My Chats</span>
             </div>
           </div>
@@ -1733,7 +1733,7 @@ const ClassChat = ({ setAppSidebarOpen }) => {
                   );
                   const time = new Date(msg.created_at || msg.timestamp || Date.now()).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
                   const parsed = parseMessage(msg.message_text);
-                  const canDelete = isMe || user.role === 'SuperAdmin' || user.role === 'Teacher';
+                  const canDelete = isMe || isCampusStaff;
 
                   return (
                     <div 
@@ -1784,13 +1784,13 @@ const ClassChat = ({ setAppSidebarOpen }) => {
                           <span className={`text-[10px] font-extrabold mb-1.5 flex items-center gap-1.5 leading-none ${getNameColor(msg.sender_name)}`}>
                             {msg.sender_name} 
                             <span className={`text-[7px] font-extrabold px-1.5 py-0.5 rounded uppercase font-mono tracking-wider ${
-                              msg.sender_role === 'SuperAdmin' || msg.sender_role === 'Admin'
+                              msg.sender_role === 'SuperAdmin' || msg.sender_role === 'PlatformAdmin' || msg.sender_role === 'Admin'
                                 ? 'bg-indigo-500/15 text-indigo-400 border border-indigo-550/20'
                                 : msg.sender_role === 'Teacher'
                                   ? 'bg-amber-500/15 text-amber-400 border border-amber-500/20'
                                   : 'bg-primary-500/15 text-primary-400 border border-primary-550/20'
                             }`}>
-                              {msg.sender_role === 'SuperAdmin' ? 'Admin' : msg.sender_role}
+                              {msg.sender_role === 'SuperAdmin' || msg.sender_role === 'PlatformAdmin' ? 'Admin' : msg.sender_role}
                             </span>
                           </span>
                         )}
@@ -2033,13 +2033,13 @@ const ClassChat = ({ setAppSidebarOpen }) => {
                       <div className="flex items-center gap-1.5 mb-0.5">
                         <span className="font-extrabold text-primary-400">Replying to {replyToMessage.sender_name}</span>
                         <span className={`text-[7px] font-extrabold px-1.5 py-0.5 rounded uppercase font-mono tracking-wider ${
-                          replyToMessage.sender_role === 'SuperAdmin' || replyToMessage.sender_role === 'Admin'
+                          replyToMessage.sender_role === 'SuperAdmin' || replyToMessage.sender_role === 'PlatformAdmin' || replyToMessage.sender_role === 'Admin'
                             ? 'bg-indigo-500/15 text-indigo-400 border border-indigo-550/20'
                             : replyToMessage.sender_role === 'Teacher'
                               ? 'bg-amber-500/15 text-amber-400 border border-amber-500/20'
                               : 'bg-primary-500/15 text-primary-400 border border-primary-550/20'
                         }`}>
-                          {replyToMessage.sender_role === 'SuperAdmin' ? 'Admin' : replyToMessage.sender_role}
+                          {replyToMessage.sender_role === 'SuperAdmin' || replyToMessage.sender_role === 'PlatformAdmin' ? 'Admin' : replyToMessage.sender_role}
                         </span>
                       </div>
                       <p className="text-slate-400 truncate italic">
@@ -2261,13 +2261,13 @@ const ClassChat = ({ setAppSidebarOpen }) => {
                   <div className="overflow-hidden flex-1">
                     <p className="text-[11px] font-bold text-white truncate leading-tight font-outfit">{member.sender_name}</p>
                     <span className={`text-[7px] font-extrabold px-1 py-0.5 rounded uppercase font-mono tracking-wider leading-none mt-0.5 inline-block ${
-                      member.sender_role === 'SuperAdmin' || member.sender_role === 'Admin'
+                      member.sender_role === 'SuperAdmin' || member.sender_role === 'PlatformAdmin' || member.sender_role === 'Admin'
                         ? 'bg-indigo-500/10 text-indigo-400'
                         : member.sender_role === 'Teacher'
                           ? 'bg-amber-500/10 text-amber-400'
                           : 'bg-primary-500/10 text-primary-400'
                     }`}>
-                      {member.sender_role === 'SuperAdmin' ? 'Admin' : member.sender_role}
+                      {member.sender_role === 'SuperAdmin' || member.sender_role === 'PlatformAdmin' ? 'Admin' : member.sender_role}
                     </span>
                   </div>
                 </div>

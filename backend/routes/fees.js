@@ -2,7 +2,7 @@ import express from 'express';
 import crypto from 'crypto';
 import FeeLedger from '../models/FeeLedger.js';
 import Student from '../models/Student.js';
-import { protect, authorize } from '../middleware/auth.js';
+import { protect, authorize, requireInstitution } from '../middleware/auth.js';
 import {
   getCampusBillingMode,
   resolveEffectiveBillingMode,
@@ -38,18 +38,18 @@ const verifyWebhookSignature = (rawBody, providedSig, secret) => {
   return crypto.timingSafeEqual(bufProvided, bufExpected);
 };
 
-router.get('/stats', protect, authorize('SuperAdmin'), async (req, res, next) => {
+router.get('/stats', protect, requireInstitution, authorize('SuperAdmin'), async (req, res, next) => {
   try {
     const ist = getISTParts();
     const [ledgers, activeStudents, campusBillingMode] = await Promise.all([
-      FeeLedger.find()
+      FeeLedger.find({ institution: req.institutionId })
         .select('student_id year months arrears_balance arrears_paid arrears_status')
         .populate('student_id', 'status is_free_tier monthly_fee fee_billing_mode joining_date current_session_start')
         .lean(),
-      Student.find({ status: 'Active' })
+      Student.find({ institution: req.institutionId, status: 'Active' })
         .select('is_free_tier monthly_fee fee_billing_mode')
         .lean(),
-      getCampusBillingMode()
+      getCampusBillingMode(req.institutionId)
     ]);
     let totalExpectedRevenue = activeStudents.reduce((sum, s) => sum + ((s.is_free_tier ? 0 : (s.monthly_fee || 0)) * 12), 0);
 
@@ -137,7 +137,7 @@ router.get('/stats', protect, authorize('SuperAdmin'), async (req, res, next) =>
 // @desc    Get ledger by student ID
 // @route   GET /api/fees/ledger/:student_id
 // @access  Private
-router.get('/ledger/:student_id', protect, async (req, res, next) => {
+router.get('/ledger/:student_id', protect, requireInstitution, async (req, res, next) => {
   try {
     if (req.user.role === 'Student' && req.user.studentProfile?.toString() !== req.params.student_id) {
       res.status(403);
@@ -145,8 +145,8 @@ router.get('/ledger/:student_id', protect, async (req, res, next) => {
     }
 
     const [ledger, campusBillingMode] = await Promise.all([
-      FeeLedger.findOne({ student_id: req.params.student_id }).populate('student_id'),
-      getCampusBillingMode()
+      FeeLedger.findOne({ institution: req.institutionId, student_id: req.params.student_id }).populate('student_id'),
+      getCampusBillingMode(req.institutionId)
     ]);
     if (!ledger) {
       res.status(404);
@@ -175,7 +175,7 @@ router.get('/ledger/:student_id', protect, async (req, res, next) => {
 // @desc    Manual payment override/update (atomic per-month update — zero cross-month overwrite race)
 // @route   PUT /api/fees/manual
 // @access  Private (SuperAdmin/Teacher)
-router.put('/manual', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+router.put('/manual', protect, requireInstitution, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
     const { student_id, month_name, status, amount_paid, transaction_method, receipt_id } = req.body || {};
 
@@ -190,7 +190,7 @@ router.put('/manual', protect, authorize('SuperAdmin', 'Teacher'), async (req, r
     }
 
     const existingLedger = await FeeLedger.findOne(
-      { student_id },
+      { institution: req.institutionId, student_id },
       { months: { $elemMatch: { month_name } } }
     ).lean();
     if (!existingLedger) {
@@ -237,7 +237,7 @@ router.put('/manual', protect, authorize('SuperAdmin', 'Teacher'), async (req, r
     }
 
     const populatedLedger = await FeeLedger.findOneAndUpdate(
-      { student_id, 'months.month_name': month_name },
+      { institution: req.institutionId, student_id, 'months.month_name': month_name },
       { $set: updateFields },
       { new: true }
     ).populate('student_id');
@@ -259,7 +259,7 @@ router.put('/manual', protect, authorize('SuperAdmin', 'Teacher'), async (req, r
 // @desc    Pay, adjust, or waive carried-forward prior-session arrears
 // @route   PUT /api/fees/arrears
 // @access  Private (SuperAdmin/Teacher)
-router.put('/arrears', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+router.put('/arrears', protect, requireInstitution, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
     const { student_id, action = 'pay', amount, transaction_method, receipt_id } = req.body || {};
 
@@ -275,7 +275,7 @@ router.put('/arrears', protect, authorize('SuperAdmin', 'Teacher'), async (req, 
 
     let updatedLedger = null;
     for (let attempt = 0; attempt < 3; attempt++) {
-      const ledger = await FeeLedger.findOne({ student_id: student_id.trim() });
+      const ledger = await FeeLedger.findOne({ institution: req.institutionId, student_id: student_id.trim() });
       if (!ledger) {
         res.status(404);
         throw new Error('Fee ledger not found for this student');
@@ -330,6 +330,7 @@ router.put('/arrears', protect, authorize('SuperAdmin', 'Teacher'), async (req, 
       updatedLedger = await FeeLedger.findOneAndUpdate(
         {
           _id: ledger._id,
+          institution: req.institutionId,
           arrears_status: ledger.arrears_status,
           arrears_balance: ledger.arrears_balance,
           arrears_paid: ledger.arrears_paid
@@ -431,11 +432,12 @@ router.post('/webhook', async (req, res, next) => {
       });
     }
 
-    const [ledger, student] = await Promise.all([
-      FeeLedger.findOne({ student_id }).lean(),
-      Student.findById(student_id).select('monthly_fee is_free_tier').lean()
-    ]);
-    if (!ledger || !student) {
+    const student = await Student.findById(student_id).select('institution monthly_fee is_free_tier').lean();
+    if (!student || !student.institution) {
+      return res.status(404).json({ success: false, message: 'Student ledger not found' });
+    }
+    const ledger = await FeeLedger.findOne({ institution: student.institution, student_id }).lean();
+    if (!ledger) {
       return res.status(404).json({ success: false, message: 'Student ledger not found' });
     }
 
@@ -465,6 +467,7 @@ router.post('/webhook', async (req, res, next) => {
     // Atomic $inc + $push with arrayFilters prevents positional-$ misbinding, lost updates, AND duplicate retry double-credits
     const updatedLedger = await FeeLedger.findOneAndUpdate(
       {
+        institution: student.institution,
         student_id,
         months: { $elemMatch: { month_name } },
         'months.receipt_id': { $ne: cleanReceiptId },
@@ -493,7 +496,7 @@ router.post('/webhook', async (req, res, next) => {
     ).lean();
 
     if (!updatedLedger) {
-      const latest = await FeeLedger.findOne({ student_id }).lean();
+      const latest = await FeeLedger.findOne({ institution: student.institution, student_id }).lean();
       const dup = (latest?.months || []).find(hasReceipt);
       return res.status(200).json({
         success: true,
@@ -515,7 +518,7 @@ router.post('/webhook', async (req, res, next) => {
         : { month_name, amount_paid: { $lt: expectedMonthlyFee }, status: { $ne: 'Paid' } };
 
       const statusUpdated = await FeeLedger.findOneAndUpdate(
-        { student_id, months: { $elemMatch: statusElemMatch } },
+        { institution: student.institution, student_id, months: { $elemMatch: statusElemMatch } },
         { $set: { 'months.$[m].status': computedStatus } },
         {
           new: true,

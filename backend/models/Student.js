@@ -41,6 +41,12 @@ const testScoreSchema = new mongoose.Schema({
 }, { _id: true });
 
 const studentSchema = new mongoose.Schema({
+  institution: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Institution',
+    required: true,
+    index: true
+  },
   name: {
     type: String,
     required: true,
@@ -177,11 +183,11 @@ const studentSchema = new mongoose.Schema({
   timestamps: true
 });
 
-// Ensure roll number is unique per class
-studentSchema.index({ class_level: 1, roll_number: 1 }, { unique: true });
+// Ensure roll number is unique per class within each institution
+studentSchema.index({ institution: 1, class_level: 1, roll_number: 1 }, { unique: true });
 // Speeds up active-class roster queries (attendance sync & roll recalculation)
-studentSchema.index({ class_level: 1, status: 1 });
-studentSchema.index({ status: 1 });
-studentSchema.index({ 'academic_history.promotion_batch_id': 1 });
+studentSchema.index({ institution: 1, class_level: 1, status: 1 });
+studentSchema.index({ institution: 1, status: 1 });
+studentSchema.index({ institution: 1, 'academic_history.promotion_batch_id': 1 });
 
 export default mongoose.model('Student', studentSchema);

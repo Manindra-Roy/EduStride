@@ -9,7 +9,8 @@ import { fileURLToPath } from 'url';
 import User from '../models/User.js';
 import Student from '../models/Student.js';
 import SpecialBatch from '../models/SpecialBatch.js';
-import { protect, authorize } from '../middleware/auth.js';
+import Institution from '../models/Institution.js';
+import { protect, authorize, requireInstitution, serializeInstitution } from '../middleware/auth.js';
 import { uploadToCloud, deleteFromCloud } from '../services/cloudStorage.js';
 import { disconnectUserSockets } from '../config/socket.js';
 import { verifyFileMagicBytes } from '../utils/fileValidation.js';
@@ -19,7 +20,7 @@ const authLog = createLogger('AUTH');
 
 const router = express.Router();
 
-const ALLOWED_ROLES = ['SuperAdmin', 'Teacher', 'Student'];
+const ALLOWED_ROLES = ['PlatformAdmin', 'SuperAdmin', 'Teacher', 'Student'];
 const ALLOWED_AVATAR_MIMES = new Set([
   'image/png',
   'image/jpeg',
@@ -65,16 +66,59 @@ const uploadAvatar = multer({
   limits: { fileSize: 10 * 1024 * 1024 } // 10 MB limit for high resolution pictures
 });
 
-// Generate Token with tokenVersion for immediate revocation on password changes
-const generateToken = (id, tokenVersion = 0) => {
-  return jwt.sign({ id, tv: tokenVersion }, process.env.JWT_SECRET, {
+// Generate Token with tokenVersion and institution context
+const generateToken = (id, tokenVersion = 0, institutionId = null) => {
+  const payload = { id, tv: tokenVersion };
+  if (institutionId) payload.inst = String(institutionId);
+  return jwt.sign(payload, process.env.JWT_SECRET, {
     expiresIn: '30d'
   });
 };
 
-// @desc    Register a new user
+const formatUserResponse = (u) => ({
+  id: u._id,
+  email: u.email,
+  role: u.role,
+  institution: u.institution?._id ? String(u.institution._id) : (u.institution ? String(u.institution) : null),
+  studentProfile: u.studentProfile || null,
+  profile_pic: u.profile_pic || null,
+  theme_color: u.theme_color || null
+});
+
+// @desc    Public institution branding lookup by code
+// @route   GET /api/auth/institution/:code
+// @access  Public
+router.get('/institution/:code', async (req, res, next) => {
+  try {
+    const cleanCode = String(req.params.code || '').trim().toUpperCase();
+    if (!cleanCode) {
+      return res.status(400).json({ success: false, message: 'Institution code is required' });
+    }
+    const inst = await Institution.findOne({ code: cleanCode, status: 'Active' })
+      .select('code name tagline logo_url theme_color status')
+      .lean();
+    if (!inst) {
+      return res.status(404).json({ success: false, message: 'No active institution found for this code' });
+    }
+    res.json({
+      success: true,
+      institution: {
+        id: String(inst._id),
+        code: inst.code,
+        name: inst.name,
+        tagline: inst.tagline || 'Institutional Intranet Portal',
+        logo_url: inst.logo_url || null,
+        theme_color: inst.theme_color || 'indigo'
+      }
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// @desc    Register a new user (PlatformAdmin on empty DB, otherwise authenticated staff inside an institution)
 // @route   POST /api/auth/register
-// @access  Public (initial SuperAdmin) / Authenticated (subsequent users)
+// @access  Public (initial PlatformAdmin only) / Authenticated (subsequent users)
 router.post('/register', async (req, res, next) => {
   try {
     const { email, password, role, class_level, roll_number, student_id } = req.body || {};
@@ -94,15 +138,14 @@ router.post('/register', async (req, res, next) => {
 
     const cleanEmail = email.trim().toLowerCase();
     const totalUsers = await User.countDocuments();
+    let targetInstitution = null;
 
     if (totalUsers === 0) {
-      // System Initialization: Only the first SuperAdmin can register
-      if (role !== 'SuperAdmin') {
+      if (role !== 'PlatformAdmin') {
         res.status(400);
-        throw new Error('The first account registered in the system must be a SuperAdmin');
+        throw new Error('The first account registered in the system must be a PlatformAdmin');
       }
     } else {
-      // Enforce creation permissions
       let token;
       if (req.headers.authorization && req.headers.authorization.startsWith('Bearer ')) {
         token = req.headers.authorization.slice(7).trim();
@@ -116,7 +159,7 @@ router.post('/register', async (req, res, next) => {
       let creator;
       try {
         const decoded = jwt.verify(token, process.env.JWT_SECRET);
-        creator = await User.findById(decoded.id);
+        creator = await User.findById(decoded.id).populate('institution');
         if (creator && (decoded.tv ?? 0) !== (creator.tokenVersion || 0)) {
           creator = null;
         }
@@ -130,35 +173,70 @@ router.post('/register', async (req, res, next) => {
         throw new Error('Authorized creator user not found');
       }
 
-      // Enforce single SuperAdmin rule
-      if (role === 'SuperAdmin') {
-        res.status(400);
-        throw new Error('A SuperAdmin account has already been registered. Only one SuperAdmin is allowed in this system.');
+      if (role === 'PlatformAdmin') {
+        res.status(403);
+        throw new Error('Additional PlatformAdmin accounts cannot be created via this endpoint.');
       }
 
-      // SuperAdmin only can make Teacher accounts
-      if (role === 'Teacher' && creator.role !== 'SuperAdmin') {
+      if (creator.role === 'PlatformAdmin') {
+        const rawInstHeader = req.headers['x-institution-id'];
+        if (typeof rawInstHeader !== 'string' || !/^[0-9a-fA-F]{24}$/.test(rawInstHeader.trim())) {
+          res.status(400);
+          throw new Error('PlatformAdmin must specify a valid x-institution-id header.');
+        }
+        targetInstitution = await Institution.findById(rawInstHeader.trim());
+        if (!targetInstitution) {
+          res.status(404);
+          throw new Error('Target institution not found.');
+        }
+      } else {
+        targetInstitution = creator.institution;
+        if (!targetInstitution || targetInstitution.status !== 'Active') {
+          res.status(403);
+          throw new Error('Institution is missing or suspended.');
+        }
+      }
+
+      if (role === 'SuperAdmin') {
+        if (creator.role !== 'PlatformAdmin') {
+          res.status(403);
+          throw new Error('Only a PlatformAdmin can create an institution SuperAdmin.');
+        }
+        const existingAdmin = await User.findOne({ institution: targetInstitution._id, role: 'SuperAdmin' });
+        if (existingAdmin) {
+          res.status(400);
+          throw new Error('This institution already has a SuperAdmin account.');
+        }
+      }
+
+      if (role === 'Teacher' && creator.role !== 'SuperAdmin' && creator.role !== 'PlatformAdmin') {
         res.status(403);
         throw new Error('Only a SuperAdmin can register Teacher accounts');
       }
 
-      // SuperAdmin and Teacher can make Student accounts
-      if (role === 'Student' && creator.role !== 'SuperAdmin' && creator.role !== 'Teacher') {
+      if (role === 'Student' && creator.role !== 'SuperAdmin' && creator.role !== 'Teacher' && creator.role !== 'PlatformAdmin') {
         res.status(403);
         throw new Error('Only a SuperAdmin or Teacher can register Student accounts');
       }
+
+      if (role === 'Teacher') {
+        const teacherCount = await User.countDocuments({ institution: targetInstitution._id, role: 'Teacher' });
+        const maxTeachers = targetInstitution.limits?.max_teachers ?? 50;
+        if (teacherCount >= maxTeachers) {
+          res.status(403);
+          throw new Error(`Teacher limit reached (${maxTeachers}) for ${targetInstitution.name}. Upgrade plan to add more.`);
+        }
+      }
     }
 
-    // Check if user exists
-    const userExists = await User.findOne({ email: cleanEmail });
+    const instId = targetInstitution ? targetInstitution._id : null;
+    const userExists = await User.findOne({ institution: instId, email: cleanEmail });
     if (userExists) {
       res.status(400);
-      throw new Error('User already exists');
+      throw new Error('User already exists in this institution');
     }
 
     let studentProfile = null;
-
-    // If student, link to existing profile by student_id (preferred) or (class_level, roll_number)
     if (role === 'Student') {
       let student = null;
       const cleanStudentId = typeof student_id === 'string' ? student_id.trim() : '';
@@ -167,10 +245,10 @@ router.post('/register', async (req, res, next) => {
           res.status(400);
           throw new Error('Invalid student_id provided for account binding');
         }
-        student = await Student.findById(cleanStudentId);
+        student = await Student.findOne({ _id: cleanStudentId, institution: instId });
         if (!student) {
           res.status(400);
-          throw new Error('Selected student profile was not found');
+          throw new Error('Selected student profile was not found in this institution');
         }
         if (student.status !== 'Active') {
           res.status(400);
@@ -185,7 +263,7 @@ router.post('/register', async (req, res, next) => {
         const cleanClass = class_level.trim().toUpperCase();
         const cleanRoll = roll_number.trim();
 
-        student = await Student.findOne({ class_level: cleanClass, roll_number: cleanRoll });
+        student = await Student.findOne({ institution: instId, class_level: cleanClass, roll_number: cleanRoll });
         if (!student) {
           res.status(400);
           throw new Error(`No student profile found for Class ${cleanClass} and Roll No ${cleanRoll}. Please consult your Admin/Teacher.`);
@@ -196,7 +274,6 @@ router.post('/register', async (req, res, next) => {
         }
       }
 
-      // Check if profile is already claimed
       const profileClaimed = await User.findOne({ studentProfile: student._id });
       if (profileClaimed) {
         res.status(400);
@@ -205,43 +282,36 @@ router.post('/register', async (req, res, next) => {
       studentProfile = student._id;
     }
 
-    // Hash password
     const salt = await bcrypt.genSalt(10);
     const hashedPassword = await bcrypt.hash(password, salt);
 
-    // Create user
     const user = await User.create({
+      institution: instId,
       email: cleanEmail,
       password: hashedPassword,
       role,
       studentProfile
     });
 
-    const populatedUser = await User.findById(user._id).populate('studentProfile');
+    const populatedUser = await User.findById(user._id).populate('studentProfile').populate('institution');
 
     res.status(201).json({
       success: true,
-      token: generateToken(user._id, user.tokenVersion || 0),
-      user: {
-        id: populatedUser._id,
-        email: populatedUser.email,
-        role: populatedUser.role,
-        studentProfile: populatedUser.studentProfile,
-        profile_pic: populatedUser.profile_pic,
-        theme_color: populatedUser.theme_color
-      }
+      token: generateToken(user._id, user.tokenVersion || 0, instId),
+      user: formatUserResponse(populatedUser),
+      institution: serializeInstitution(targetInstitution)
     });
   } catch (error) {
     next(error);
   }
 });
 
-// @desc    Authenticate user & get token
+// @desc    Authenticate user & get token (supports optional institution_code disambiguation)
 // @route   POST /api/auth/login
 // @access  Public
 router.post('/login', async (req, res, next) => {
   try {
-    const { email, password } = req.body || {};
+    const { email, password, institution_code } = req.body || {};
 
     if (typeof email !== 'string' || typeof password !== 'string' || !email.trim() || !password) {
       res.status(400);
@@ -249,9 +319,83 @@ router.post('/login', async (req, res, next) => {
     }
 
     const cleanEmail = email.trim().toLowerCase();
-    const user = await User.findOne({ email: cleanEmail }).populate('studentProfile');
+    const cleanCode = typeof institution_code === 'string' ? institution_code.trim().toUpperCase() : '';
+
+    let user = null;
+    if (cleanCode === 'PLATFORM') {
+      user = await User.findOne({ email: cleanEmail, role: 'PlatformAdmin' })
+        .populate('studentProfile')
+        .populate('institution');
+    } else if (cleanCode) {
+      const inst = await Institution.findOne({ code: cleanCode });
+      if (!inst) {
+        authLog.warn('Login failed: unknown institution code', { code: cleanCode, email: cleanEmail, ip: normalizeIp(req.ip) });
+        res.status(401);
+        throw new Error('Invalid institution code, email, or password');
+      }
+      user = await User.findOne({ email: cleanEmail, institution: inst._id })
+        .populate('studentProfile')
+        .populate('institution');
+    } else {
+      const candidates = await User.find({ email: cleanEmail })
+        .populate('studentProfile')
+        .populate('institution');
+
+      if (candidates.length === 0) {
+        authLog.warn('Login failed: unknown email', { email: cleanEmail, ip: normalizeIp(req.ip), reqId: req.requestId });
+        res.status(401);
+        throw new Error('Invalid email or password');
+      }
+
+      if (candidates.length === 1) {
+        user = candidates[0];
+      } else {
+        // Verify which matching accounts share the supplied password before returning disambiguation options
+        const matched = [];
+        for (const cand of candidates) {
+          if (await bcrypt.compare(password, cand.password)) {
+            matched.push(cand);
+          }
+        }
+        if (matched.length === 0) {
+          authLog.warn('Login failed: wrong password (multi-match)', { email: cleanEmail, ip: normalizeIp(req.ip), reqId: req.requestId });
+          res.status(401);
+          throw new Error('Invalid email or password');
+        }
+        if (matched.length === 1) {
+          user = matched[0];
+        } else {
+          const activeMatches = matched.filter(c => c.role === 'PlatformAdmin' || c.institution?.status === 'Active');
+          if (activeMatches.length === 1) {
+            user = activeMatches[0];
+          } else {
+            return res.status(409).json({
+              success: false,
+              requires_institution_code: true,
+              message: 'Multiple institutions match this account. Please select your institution code.',
+              institutions: activeMatches.map(c => (
+                c.role === 'PlatformAdmin'
+                  ? {
+                      code: 'PLATFORM',
+                      name: 'EduStride Platform Console',
+                      logo_url: null,
+                      theme_color: 'indigo'
+                    }
+                  : {
+                      code: c.institution.code,
+                      name: c.institution.name,
+                      logo_url: c.institution.logo_url || null,
+                      theme_color: c.institution.theme_color || 'indigo'
+                    }
+              ))
+            });
+          }
+        }
+      }
+    }
+
     if (!user) {
-      authLog.warn('Login failed: unknown email', { email: cleanEmail, ip: normalizeIp(req.ip), reqId: req.requestId });
+      authLog.warn('Login failed: account not found', { email: cleanEmail, code: cleanCode || null, ip: normalizeIp(req.ip), reqId: req.requestId });
       res.status(401);
       throw new Error('Invalid email or password');
     }
@@ -263,25 +407,36 @@ router.post('/login', async (req, res, next) => {
       throw new Error('Invalid email or password');
     }
 
+    if (user.role !== 'PlatformAdmin') {
+      if (!user.institution) {
+        res.status(403);
+        throw new Error('Account is not linked to any institution. Please contact support.');
+      }
+      if (user.institution.status !== 'Active') {
+        authLog.warn('Login blocked: suspended institution', { email: cleanEmail, inst: user.institution.code, ip: normalizeIp(req.ip) });
+        res.status(403);
+        throw new Error('This institution is currently suspended. Please contact platform support.');
+      }
+    }
+
     if (user.role === 'Student' && (!user.studentProfile || user.studentProfile.status !== 'Active')) {
       authLog.warn('Login blocked: inactive or unlinked student', { email: cleanEmail, ip: normalizeIp(req.ip), reqId: req.requestId });
       res.status(403);
       throw new Error('This student account is inactive or graduated. Please contact administration.');
     }
 
-    authLog.info('Login success', { email: user.email, role: user.role, ip: normalizeIp(req.ip) });
+    authLog.info('Login success', {
+      email: user.email,
+      role: user.role,
+      inst: user.institution?.code || 'PLATFORM',
+      ip: normalizeIp(req.ip)
+    });
 
     res.json({
       success: true,
-      token: generateToken(user._id, user.tokenVersion || 0),
-      user: {
-        id: user._id,
-        email: user.email,
-        role: user.role,
-        studentProfile: user.studentProfile,
-        profile_pic: user.profile_pic,
-        theme_color: user.theme_color
-      }
+      token: generateToken(user._id, user.tokenVersion || 0, user.institution?._id || null),
+      user: formatUserResponse(user),
+      institution: serializeInstitution(user.institution)
     });
   } catch (error) {
     next(error);
@@ -302,41 +457,39 @@ router.post('/logout', protect, async (req, res, next) => {
   }
 });
 
-// @desc    Get current user profile
+// @desc    Get current user profile (+ active institution context)
 // @route   GET /api/auth/me
 // @access  Private
 router.get('/me', protect, async (req, res, next) => {
   try {
-    const user = await User.findById(req.user.id).populate('studentProfile');
+    const user = await User.findById(req.user.id).populate('studentProfile').populate('institution');
     if (!user) {
       res.status(404);
       throw new Error('User not found');
     }
     res.json({
       success: true,
-      user: {
-        id: user._id,
-        email: user.email,
-        role: user.role,
-        studentProfile: user.studentProfile,
-        profile_pic: user.profile_pic,
-        theme_color: user.theme_color
-      }
+      user: formatUserResponse(user),
+      institution: serializeInstitution(req.institution || user.institution)
     });
   } catch (error) {
     next(error);
   }
 });
 
-// @desc    Check if system has been initialized with a SuperAdmin
+// @desc    Check if system has been initialized
 // @route   GET /api/auth/init-status
 // @access  Public
 router.get('/init-status', async (req, res, next) => {
   try {
-    const superAdminExists = await User.findOne({ role: 'SuperAdmin' });
+    const [totalUsers, hasPlatformAdmin] = await Promise.all([
+      User.countDocuments(),
+      User.exists({ role: 'PlatformAdmin' })
+    ]);
     res.json({
       success: true,
-      initialized: !!superAdminExists
+      initialized: totalUsers > 0,
+      hasPlatformAdmin: Boolean(hasPlatformAdmin)
     });
   } catch (error) {
     next(error);
@@ -472,7 +625,7 @@ router.put('/change-password', protect, async (req, res, next) => {
     res.json({
       success: true,
       message: 'Password changed successfully',
-      token: generateToken(user._id, user.tokenVersion)
+      token: generateToken(user._id, user.tokenVersion, user.institution || null)
     });
   } catch (error) {
     next(error);
@@ -482,9 +635,9 @@ router.put('/change-password', protect, async (req, res, next) => {
 // @desc    Get all teachers
 // @route   GET /api/auth/teachers
 // @access  Private (SuperAdmin only)
-router.get('/teachers', protect, authorize('SuperAdmin'), async (req, res, next) => {
+router.get('/teachers', protect, requireInstitution, authorize('SuperAdmin'), async (req, res, next) => {
   try {
-    const teachers = await User.find({ role: 'Teacher' }).select('-password');
+    const teachers = await User.find({ institution: req.institutionId, role: 'Teacher' }).select('-password');
     res.json({
       success: true,
       data: teachers
@@ -497,9 +650,9 @@ router.get('/teachers', protect, authorize('SuperAdmin'), async (req, res, next)
 // @desc    Delete a teacher
 // @route   DELETE /api/auth/teachers/:id
 // @access  Private (SuperAdmin only)
-router.delete('/teachers/:id', protect, authorize('SuperAdmin'), async (req, res, next) => {
+router.delete('/teachers/:id', protect, requireInstitution, authorize('SuperAdmin'), async (req, res, next) => {
   try {
-    const teacher = await User.findById(req.params.id);
+    const teacher = await User.findOne({ _id: req.params.id, institution: req.institutionId });
     if (!teacher) {
       res.status(404);
       throw new Error('Teacher not found');
@@ -511,6 +664,7 @@ router.delete('/teachers/:id', protect, authorize('SuperAdmin'), async (req, res
 
     // Prevent deleting a teacher who owns active SpecialBatch records
     const activeBatchCount = await SpecialBatch.countDocuments({
+      institution: req.institutionId,
       instructor: teacher._id,
       status: 'Active'
     });
@@ -520,7 +674,7 @@ router.delete('/teachers/:id', protect, authorize('SuperAdmin'), async (req, res
     }
 
     const oldPic = teacher.profile_pic;
-    await User.findByIdAndDelete(req.params.id);
+    await User.findOneAndDelete({ _id: req.params.id, institution: req.institutionId });
     disconnectUserSockets(req.params.id);
     if (oldPic) {
       await deleteFromCloud(oldPic).catch(() => {});
@@ -537,9 +691,9 @@ router.delete('/teachers/:id', protect, authorize('SuperAdmin'), async (req, res
 // @desc    Get all student user accounts
 // @route   GET /api/auth/students
 // @access  Private (SuperAdmin & Teacher)
-router.get('/students', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+router.get('/students', protect, requireInstitution, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
-    const students = await User.find({ role: 'Student' })
+    const students = await User.find({ institution: req.institutionId, role: 'Student' })
       .populate('studentProfile')
       .select('-password');
     res.json({
@@ -554,9 +708,9 @@ router.get('/students', protect, authorize('SuperAdmin', 'Teacher'), async (req,
 // @desc    Delete a student user account
 // @route   DELETE /api/auth/students/:id
 // @access  Private (SuperAdmin & Teacher)
-router.delete('/students/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+router.delete('/students/:id', protect, requireInstitution, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
-    const studentUser = await User.findById(req.params.id);
+    const studentUser = await User.findOne({ _id: req.params.id, institution: req.institutionId });
     if (!studentUser) {
       res.status(404);
       throw new Error('Student account not found');
@@ -566,7 +720,7 @@ router.delete('/students/:id', protect, authorize('SuperAdmin', 'Teacher'), asyn
       throw new Error('User is not a student');
     }
     const oldPic = studentUser.profile_pic;
-    await User.findByIdAndDelete(req.params.id);
+    await User.findOneAndDelete({ _id: req.params.id, institution: req.institutionId });
     disconnectUserSockets(req.params.id);
     if (oldPic) {
       await deleteFromCloud(oldPic).catch(() => {});
@@ -583,7 +737,7 @@ router.delete('/students/:id', protect, authorize('SuperAdmin', 'Teacher'), asyn
 // @desc    Update a student's email/login ID
 // @route   PUT /api/auth/students/:id/email
 // @access  Private (SuperAdmin & Teacher)
-router.put('/students/:id/email', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+router.put('/students/:id/email', protect, requireInstitution, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
     const { email } = req.body || {};
     if (typeof email !== 'string' || !email.trim()) {
@@ -593,7 +747,7 @@ router.put('/students/:id/email', protect, authorize('SuperAdmin', 'Teacher'), a
 
     const cleanEmail = email.trim().toLowerCase();
 
-    const studentUser = await User.findById(req.params.id);
+    const studentUser = await User.findOne({ _id: req.params.id, institution: req.institutionId });
     if (!studentUser) {
       res.status(404);
       throw new Error('Student account not found');
@@ -603,11 +757,11 @@ router.put('/students/:id/email', protect, authorize('SuperAdmin', 'Teacher'), a
       throw new Error('User is not a student');
     }
 
-    // Check if email is already taken
-    const existingUser = await User.findOne({ email: cleanEmail });
+    // Check if email is already taken within this institution
+    const existingUser = await User.findOne({ institution: req.institutionId, email: cleanEmail });
     if (existingUser && existingUser._id.toString() !== req.params.id) {
       res.status(400);
-      throw new Error('Email is already in use by another user');
+      throw new Error('Email is already in use by another user in this institution');
     }
 
     studentUser.email = cleanEmail;
@@ -640,16 +794,16 @@ const handleAdminResetPassword = async (req, res, next) => {
       throw new Error('New password must be at least 6 non-whitespace characters long');
     }
 
-    const targetUser = await User.findById(req.params.id);
+    const targetUser = await User.findOne({ _id: req.params.id, institution: req.institutionId });
     if (!targetUser) {
       res.status(404);
       throw new Error('Target user account not found');
     }
 
     // Role-based authorization check:
-    // SuperAdmin can reset password for any user.
+    // SuperAdmin / PlatformAdmin can reset password for any user inside the institution.
     // Teacher can only reset password for Student users.
-    if (req.user.role !== 'SuperAdmin') {
+    if (req.user.role !== 'SuperAdmin' && req.user.role !== 'PlatformAdmin') {
       if (targetUser.role !== 'Student') {
         res.status(403);
         throw new Error('Teachers are only permitted to reset passwords for Student accounts');
@@ -673,7 +827,7 @@ const handleAdminResetPassword = async (req, res, next) => {
   }
 };
 
-router.put('/users/:id/reset-password', protect, authorize('SuperAdmin', 'Teacher'), handleAdminResetPassword);
-router.put('/reset-password/:id', protect, authorize('SuperAdmin', 'Teacher'), handleAdminResetPassword);
+router.put('/users/:id/reset-password', protect, requireInstitution, authorize('SuperAdmin', 'Teacher'), handleAdminResetPassword);
+router.put('/reset-password/:id', protect, requireInstitution, authorize('SuperAdmin', 'Teacher'), handleAdminResetPassword);
 
 export default router;

@@ -4,8 +4,8 @@ import BiometricDevice from '../models/BiometricDevice.js';
 import FingerprintTemplate from '../models/FingerprintTemplate.js';
 import GateEntryLog from '../models/GateEntryLog.js';
 import Student from '../models/Student.js';
-import { protect, authorize } from '../middleware/auth.js';
-import { getIO } from '../config/socket.js';
+import { protect, authorize, requireInstitution } from '../middleware/auth.js';
+import { emitToInstitutionRoom } from '../config/socket.js';
 import {
   recordDeviceBroadcast,
   recordCommandBroadcast
@@ -211,10 +211,12 @@ const enqueueDeviceCommand = (device, cmdData) => {
  * Removes all FingerprintTemplate DB entries for a deleted student and queues hardware
  * DELETE commands on each corresponding ESP32 device so R307S flash never leaks orphan slots.
  */
-export const enqueueHardwareDeletesForStudent = async (studentId, studentName = 'Deleted Student') => {
-  const templates = await FingerprintTemplate.find({ student: studentId });
+export const enqueueHardwareDeletesForStudent = async (studentId, studentName = 'Deleted Student', institutionId = null) => {
+  const tplFilter = { student: studentId };
+  if (institutionId) tplFilter.institution = institutionId;
+  const templates = await FingerprintTemplate.find(tplFilter);
   if (templates.length > 0) {
-    await FingerprintTemplate.deleteMany({ student: studentId });
+    await FingerprintTemplate.deleteMany(tplFilter);
   }
 
   const byDevice = new Map();
@@ -223,22 +225,24 @@ export const enqueueHardwareDeletesForStudent = async (studentId, studentName = 
     byDevice.get(t.device_id).push(t.slot_id);
   }
 
-  // Also cancel any in-flight or queued ENROLL commands targeting this student across all devices
-  const devicesWithEnroll = await BiometricDevice.find({
+  const enrollFilter = {
     $or: [
       { 'pending_command.action': 'ENROLL', 'pending_command.student': studentId },
       { command_queue: { $elemMatch: { action: 'ENROLL', student: studentId } } }
     ]
-  }).select('device_id').lean();
+  };
+  if (institutionId) enrollFilter.institution = institutionId;
+  const devicesWithEnroll = await BiometricDevice.find(enrollFilter).select('device_id').lean();
   for (const d of devicesWithEnroll) {
     if (!byDevice.has(d.device_id)) byDevice.set(d.device_id, []);
   }
   if (byDevice.size === 0) return;
 
-  const io = getIO();
   for (const [deviceId, slots] of byDevice.entries()) {
     await withDeviceLock(deviceId, async () => {
-      const device = await BiometricDevice.findOne({ device_id: deviceId });
+      const devFilter = { device_id: deviceId };
+      if (institutionId) devFilter.institution = institutionId;
+      const device = await BiometricDevice.findOne(devFilter);
       if (!device) return;
 
       let mutated = false;
@@ -277,20 +281,18 @@ export const enqueueHardwareDeletesForStudent = async (studentId, studentName = 
       if (!mutated) return;
       await device.save();
 
-      if (io) {
-        const payload = {
-          device_id: device.device_id,
-          command_id: device.pending_command?.command_id || '',
-          action: device.pending_command?.action || 'DELETE',
-          slot_id: device.pending_command?.slot_id ?? (slots[0] ?? null),
-          status: device.pending_command?.status || 'PENDING',
-          student_name: studentName,
-          message: device.pending_command?.message || `Queued hardware erase for ${studentName}`,
-          queue_length: device.command_queue.length
-        };
-        recordCommandBroadcast(device.device_id, payload);
-        io.to('GATE_MONITOR').emit('gate_command_update', payload);
-      }
+      const payload = {
+        device_id: device.device_id,
+        command_id: device.pending_command?.command_id || '',
+        action: device.pending_command?.action || 'DELETE',
+        slot_id: device.pending_command?.slot_id ?? (slots[0] ?? null),
+        status: device.pending_command?.status || 'PENDING',
+        student_name: studentName,
+        message: device.pending_command?.message || `Queued hardware erase for ${studentName}`,
+        queue_length: device.command_queue.length
+      };
+      recordCommandBroadcast(device.device_id, payload);
+      emitToInstitutionRoom(device.institution, 'GATE_MONITOR', 'gate_command_update', payload);
     });
   }
 };
@@ -330,14 +332,20 @@ const authenticateDevice = async (req, res, next) => {
     }
 
     const deviceId = String(deviceIdRaw).trim().toUpperCase();
-    const device = await BiometricDevice.findOne({ device_id: deviceId });
+    const device = await BiometricDevice.findOne({ device_id: deviceId }).populate('institution');
 
     if (!device || !timingSafeEquals(device.api_key, String(apiKey).trim())) {
       gateLog.warn('Invalid device credentials', { deviceId, ip: req.ip, reqId: req.requestId });
       return res.status(401).json({ success: false, message: 'Invalid device credentials' });
     }
+    if (!device.institution || !device.institution._id || device.institution.status !== 'Active') {
+      gateLog.warn('Device blocked: suspended or missing institution', { deviceId });
+      return res.status(403).json({ success: false, message: 'Device institution is suspended or missing' });
+    }
 
     req.device = device;
+    req.institutionId = device.institution._id;
+    req.institution = device.institution;
     next();
   } catch (error) {
     next(error);
@@ -461,23 +469,22 @@ router.get('/device/status', authenticateDevice, async (req, res, next) => {
         if (commandMutated) {
           Object.assign(fresh, updatePatch);
           await fresh.save();
-          const io = getIO();
-          if (io && fresh.pending_command) {
-            const cmdPayload = {
-              device_id: fresh.device_id,
-              command_id: fresh.pending_command.command_id || '',
-              action: fresh.pending_command.action || 'NONE',
-              slot_id: fresh.pending_command.slot_id ?? null,
-              status: fresh.pending_command.status || 'IDLE',
-              step: fresh.pending_command.step || '',
-              progress: fresh.pending_command.progress || 0,
-              message: fresh.pending_command.message || '',
-              student_id: fresh.pending_command.student ? String(fresh.pending_command.student) : null,
-              student_name: fresh.pending_command.student_name || '',
-              queue_length: Array.isArray(fresh.command_queue) ? fresh.command_queue.length : 0
-            };
+          const cmdPayload = {
+            device_id: fresh.device_id,
+            command_id: fresh.pending_command.command_id || '',
+            action: fresh.pending_command.action || 'NONE',
+            slot_id: fresh.pending_command.slot_id ?? null,
+            status: fresh.pending_command.status || 'IDLE',
+            step: fresh.pending_command.step || '',
+            progress: fresh.pending_command.progress || 0,
+            message: fresh.pending_command.message || '',
+            student_id: fresh.pending_command.student ? String(fresh.pending_command.student) : null,
+            student_name: fresh.pending_command.student_name || '',
+            queue_length: Array.isArray(fresh.command_queue) ? fresh.command_queue.length : 0
+          };
+          if (fresh.pending_command) {
             recordCommandBroadcast(fresh.device_id, cmdPayload);
-            io.to('GATE_MONITOR').emit('gate_command_update', cmdPayload);
+            emitToInstitutionRoom(req.institutionId, 'GATE_MONITOR', 'gate_command_update', cmdPayload);
           }
         } else {
           await BiometricDevice.updateOne({ _id: fresh._id }, { $set: updatePatch });
@@ -490,13 +497,10 @@ router.get('/device/status', authenticateDevice, async (req, res, next) => {
 
     // Broadcast live tray_state / switches / fault / firmware changes to Gate Scanner monitors immediately
     if (updatePatch.tray_state || updatePatch.tray_switches || updatePatch.tray_fault !== undefined || updatePatch.firmware_version) {
-      const io = getIO();
-      if (io) {
-        const merged = { ...(typeof device.toObject === 'function' ? device.toObject() : device), ...updatePatch };
-        const formatted = formatDevice(merged, null, { includeApiKey: false });
-        recordDeviceBroadcast(formatted);
-        io.to('GATE_MONITOR').emit('gate_device_updated', formatted);
-      }
+      const merged = { ...(typeof device.toObject === 'function' ? device.toObject() : device), ...updatePatch };
+      const formatted = formatDevice(merged, null, { includeApiKey: false });
+      recordDeviceBroadcast(formatted);
+      emitToInstitutionRoom(req.institutionId, 'GATE_MONITOR', 'gate_device_updated', formatted);
     }
 
     const ist = getISTParts(now);
@@ -587,10 +591,11 @@ router.post('/device/scan', authenticateDevice, async (req, res, next) => {
 
     // 2. Resolve FingerprintTemplate BEFORE acquiring lock so we serialize per-student
     const template = await FingerprintTemplate.findOne({
+      institution: req.institutionId,
       device_id: device.device_id,
       slot_id: slotId
     })
-      .populate('student', 'name roll_number class_level status parent_name parent_email primary_contact')
+      .populate('student', 'institution name roll_number class_level status parent_name parent_email primary_contact')
       .lean();
 
     if (!template || !template.student) {
@@ -712,6 +717,7 @@ router.post('/device/scan', authenticateDevice, async (req, res, next) => {
 
       // Create GateEntryLog FIRST so duplicate/failed scan_id never mutates Attendance
       const logPayload = {
+        institution: req.institutionId,
         student: student._id,
         device_id: device.device_id,
         slot_id: slotId,
@@ -769,7 +775,8 @@ router.post('/device/scan', authenticateDevice, async (req, res, next) => {
             ist.dateStr,
             ist.time12Str,
             ist.totalMinutes,
-            device.pinned_session_name
+            device.pinned_session_name,
+            req.institutionId
           );
           attendanceMarked = syncResult.marked;
           attendanceSession = syncResult.session_name;
@@ -785,7 +792,7 @@ router.post('/device/scan', authenticateDevice, async (req, res, next) => {
           gateLog.error('Auto-attendance sync error', { student: student.name, err: attErr });
         }
       } else if (eventType === 'EXIT' && device.auto_mark_attendance) {
-        appendBiometricExitRemark(student, ist.dateStr, ist.time12Str, attendanceSession).catch(() => {});
+        appendBiometricExitRemark(student, ist.dateStr, ist.time12Str, attendanceSession, req.institutionId).catch(() => {});
       }
 
       gateLog.info(`Scan ${eventType}`, {
@@ -802,6 +809,8 @@ router.post('/device/scan', authenticateDevice, async (req, res, next) => {
       dispatchGateNotification({
         logDoc,
         student,
+        institutionId: req.institutionId,
+        institutionName: req.institution?.name || 'EduStride',
         time12Str: ist.time12Str,
         dateStr: ist.dateStr,
         sendParentAlerts: device.parent_alerts_enabled !== false
@@ -961,7 +970,7 @@ router.post('/device/command-ack', authenticateDevice, async (req, res, next) =>
             };
           }
           // Verify the student still exists and is Active before saving template (prevents ghost templates if deleted mid-enroll)
-          const studentStillActive = await Student.exists({ _id: currentCmd.student, status: 'Active' });
+          const studentStillActive = await Student.exists({ _id: currentCmd.student, institution: req.institutionId, status: 'Active' });
           if (!studentStillActive) {
             enqueueDeviceCommand(device, {
               action: 'DELETE',
@@ -973,8 +982,8 @@ router.post('/device/command-ack', authenticateDevice, async (req, res, next) =>
           } else {
             const fingerIdx = Number(currentCmd.finger_index) || 1;
             const fingerLabel = currentCmd.finger_label || (fingerIdx === 2 ? 'Backup Finger' : 'Primary Finger');
-            // Clear any stale/orphan mapping occupying the same hardware slot before upsert
             await FingerprintTemplate.deleteMany({
+              institution: req.institutionId,
               device_id: device.device_id,
               slot_id: effectiveSlot,
               $or: [
@@ -982,10 +991,10 @@ router.post('/device/command-ack', authenticateDevice, async (req, res, next) =>
                 { finger_index: { $ne: fingerIdx } }
               ]
             });
-            // Save/update FingerprintTemplate mapping for this (device, student, finger_index)
             await FingerprintTemplate.findOneAndUpdate(
-              { device_id: device.device_id, student: currentCmd.student, finger_index: fingerIdx },
+              { institution: req.institutionId, device_id: device.device_id, student: currentCmd.student, finger_index: fingerIdx },
               {
+                institution: req.institutionId,
                 device_id: device.device_id,
                 slot_id: effectiveSlot,
                 student: currentCmd.student,
@@ -1033,54 +1042,51 @@ router.post('/device/command-ack', authenticateDevice, async (req, res, next) =>
 
       await device.save();
 
-      const io = getIO();
-      if (io) {
-        const enrolledCount = await FingerprintTemplate.countDocuments({ device_id: device.device_id });
-        if (String(effectiveAction).startsWith('TRAY_')) {
-          const formatted = formatDevice(device, enrolledCount, { includeApiKey: false });
-          recordDeviceBroadcast(formatted);
-          io.to('GATE_MONITOR').emit('gate_device_updated', formatted);
-        }
-        const ackPayload = {
-          device_id: device.device_id,
-          command_id: command_id || currentCmd.command_id || '',
-          action: effectiveAction,
-          slot_id: effectiveSlot,
-          status,
-          step: effectiveStep,
-          progress: effectiveProgress,
-          message: enrichedMessage,
-          student_id: ackStudentId,
-          student_name: ackStudentName,
-          finger_index: currentCmd.finger_index || 1,
-          finger_label: currentCmd.finger_label || 'Primary Finger',
-          duplicate_student_name: duplicateStudentName,
-          enrolled_count: enrolledCount,
-          queue_length: Array.isArray(device.command_queue) ? device.command_queue.length : 0
-        };
-        recordCommandBroadcast(device.device_id, ackPayload);
-        io.to('GATE_MONITOR').emit('gate_command_update', ackPayload);
+      const enrolledCount = await FingerprintTemplate.countDocuments({ institution: req.institutionId, device_id: device.device_id });
+      if (String(effectiveAction).startsWith('TRAY_')) {
+        const formatted = formatDevice(device, enrolledCount, { includeApiKey: false });
+        recordDeviceBroadcast(formatted);
+        emitToInstitutionRoom(req.institutionId, 'GATE_MONITOR', 'gate_device_updated', formatted);
+      }
+      const ackPayload = {
+        device_id: device.device_id,
+        command_id: command_id || currentCmd.command_id || '',
+        action: effectiveAction,
+        slot_id: effectiveSlot,
+        status,
+        step: effectiveStep,
+        progress: effectiveProgress,
+        message: enrichedMessage,
+        student_id: ackStudentId,
+        student_name: ackStudentName,
+        finger_index: currentCmd.finger_index || 1,
+        finger_label: currentCmd.finger_label || 'Primary Finger',
+        duplicate_student_name: duplicateStudentName,
+        enrolled_count: enrolledCount,
+        queue_length: Array.isArray(device.command_queue) ? device.command_queue.length : 0
+      };
+      recordCommandBroadcast(device.device_id, ackPayload);
+      emitToInstitutionRoom(req.institutionId, 'GATE_MONITOR', 'gate_command_update', ackPayload);
 
-        if (promotedNext) {
-          const promotedPayload = {
-            device_id: device.device_id,
-            command_id: device.pending_command.command_id,
-            action: device.pending_command.action,
-            slot_id: device.pending_command.slot_id,
-            status: device.pending_command.status,
-            step: device.pending_command.step || '',
-            progress: device.pending_command.progress || 0,
-            message: device.pending_command.message,
-            student_id: device.pending_command.student ? String(device.pending_command.student) : null,
-            student_name: device.pending_command.student_name,
-            finger_index: device.pending_command.finger_index || 1,
-            finger_label: device.pending_command.finger_label || 'Primary Finger',
-            enrolled_count: enrolledCount,
-            queue_length: device.command_queue.length
-          };
-          recordCommandBroadcast(device.device_id, promotedPayload);
-          io.to('GATE_MONITOR').emit('gate_command_update', promotedPayload);
-        }
+      if (promotedNext) {
+        const promotedPayload = {
+          device_id: device.device_id,
+          command_id: device.pending_command.command_id,
+          action: device.pending_command.action,
+          slot_id: device.pending_command.slot_id,
+          status: device.pending_command.status,
+          step: device.pending_command.step || '',
+          progress: device.pending_command.progress || 0,
+          message: device.pending_command.message,
+          student_id: device.pending_command.student ? String(device.pending_command.student) : null,
+          student_name: device.pending_command.student_name,
+          finger_index: device.pending_command.finger_index || 1,
+          finger_label: device.pending_command.finger_label || 'Primary Finger',
+          enrolled_count: enrolledCount,
+          queue_length: device.command_queue.length
+        };
+        recordCommandBroadcast(device.device_id, promotedPayload);
+        emitToInstitutionRoom(req.institutionId, 'GATE_MONITOR', 'gate_command_update', promotedPayload);
       }
 
       return { httpStatus: 200, body: { success: true, message: 'Command acknowledgement processed' } };
@@ -1217,31 +1223,15 @@ router.post('/device/sync-slots', authenticateDevice, async (req, res, next) => 
 // ============================================================================
 
 // @route   GET /api/biometric/devices
-// @desc    List registered ESP32 devices (auto-seeds default GATE-ESP32-01 if empty)
+// @desc    List registered ESP32 devices for the active institution
 // @access  Private (SuperAdmin, Teacher)
-router.get('/devices', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+router.get('/devices', protect, requireInstitution, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
-    let devices = await BiometricDevice.find().sort({ createdAt: 1 }).lean();
+    const devices = await BiometricDevice.find({ institution: req.institutionId }).sort({ createdAt: 1 }).lean();
 
-    if (devices.length === 0) {
-      await BiometricDevice.findOneAndUpdate(
-        { device_id: 'GATE-ESP32-01' },
-        {
-          $setOnInsert: {
-            device_id: 'GATE-ESP32-01',
-            name: 'Main Gate Scanner',
-            sensing_enabled: true,
-            auto_mark_attendance: true,
-            cooldown_seconds: 120
-          }
-        },
-        { upsert: true, setDefaultsOnInsert: true }
-      );
-      devices = await BiometricDevice.find().sort({ createdAt: 1 }).lean();
-    }
-
-    const includeApiKey = req.user.role === 'SuperAdmin';
+    const includeApiKey = req.user.role === 'SuperAdmin' || req.user.role === 'PlatformAdmin';
     const countsAgg = await FingerprintTemplate.aggregate([
+      { $match: { institution: req.institutionId } },
       { $group: { _id: '$device_id', count: { $sum: 1 } } }
     ]);
     const countByDevice = new Map(countsAgg.map(c => [c._id, c.count]));
@@ -1256,13 +1246,22 @@ router.get('/devices', protect, authorize('SuperAdmin', 'Teacher'), async (req, 
 });
 
 // @route   POST /api/biometric/devices
-// @desc    Register a new ESP32 gate scanner device
+// @desc    Register a new ESP32 gate scanner device for the active institution
 // @access  Private (SuperAdmin)
-router.post('/devices', protect, authorize('SuperAdmin'), async (req, res, next) => {
+router.post('/devices', protect, requireInstitution, authorize('SuperAdmin'), async (req, res, next) => {
   try {
     const { device_id, name } = req.body || {};
     if (!device_id || !String(device_id).trim()) {
       return res.status(400).json({ success: false, message: 'Device ID is required' });
+    }
+
+    const deviceCount = await BiometricDevice.countDocuments({ institution: req.institutionId });
+    const maxDevices = req.institution?.limits?.max_devices ?? 5;
+    if (deviceCount >= maxDevices) {
+      return res.status(403).json({
+        success: false,
+        message: `Biometric device limit reached (${maxDevices}) for ${req.institution?.name || 'this institution'}.`
+      });
     }
 
     const cleanId = String(device_id).trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
@@ -1271,10 +1270,11 @@ router.post('/devices', protect, authorize('SuperAdmin'), async (req, res, next)
     }
     const exists = await BiometricDevice.findOne({ device_id: cleanId });
     if (exists) {
-      return res.status(400).json({ success: false, message: `Device ${cleanId} already exists` });
+      return res.status(400).json({ success: false, message: `Device ${cleanId} is already registered` });
     }
 
     const created = await BiometricDevice.create({
+      institution: req.institutionId,
       device_id: cleanId,
       name: (name !== undefined && name !== null && String(name).trim()) || `Gate Scanner ${cleanId}`
     });
@@ -1288,12 +1288,12 @@ router.post('/devices', protect, authorize('SuperAdmin'), async (req, res, next)
 // @route   PUT /api/biometric/devices/:deviceId/toggle
 // @desc    Remotely toggle fingerprint sensing ON/OFF, auto-attendance, cooldown, or pinned session
 // @access  Private (SuperAdmin, Teacher)
-router.put('/devices/:deviceId/toggle', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+router.put('/devices/:deviceId/toggle', protect, requireInstitution, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
     const deviceId = String(req.params.deviceId).trim().toUpperCase();
 
     const result = await withDeviceLock(deviceId, async () => {
-      const device = await BiometricDevice.findOne({ device_id: deviceId });
+      const device = await BiometricDevice.findOne({ institution: req.institutionId, device_id: deviceId });
       if (!device) {
         return { httpStatus: 404, body: { success: false, message: 'Biometric device not found' } };
       }
@@ -1336,15 +1336,12 @@ router.put('/devices/:deviceId/toggle', protect, authorize('SuperAdmin', 'Teache
 
       await device.save();
 
-      const enrolledCount = await FingerprintTemplate.countDocuments({ device_id: device.device_id });
+      const enrolledCount = await FingerprintTemplate.countDocuments({ institution: req.institutionId, device_id: device.device_id });
       const safeBroadcast = formatDevice(device, enrolledCount, { includeApiKey: false });
-      const responsePayload = formatDevice(device, enrolledCount, { includeApiKey: req.user.role === 'SuperAdmin' });
+      const responsePayload = formatDevice(device, enrolledCount, { includeApiKey: req.user.role === 'SuperAdmin' || req.user.role === 'PlatformAdmin' });
 
-      const io = getIO();
-      if (io) {
-        recordDeviceBroadcast(safeBroadcast);
-        io.to('GATE_MONITOR').emit('gate_device_updated', safeBroadcast);
-      }
+      recordDeviceBroadcast(safeBroadcast);
+      emitToInstitutionRoom(req.institutionId, 'GATE_MONITOR', 'gate_device_updated', safeBroadcast);
 
       return {
         httpStatus: 200,
@@ -1365,7 +1362,7 @@ router.put('/devices/:deviceId/toggle', protect, authorize('SuperAdmin', 'Teache
 // @route   POST /api/biometric/devices/:deviceId/enroll
 // @desc    Queue remote fingerprint enrollment on ESP32 for a student (supports Primary=1 & Backup=2 fingers)
 // @access  Private (SuperAdmin, Teacher)
-router.post('/devices/:deviceId/enroll', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+router.post('/devices/:deviceId/enroll', protect, requireInstitution, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
     const deviceId = String(req.params.deviceId).trim().toUpperCase();
     const { student_id, finger_index = 1, finger_label } = req.body || {};
@@ -1381,8 +1378,8 @@ router.post('/devices/:deviceId/enroll', protect, authorize('SuperAdmin', 'Teach
 
     const result = await withDeviceLock(deviceId, async () => {
       const [device, student] = await Promise.all([
-        BiometricDevice.findOne({ device_id: deviceId }),
-        Student.findById(student_id)
+        BiometricDevice.findOne({ institution: req.institutionId, device_id: deviceId }),
+        Student.findOne({ _id: student_id, institution: req.institutionId })
       ]);
 
       if (!device) {
@@ -1462,7 +1459,7 @@ router.post('/devices/:deviceId/enroll', protect, authorize('SuperAdmin', 'Teach
 
       await device.save();
 
-      const io = getIO();
+      const io = true;
       if (io) {
         const cmdPayload = {
           device_id: device.device_id,
@@ -1480,7 +1477,7 @@ router.post('/devices/:deviceId/enroll', protect, authorize('SuperAdmin', 'Teach
           queue_length: device.command_queue.length
         };
         recordCommandBroadcast(device.device_id, cmdPayload);
-        io.to('GATE_MONITOR').emit('gate_command_update', cmdPayload);
+        emitToInstitutionRoom(req.institutionId, 'GATE_MONITOR', 'gate_command_update', cmdPayload);
       }
 
       return {
@@ -1512,19 +1509,19 @@ router.post('/devices/:deviceId/enroll', protect, authorize('SuperAdmin', 'Teach
 // @route   DELETE /api/biometric/devices/:deviceId/templates/:studentId
 // @desc    Remove student's fingerprint mapping(s) (optional ?slot_id= or ?finger_index=) and queue DELETE on ESP32 R307S
 // @access  Private (SuperAdmin, Teacher)
-router.delete('/devices/:deviceId/templates/:studentId', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+router.delete('/devices/:deviceId/templates/:studentId', protect, requireInstitution, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
     const deviceId = String(req.params.deviceId).trim().toUpperCase();
     const { studentId } = req.params;
     const { slot_id, finger_index } = req.query;
 
     const result = await withDeviceLock(deviceId, async () => {
-      const device = await BiometricDevice.findOne({ device_id: deviceId });
+      const device = await BiometricDevice.findOne({ institution: req.institutionId, device_id: deviceId });
       if (!device) {
         return { httpStatus: 404, body: { success: false, message: 'Biometric device not found' } };
       }
 
-      const filter = { device_id: deviceId, student: studentId };
+      const filter = { institution: req.institutionId, device_id: deviceId, student: studentId };
       const parsedSlotId = parseStrictInt(slot_id);
       const parsedFingerIdx = parseStrictInt(finger_index);
       if (parsedSlotId !== null && parsedSlotId >= 1) {
@@ -1554,21 +1551,18 @@ router.delete('/devices/:deviceId/templates/:studentId', protect, authorize('Sup
       }
       await device.save();
 
-      const io = getIO();
-      if (io) {
-        const cmdPayload = {
-          device_id: device.device_id,
-          command_id: device.pending_command.command_id,
-          action: device.pending_command.action,
-          slot_id: device.pending_command.slot_id,
-          status: device.pending_command.status,
-          student_name: device.pending_command.student_name,
-          message: device.pending_command.message,
-          queue_length: device.command_queue.length
-        };
-        recordCommandBroadcast(device.device_id, cmdPayload);
-        io.to('GATE_MONITOR').emit('gate_command_update', cmdPayload);
-      }
+      const cmdPayload = {
+        device_id: device.device_id,
+        command_id: device.pending_command.command_id,
+        action: device.pending_command.action,
+        slot_id: device.pending_command.slot_id,
+        status: device.pending_command.status,
+        student_name: device.pending_command.student_name,
+        message: device.pending_command.message,
+        queue_length: device.command_queue.length
+      };
+      recordCommandBroadcast(device.device_id, cmdPayload);
+      emitToInstitutionRoom(req.institutionId, 'GATE_MONITOR', 'gate_command_update', cmdPayload);
 
       const slotList = templatesToRemove.map(t => `#${t.slot_id}`).join(', ');
       return {
@@ -1589,12 +1583,12 @@ router.delete('/devices/:deviceId/templates/:studentId', protect, authorize('Sup
 // @route   POST /api/biometric/devices/:deviceId/sync-slots
 // @desc    Queue SYNC_SLOTS audit/repair command on ESP32 to reconcile R307S flash with MongoDB
 // @access  Private (SuperAdmin, Teacher)
-router.post('/devices/:deviceId/sync-slots', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+router.post('/devices/:deviceId/sync-slots', protect, requireInstitution, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
     const deviceId = String(req.params.deviceId).trim().toUpperCase();
 
     const result = await withDeviceLock(deviceId, async () => {
-      const device = await BiometricDevice.findOne({ device_id: deviceId });
+      const device = await BiometricDevice.findOne({ institution: req.institutionId, device_id: deviceId });
       if (!device) {
         return { httpStatus: 404, body: { success: false, message: 'Biometric device not found' } };
       }
@@ -1633,23 +1627,20 @@ router.post('/devices/:deviceId/sync-slots', protect, authorize('SuperAdmin', 'T
       });
       await device.save();
 
-      const io = getIO();
-      if (io) {
-        const cmdPayload = {
-          device_id: device.device_id,
-          command_id: device.pending_command.command_id,
-          action: device.pending_command.action,
-          slot_id: null,
-          status: device.pending_command.status,
-          step: device.pending_command.step || 'WAITING_DEVICE',
-          progress: device.pending_command.progress || 15,
-          student_name: device.pending_command.student_name,
-          message: device.pending_command.message,
-          queue_length: device.command_queue.length
-        };
-        recordCommandBroadcast(device.device_id, cmdPayload);
-        io.to('GATE_MONITOR').emit('gate_command_update', cmdPayload);
-      }
+      const cmdPayload = {
+        device_id: device.device_id,
+        command_id: device.pending_command.command_id,
+        action: device.pending_command.action,
+        slot_id: null,
+        status: device.pending_command.status,
+        step: device.pending_command.step || 'WAITING_DEVICE',
+        progress: device.pending_command.progress || 15,
+        student_name: device.pending_command.student_name,
+        message: device.pending_command.message,
+        queue_length: device.command_queue.length
+      };
+      recordCommandBroadcast(device.device_id, cmdPayload);
+      emitToInstitutionRoom(req.institutionId, 'GATE_MONITOR', 'gate_command_update', cmdPayload);
 
       return {
         httpStatus: 200,
@@ -1670,7 +1661,7 @@ router.post('/devices/:deviceId/sync-slots', protect, authorize('SuperAdmin', 'T
 // @route   POST /api/biometric/devices/:deviceId/tray-command
 // @desc    Queue a remote motorized tray action (open, close, home, stop, nudge, or sync NVS state without moving)
 // @access  Private (SuperAdmin, Teacher)
-router.post('/devices/:deviceId/tray-command', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+router.post('/devices/:deviceId/tray-command', protect, requireInstitution, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
     const deviceId = String(req.params.deviceId).trim().toUpperCase();
     const allowedTrayActions = new Set([
@@ -1704,7 +1695,7 @@ router.post('/devices/:deviceId/tray-command', protect, authorize('SuperAdmin', 
     };
 
     const result = await withDeviceLock(deviceId, async () => {
-      const device = await BiometricDevice.findOne({ device_id: deviceId });
+      const device = await BiometricDevice.findOne({ institution: req.institutionId, device_id: deviceId });
       if (!device) {
         return { httpStatus: 404, body: { success: false, message: 'Biometric device not found' } };
       }
@@ -1769,23 +1760,20 @@ router.post('/devices/:deviceId/tray-command', protect, authorize('SuperAdmin', 
       }
       await device.save();
 
-      const io = getIO();
-      if (io) {
-        const cmdPayload = {
-          device_id: device.device_id,
-          command_id: device.pending_command.command_id,
-          action: device.pending_command.action,
-          slot_id: device.pending_command.slot_id,
-          status: device.pending_command.status,
-          step: device.pending_command.step || 'WAITING_DEVICE',
-          progress: device.pending_command.progress || 20,
-          student_name: device.pending_command.student_name,
-          message: device.pending_command.message,
-          queue_length: device.command_queue.length
-        };
-        recordCommandBroadcast(device.device_id, cmdPayload);
-        io.to('GATE_MONITOR').emit('gate_command_update', cmdPayload);
-      }
+      const cmdPayload = {
+        device_id: device.device_id,
+        command_id: device.pending_command.command_id,
+        action: device.pending_command.action,
+        slot_id: device.pending_command.slot_id,
+        status: device.pending_command.status,
+        step: device.pending_command.step || 'WAITING_DEVICE',
+        progress: device.pending_command.progress || 20,
+        student_name: device.pending_command.student_name,
+        message: device.pending_command.message,
+        queue_length: device.command_queue.length
+      };
+      recordCommandBroadcast(device.device_id, cmdPayload);
+      emitToInstitutionRoom(req.institutionId, 'GATE_MONITOR', 'gate_command_update', cmdPayload);
 
       return {
         httpStatus: 200,
@@ -1806,12 +1794,12 @@ router.post('/devices/:deviceId/tray-command', protect, authorize('SuperAdmin', 
 // @route   POST /api/biometric/devices/:deviceId/reboot
 // @desc    Queue remote ESP32 software reboot command
 // @access  Private (SuperAdmin, Teacher)
-router.post('/devices/:deviceId/reboot', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+router.post('/devices/:deviceId/reboot', protect, requireInstitution, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
     const deviceId = String(req.params.deviceId).trim().toUpperCase();
 
     const result = await withDeviceLock(deviceId, async () => {
-      const device = await BiometricDevice.findOne({ device_id: deviceId });
+      const device = await BiometricDevice.findOne({ institution: req.institutionId, device_id: deviceId });
       if (!device) {
         return { httpStatus: 404, body: { success: false, message: 'Biometric device not found' } };
       }
@@ -1843,23 +1831,20 @@ router.post('/devices/:deviceId/reboot', protect, authorize('SuperAdmin', 'Teach
       });
       await device.save();
 
-      const io = getIO();
-      if (io) {
-        const cmdPayload = {
-          device_id: device.device_id,
-          command_id: device.pending_command.command_id,
-          action: 'REBOOT',
-          slot_id: null,
-          status: 'PENDING',
-          step: 'REBOOTING',
-          progress: 50,
-          student_name: device.pending_command.student_name,
-          message: device.pending_command.message,
-          queue_length: device.command_queue.length
-        };
-        recordCommandBroadcast(device.device_id, cmdPayload);
-        io.to('GATE_MONITOR').emit('gate_command_update', cmdPayload);
-      }
+      const cmdPayload = {
+        device_id: device.device_id,
+        command_id: device.pending_command.command_id,
+        action: 'REBOOT',
+        slot_id: null,
+        status: 'PENDING',
+        step: 'REBOOTING',
+        progress: 50,
+        student_name: device.pending_command.student_name,
+        message: device.pending_command.message,
+        queue_length: device.command_queue.length
+      };
+      recordCommandBroadcast(device.device_id, cmdPayload);
+      emitToInstitutionRoom(req.institutionId, 'GATE_MONITOR', 'gate_command_update', cmdPayload);
 
       return {
         httpStatus: 200,
@@ -1880,17 +1865,17 @@ router.post('/devices/:deviceId/reboot', protect, authorize('SuperAdmin', 'Teach
 // @route   POST /api/biometric/devices/:deviceId/clear-all
 // @desc    Queue CLEAR_ALL command to erase all stored prints on R307S sensor & DB mappings
 // @access  Private (SuperAdmin only)
-router.post('/devices/:deviceId/clear-all', protect, authorize('SuperAdmin'), async (req, res, next) => {
+router.post('/devices/:deviceId/clear-all', protect, requireInstitution, authorize('SuperAdmin'), async (req, res, next) => {
   try {
     const deviceId = String(req.params.deviceId).trim().toUpperCase();
 
     const result = await withDeviceLock(deviceId, async () => {
-      const device = await BiometricDevice.findOne({ device_id: deviceId });
+      const device = await BiometricDevice.findOne({ institution: req.institutionId, device_id: deviceId });
       if (!device) {
         return { httpStatus: 404, body: { success: false, message: 'Biometric device not found' } };
       }
 
-      await FingerprintTemplate.deleteMany({ device_id: deviceId });
+      await FingerprintTemplate.deleteMany({ institution: req.institutionId, device_id: deviceId });
       device.command_queue = [];
       device.pending_command = buildCommandPayload({
         action: 'CLEAR_ALL',
@@ -1901,22 +1886,19 @@ router.post('/devices/:deviceId/clear-all', protect, authorize('SuperAdmin'), as
       });
       await device.save();
 
-      const io = getIO();
-      if (io) {
-        const cmdPayload = {
-          device_id: device.device_id,
-          command_id: device.pending_command.command_id,
-          action: 'CLEAR_ALL',
-          slot_id: null,
-          status: 'PENDING',
-          student_name: 'All Templates',
-          message: device.pending_command.message,
-          enrolled_count: 0,
-          queue_length: 0
-        };
-        recordCommandBroadcast(device.device_id, cmdPayload);
-        io.to('GATE_MONITOR').emit('gate_command_update', cmdPayload);
-      }
+      const cmdPayload = {
+        device_id: device.device_id,
+        command_id: device.pending_command.command_id,
+        action: 'CLEAR_ALL',
+        slot_id: null,
+        status: 'PENDING',
+        student_name: 'All Templates',
+        message: device.pending_command.message,
+        enrolled_count: 0,
+        queue_length: 0
+      };
+      recordCommandBroadcast(device.device_id, cmdPayload);
+      emitToInstitutionRoom(req.institutionId, 'GATE_MONITOR', 'gate_command_update', cmdPayload);
 
       return {
         httpStatus: 200,
@@ -1937,12 +1919,12 @@ router.post('/devices/:deviceId/clear-all', protect, authorize('SuperAdmin'), as
 // @route   POST /api/biometric/devices/:deviceId/cancel-command
 // @desc    Cancel active pending/stuck enrollment or delete command (promotes next queued command unless clear_queue=true)
 // @access  Private (SuperAdmin, Teacher)
-router.post('/devices/:deviceId/cancel-command', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+router.post('/devices/:deviceId/cancel-command', protect, requireInstitution, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
     const deviceId = String(req.params.deviceId).trim().toUpperCase();
 
     const result = await withDeviceLock(deviceId, async () => {
-      const device = await BiometricDevice.findOne({ device_id: deviceId });
+      const device = await BiometricDevice.findOne({ institution: req.institutionId, device_id: deviceId });
       if (!device) {
         return { httpStatus: 404, body: { success: false, message: 'Biometric device not found' } };
       }
@@ -1980,29 +1962,26 @@ router.post('/devices/:deviceId/cancel-command', protect, authorize('SuperAdmin'
       const promoted = promoteNextCommand(device);
       await device.save();
 
-      const io = getIO();
-      if (io) {
-        const cmdPayload = promoted ? {
-          device_id: device.device_id,
-          command_id: device.pending_command.command_id,
-          action: device.pending_command.action,
-          slot_id: device.pending_command.slot_id,
-          status: device.pending_command.status,
-          student_name: device.pending_command.student_name,
-          message: device.pending_command.message,
-          queue_length: device.command_queue.length
-        } : {
-          device_id: device.device_id,
-          command_id: '',
-          action: 'NONE',
-          slot_id: null,
-          status: 'IDLE',
-          message: 'Cancelled by user',
-          queue_length: 0
-        };
-        recordCommandBroadcast(device.device_id, cmdPayload);
-        io.to('GATE_MONITOR').emit('gate_command_update', cmdPayload);
-      }
+      const cmdPayload = promoted ? {
+        device_id: device.device_id,
+        command_id: device.pending_command.command_id,
+        action: device.pending_command.action,
+        slot_id: device.pending_command.slot_id,
+        status: device.pending_command.status,
+        student_name: device.pending_command.student_name,
+        message: device.pending_command.message,
+        queue_length: device.command_queue.length
+      } : {
+        device_id: device.device_id,
+        command_id: '',
+        action: 'NONE',
+        slot_id: null,
+        status: 'IDLE',
+        message: 'Cancelled by user',
+        queue_length: 0
+      };
+      recordCommandBroadcast(device.device_id, cmdPayload);
+      emitToInstitutionRoom(req.institutionId, 'GATE_MONITOR', 'gate_command_update', cmdPayload);
 
       return {
         httpStatus: 200,
@@ -2022,10 +2001,14 @@ router.post('/devices/:deviceId/cancel-command', protect, authorize('SuperAdmin'
 // @route   GET /api/biometric/templates/:deviceId
 // @desc    Get all enrolled fingerprint templates for a device
 // @access  Private (SuperAdmin, Teacher)
-router.get('/templates/:deviceId', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+router.get('/templates/:deviceId', protect, requireInstitution, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
     const deviceId = String(req.params.deviceId).trim().toUpperCase();
-    const templates = await FingerprintTemplate.find({ device_id: deviceId })
+    const device = await BiometricDevice.findOne({ institution: req.institutionId, device_id: deviceId }).select('_id').lean();
+    if (!device) {
+      return res.status(404).json({ success: false, message: 'Biometric device not found' });
+    }
+    const templates = await FingerprintTemplate.find({ institution: req.institutionId, device_id: deviceId })
       .populate('student', 'name roll_number class_level status')
       .sort({ slot_id: 1 });
 
@@ -2038,13 +2021,13 @@ router.get('/templates/:deviceId', protect, authorize('SuperAdmin', 'Teacher'), 
 // @route   GET /api/biometric/logs
 // @desc    Get gate entry/exit logs & daily summary (Student sees only own logs)
 // @access  Private (All authenticated roles)
-router.get('/logs', protect, async (req, res, next) => {
+router.get('/logs', protect, requireInstitution, async (req, res, next) => {
   try {
     const ist = getISTParts();
     const { date, class_level, event_type, search, limit = 200 } = req.query;
     const targetDate = typeof date === 'string' && date.trim() ? date.trim().split('T')[0] : ist.dateStr;
 
-    const query = {};
+    const query = { institution: req.institutionId };
     if (req.user.role === 'Student') {
       if (!req.user.studentProfile) {
         return res.json({
@@ -2067,9 +2050,8 @@ router.get('/logs', protect, async (req, res, next) => {
 
     const limitNum = Math.min(500, Math.max(1, parseInt(limit, 10) || 200));
 
-    // Push class & search filters into MongoDB before .limit() for accurate pagination & speed
     if (req.user.role !== 'Student') {
-      const studentFilter = {};
+      const studentFilter = { institution: req.institutionId };
       if (typeof class_level === 'string' && class_level.trim() && class_level.trim().toUpperCase() !== 'ALL') {
         studentFilter.class_level = class_level.trim().toUpperCase();
       }
@@ -2080,15 +2062,15 @@ router.get('/logs', protect, async (req, res, next) => {
           { roll_number: { $regex: escaped, $options: 'i' } }
         ];
       }
-      if (Object.keys(studentFilter).length > 0) {
+      if (Object.keys(studentFilter).length > 1) {
         const matchingStudents = await Student.find(studentFilter).select('_id').lean();
         query.student = { $in: matchingStudents.map(s => s._id) };
       }
     }
 
     const statsQuery = req.user.role === 'Student'
-      ? { student: req.user.studentProfile, date: targetDate }
-      : { date: targetDate };
+      ? { institution: req.institutionId, student: req.user.studentProfile, date: targetDate }
+      : { institution: req.institutionId, date: targetDate };
 
     // Execute log fetch and lean daily stats scan in parallel
     const [logs, dayLogs] = await Promise.all([

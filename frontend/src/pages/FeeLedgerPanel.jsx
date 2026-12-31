@@ -86,7 +86,7 @@ const CustomFeeTooltip = ({ active, payload, chartTab }) => {
 };
 
 const FeeLedgerPanel = () => {
-  const { user } = useAuth();
+  const { user, isCampusAdmin } = useAuth();
   
   const [ledgers, setLedgers] = useState([]);
   const [stats, setStats] = useState({
@@ -191,7 +191,7 @@ const FeeLedgerPanel = () => {
           : 'limit=2000&status=Active';
         const [studentsRes, statsRes, modeRes] = await Promise.all([
           axios.get(`/api/students?${studentParams}`),
-          user?.role === 'SuperAdmin' ? axios.get('/api/fees/stats') : Promise.resolve(null),
+          isCampusAdmin ? axios.get('/api/fees/stats') : Promise.resolve(null),
           axios.get('/api/system/billing-mode').catch(() => null)
         ]);
 
@@ -445,7 +445,7 @@ const FeeLedgerPanel = () => {
                 {campusBillingMode}
               </span>
             </div>
-            {user.role === 'SuperAdmin' ? (
+            {isCampusAdmin ? (
               <div className="flex gap-1.5 bg-dark-900 p-1 rounded-lg border border-dark-800">
                 {['prepaid', 'postpaid'].map((m) => (
                   <button
@@ -476,7 +476,7 @@ const FeeLedgerPanel = () => {
       {user.role !== 'Student' && (
         <div className="space-y-6">
           {/* SuperAdmin analytics panel */}
-          {user.role === 'SuperAdmin' && (
+          {isCampusAdmin && (
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-stretch">
               {/* Financial stats widgets */}
               <div className="lg:col-span-2 grid grid-cols-1 md:grid-cols-3 gap-4">

@@ -6,14 +6,14 @@ import { sendEmail, verifyMailConfig, buildMailFrom } from '../services/mailServ
 import { getISTParts } from '../services/attendanceSync.js';
 import { runScheduledCatchUp } from '../services/cron.js';
 import { escapeHtml } from '../utils/html.js';
-import { protect, authorize } from '../middleware/auth.js';
+import { protect, authorize, requireInstitution } from '../middleware/auth.js';
 import { getCampusBillingMode, evaluateStudentCurrentFeeStatus } from '../services/billingService.js';
 import Student from '../models/Student.js';
 import User from '../models/User.js';
 import FeeLedger from '../models/FeeLedger.js';
 import Subject from '../models/Subject.js';
 import ClassLevel from '../models/ClassLevel.js';
-import { getIO } from '../config/socket.js';
+import { emitToInstitutionRoom } from '../config/socket.js';
 import { createLogger } from '../utils/logger.js';
 
 const mailLog = createLogger('MAIL');
@@ -25,10 +25,10 @@ const MONTH_NAMES = [
   'July', 'August', 'September', 'October', 'November', 'December'
 ];
 
-const batchFetchUserEmails = async (studentIds) => {
+const batchFetchUserEmails = async (studentIds, institutionId) => {
   const map = new Map();
   if (!studentIds || studentIds.length === 0) return map;
-  const users = await User.find({ studentProfile: { $in: studentIds } })
+  const users = await User.find({ institution: institutionId, studentProfile: { $in: studentIds } })
     .select('studentProfile email')
     .lean();
   for (const u of users) {
@@ -67,14 +67,14 @@ const runWithConcurrency = async (items, limit, worker) => {
 // @desc    Get core system metrics and connection status
 // @route   GET /api/automations/status
 // @access  Private (SuperAdmin only)
-router.get('/status', protect, authorize('SuperAdmin'), async (req, res, next) => {
+router.get('/status', protect, requireInstitution, authorize('SuperAdmin'), async (req, res, next) => {
   try {
     const dbStatus = mongoose.connection.readyState === 1 ? 'Operational (Connected)' : 'Disconnected';
     const [studentCount, ledgerCount, subjectCount, classCount, mailerStatus] = await Promise.all([
-      Student.countDocuments(),
-      FeeLedger.countDocuments(),
-      Subject.countDocuments(),
-      ClassLevel.countDocuments(),
+      Student.countDocuments({ institution: req.institutionId }),
+      FeeLedger.countDocuments({ institution: req.institutionId }),
+      Subject.countDocuments({ institution: req.institutionId }),
+      ClassLevel.countDocuments({ institution: req.institutionId }),
       verifyMailConfig()
     ]);
 
@@ -107,18 +107,19 @@ router.get('/status', protect, authorize('SuperAdmin'), async (req, res, next) =
 // @desc    Manually trigger Tuition Fee Reminder Nagging email alert
 // @route   POST /api/automations/trigger-fee-nag
 // @access  Private (SuperAdmin only)
-router.post('/trigger-fee-nag', protect, authorize('SuperAdmin'), async (req, res, next) => {
+router.post('/trigger-fee-nag', protect, requireInstitution, authorize('SuperAdmin'), async (req, res, next) => {
   try {
+    const instName = req.institution?.name || 'EduStride';
     const ist = getISTParts();
     const [campusBillingMode, activeStudents] = await Promise.all([
-      getCampusBillingMode(),
-      Student.find({ status: 'Active', is_free_tier: { $ne: true } }).lean()
+      getCampusBillingMode(req.institutionId),
+      Student.find({ institution: req.institutionId, status: 'Active', is_free_tier: { $ne: true } }).lean()
     ]);
 
     const activeIds = activeStudents.map(s => s._id);
     const [ledgers, userEmails] = await Promise.all([
-      activeIds.length > 0 ? FeeLedger.find({ student_id: { $in: activeIds } }).lean() : [],
-      batchFetchUserEmails(activeIds)
+      activeIds.length > 0 ? FeeLedger.find({ institution: req.institutionId, student_id: { $in: activeIds } }).lean() : [],
+      batchFetchUserEmails(activeIds, req.institutionId)
     ]);
     const ledgerByStudentId = new Map(ledgers.map(l => [String(l.student_id), l]));
 
@@ -156,10 +157,10 @@ router.post('/trigger-fee-nag', protect, authorize('SuperAdmin'), async (req, re
         : `tuition fee of ₹${monthlyFee}`;
 
       const mailOptions = {
-        from: buildMailFrom('EduStride Admin'),
+        from: buildMailFrom(`${instName} Admin`),
         to: parentEmail,
         subject: `Urgent: Tuition Fee Outstanding for ${student.name} - ${billingMonthName}`,
-        text: `Dear ${student.parent_name},\n\nThis is a friendly reminder (${billingTypeNote}) that the ${amountClause} for ${student.name} (Class ${student.class_level}, Roll No ${student.roll_number}) for the month of ${billingMonthName} is currently ${statusLabel}. Please clear the outstanding balance via the student portal at edustride.in at your earliest convenience.\n\nBest regards,\nEduStride Administration`
+        text: `Dear ${student.parent_name},\n\nThis is a friendly reminder (${billingTypeNote}) that the ${amountClause} for ${student.name} (Class ${student.class_level}, Roll No ${student.roll_number}) for the month of ${billingMonthName} is currently ${statusLabel}. Please clear the outstanding balance via the student portal at edustride.in at your earliest convenience.\n\nBest regards,\n${instName} Administration`
       };
 
       try {
@@ -185,10 +186,11 @@ router.post('/trigger-fee-nag', protect, authorize('SuperAdmin'), async (req, re
 // @desc    Manually trigger Weekly Low Attendance Warnings scanner
 // @route   POST /api/automations/trigger-attendance-alert
 // @access  Private (SuperAdmin only)
-router.post('/trigger-attendance-alert', protect, authorize('SuperAdmin'), async (req, res, next) => {
+router.post('/trigger-attendance-alert', protect, requireInstitution, authorize('SuperAdmin'), async (req, res, next) => {
   try {
+    const instName = req.institution?.name || 'EduStride';
     const currentMonthStr = getISTParts().monthStr;
-    const students = await Student.find({ status: 'Active' });
+    const students = await Student.find({ institution: req.institutionId, status: 'Active' });
 
     const flagged = [];
     for (const student of students) {
@@ -201,7 +203,7 @@ router.post('/trigger-attendance-alert', protect, authorize('SuperAdmin'), async
       }
     }
 
-    const userEmails = await batchFetchUserEmails(flagged.map(item => item.student._id));
+    const userEmails = await batchFetchUserEmails(flagged.map(item => item.student._id), req.institutionId);
 
     let sentCount = 0;
     let skippedCount = 0;
@@ -215,10 +217,10 @@ router.post('/trigger-attendance-alert', protect, authorize('SuperAdmin'), async
       }
 
       const mailOptions = {
-        from: buildMailFrom('EduStride Academic Office'),
+        from: buildMailFrom(`${instName} Academic Office`),
         to: parentEmail,
         subject: `Alert: Low Attendance Notice - ${student.name}`,
-        text: `Dear ${student.parent_name},\n\nWe are writing to inform you that your ward, ${student.name} (Class ${student.class_level}, Roll No ${student.roll_number}), has a running attendance rate of ${rate.toFixed(1)}% for this month. This is below the required 75% threshold.\n\nPlease ensure they attend regular sessions. You can monitor daily attendance details on the student portal at edustride.in. Feel free to contact the class teacher if you have any queries.\n\nBest regards,\nEduStride Academic Office`
+        text: `Dear ${student.parent_name},\n\nWe are writing to inform you that your ward, ${student.name} (Class ${student.class_level}, Roll No ${student.roll_number}), has a running attendance rate of ${rate.toFixed(1)}% for this month. This is below the required 75% threshold.\n\nPlease ensure they attend regular sessions. You can monitor daily attendance details on the student portal at edustride.in. Feel free to contact the class teacher if you have any queries.\n\nBest regards,\n${instName} Academic Office`
       };
 
       try {
@@ -244,8 +246,9 @@ router.post('/trigger-attendance-alert', protect, authorize('SuperAdmin'), async
 // @desc    Manually trigger Monthly Student Progress Report mail and whatsapp dispatch
 // @route   POST /api/automations/trigger-progress-report
 // @access  Private (SuperAdmin only)
-router.post('/trigger-progress-report', protect, authorize('SuperAdmin'), async (req, res, next) => {
+router.post('/trigger-progress-report', protect, requireInstitution, authorize('SuperAdmin'), async (req, res, next) => {
   try {
+    const instName = req.institution?.name || 'EduStride';
     const { target, class_level, student_id } = req.body || {};
 
     const ist = getISTParts();
@@ -253,30 +256,29 @@ router.post('/trigger-progress-report', protect, authorize('SuperAdmin'), async 
     const currentMonthName = MONTH_NAMES[Number(ist.dateStr.slice(5, 7)) - 1];
     const currentMonthStr = ist.monthStr;
 
-    // Filter recipients based on validated parameters
     let recipients = [];
     if (target === 'class') {
       if (typeof class_level !== 'string' || !class_level.trim()) {
         res.status(400);
         throw new Error('Please specify a valid class_level');
       }
-      recipients = await Student.find({ class_level: class_level.trim().toUpperCase(), status: 'Active' });
+      recipients = await Student.find({ institution: req.institutionId, class_level: class_level.trim().toUpperCase(), status: 'Active' });
     } else if (target === 'student') {
       if (typeof student_id !== 'string' || !student_id.trim()) {
         res.status(400);
         throw new Error('Please specify a valid student_id');
       }
-      const student = await Student.findById(student_id);
+      const student = await Student.findOne({ _id: student_id, institution: req.institutionId });
       if (!student) {
         res.status(404);
         throw new Error('Student not found');
       }
       recipients = [student];
     } else {
-      recipients = await Student.find({ status: 'Active' });
+      recipients = await Student.find({ institution: req.institutionId, status: 'Active' });
     }
 
-    const userEmails = await batchFetchUserEmails(recipients.map(s => s._id));
+    const userEmails = await batchFetchUserEmails(recipients.map(s => s._id), req.institutionId);
 
     const logs = [];
     let sentCount = 0;
@@ -356,13 +358,13 @@ router.post('/trigger-progress-report', protect, authorize('SuperAdmin'), async 
       let emailSent = false;
       if (parentEmail) {
         const mailOptions = {
-          from: buildMailFrom('EduStride Academic Office'),
+          from: buildMailFrom(`${instName} Academic Office`),
           to: parentEmail,
           subject: `Monthly Progress Report: ${student.name} - ${currentMonthName} ${currentYear}`,
           html: `
             <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #e2e8f0; border-radius: 12px; background-color: #ffffff; color: #1a202c;">
               <div style="text-align: center; border-bottom: 2px solid #6366f1; padding-bottom: 15px; margin-bottom: 20px;">
-                <h2 style="color: #4f46e5; margin: 0; font-size: 22px;">EduStride Student Progress Report</h2>
+                <h2 style="color: #4f46e5; margin: 0; font-size: 22px;">${escapeHtml(instName)} Student Progress Report</h2>
                 <p style="color: #718096; margin: 5px 0 0 0; font-size: 14px;">Report Period: ${currentMonthName} ${currentYear}</p>
               </div>
               
@@ -457,8 +459,9 @@ router.post('/trigger-progress-report', protect, authorize('SuperAdmin'), async 
 // @desc    Send custom announcement email class-wise or student-wise
 // @route   POST /api/automations/send-custom-email
 // @access  Private (SuperAdmin only)
-router.post('/send-custom-email', protect, authorize('SuperAdmin'), async (req, res, next) => {
+router.post('/send-custom-email', protect, requireInstitution, authorize('SuperAdmin'), async (req, res, next) => {
   try {
+    const instName = req.institution?.name || 'EduStride';
     const { target, class_level, student_id, subject, body } = req.body || {};
 
     if (typeof subject !== 'string' || !subject.trim() || typeof body !== 'string' || !body.trim()) {
@@ -472,7 +475,7 @@ router.post('/send-custom-email', protect, authorize('SuperAdmin'), async (req, 
 
     if (isAllCampus) {
       cleanClassLevel = 'ALL';
-      recipients = await Student.find({ status: 'Active', class_level: { $ne: 'GRADUATED' } });
+      recipients = await Student.find({ institution: req.institutionId, status: 'Active', class_level: { $ne: 'GRADUATED' } });
       if (recipients.length === 0) {
         res.status(404);
         throw new Error('No active students found across campus');
@@ -483,7 +486,7 @@ router.post('/send-custom-email', protect, authorize('SuperAdmin'), async (req, 
         throw new Error('Please specify a valid class_level');
       }
       cleanClassLevel = class_level.trim().toUpperCase();
-      const students = await Student.find({ class_level: cleanClassLevel, status: 'Active' });
+      const students = await Student.find({ institution: req.institutionId, class_level: cleanClassLevel, status: 'Active' });
       if (students.length === 0) {
         res.status(404);
         throw new Error(`No active students found in Class ${cleanClassLevel}`);
@@ -494,7 +497,7 @@ router.post('/send-custom-email', protect, authorize('SuperAdmin'), async (req, 
         res.status(400);
         throw new Error('Please specify a valid student_id');
       }
-      const student = await Student.findById(student_id);
+      const student = await Student.findOne({ _id: student_id, institution: req.institutionId });
       if (!student) {
         res.status(404);
         throw new Error('Student not found');
@@ -505,7 +508,7 @@ router.post('/send-custom-email', protect, authorize('SuperAdmin'), async (req, 
       throw new Error('Invalid send target. Must be all, class, or student');
     }
 
-    const userEmails = await batchFetchUserEmails(recipients.map(s => s._id));
+    const userEmails = await batchFetchUserEmails(recipients.map(s => s._id), req.institutionId);
     const safeBodyHtml = escapeHtml(body);
 
     let sentCount = 0;
@@ -526,14 +529,14 @@ router.post('/send-custom-email', protect, authorize('SuperAdmin'), async (req, 
 
       try {
         await sendEmail({
-          from: buildMailFrom('EduStride Admin'),
+          from: buildMailFrom(`${instName} Admin`),
           to: parentEmail,
           subject: subject.trim(),
-          text: `Dear ${student.parent_name},\n\n${body}\n\nBest regards,\nEduStride Administration`,
+          text: `Dear ${student.parent_name},\n\n${body}\n\nBest regards,\n${instName} Administration`,
           html: `
             <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #e2e8f0; border-radius: 12px; background-color: #ffffff; color: #1a202c;">
               <div style="text-align: center; border-bottom: 2px solid #6366f1; padding-bottom: 15px; margin-bottom: 20px;">
-                <h2 style="color: #4f46e5; margin: 0; font-size: 22px;">EduStride Academic Announcement</h2>
+                <h2 style="color: #4f46e5; margin: 0; font-size: 22px;">${escapeHtml(instName)} Academic Announcement</h2>
               </div>
               
               <p>Dear <strong>${safeParentName}</strong> (Parent of ${safeStudentName}),</p>
@@ -567,23 +570,20 @@ router.post('/send-custom-email', protect, authorize('SuperAdmin'), async (req, 
 
     mailLog.info('Custom email dispatch complete', { target: isAllCampus ? 'all' : target, sent: sentCount, skipped: skippedCount, failed: failedCount, total: recipients.length });
 
-    // Emit real-time notification socket event
-    const io = getIO();
-    if (io) {
-      const noticePayload = {
-        subject: subject.trim(),
-        body,
-        target: isAllCampus ? 'all' : target,
-        class_level: isAllCampus ? 'ALL' : (target === 'class' ? cleanClassLevel : 'Personal'),
-        timestamp: new Date()
-      };
-      if (isAllCampus) {
-        io.to('ALL').emit('new_notice', noticePayload);
-      } else if (target === 'class' && cleanClassLevel) {
-        io.to(cleanClassLevel).emit('new_notice', noticePayload);
-      } else if (target === 'student' && recipients[0]) {
-        io.to(`USER_${recipients[0]._id}`).emit('new_notice', noticePayload);
-      }
+    // Emit real-time notification socket event strictly inside caller's institution
+    const noticePayload = {
+      subject: subject.trim(),
+      body,
+      target: isAllCampus ? 'all' : target,
+      class_level: isAllCampus ? 'ALL' : (target === 'class' ? cleanClassLevel : 'Personal'),
+      timestamp: new Date()
+    };
+    if (isAllCampus) {
+      emitToInstitutionRoom(req.institutionId, 'ALL', 'new_notice', noticePayload);
+    } else if (target === 'class' && cleanClassLevel) {
+      emitToInstitutionRoom(req.institutionId, cleanClassLevel, 'new_notice', noticePayload);
+    } else if (target === 'student' && recipients[0]) {
+      emitToInstitutionRoom(req.institutionId, `USER_${recipients[0]._id}`, 'new_notice', noticePayload);
     }
 
     res.json({

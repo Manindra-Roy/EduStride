@@ -10,9 +10,9 @@ import ClassLevel from '../models/ClassLevel.js';
 import SpecialBatch from '../models/SpecialBatch.js';
 import GateEntryLog from '../models/GateEntryLog.js';
 import FingerprintTemplate from '../models/FingerprintTemplate.js';
-import { protect, authorize } from '../middleware/auth.js';
+import { protect, authorize, requireInstitution } from '../middleware/auth.js';
 import { deleteFromCloud } from '../services/cloudStorage.js';
-import { getIO, disconnectUserSockets } from '../config/socket.js';
+import { getIO, disconnectUserSockets, emitToInstitutionRoom } from '../config/socket.js';
 import {
   getISTParts,
   makeSheetLockKey,
@@ -42,6 +42,7 @@ const syncLog = createLogger('SYNC');
 const gateLog = createLogger('GATE');
 
 const router = express.Router();
+router.use(protect, requireInstitution);
 const DAYS_OF_WEEK_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 const MONTH_NAMES = [
   'January', 'February', 'March', 'April', 'May', 'June',
@@ -71,10 +72,11 @@ const buildEmptyMonths = () => MONTH_NAMES.map(m => ({
 }));
 
 // Helper to initialize 12-month ledger for a student (queries unique student_id, uses IST year)
-const initializeFeeLedger = async (studentId, year = Number(getISTParts().dateStr.slice(0, 4))) => {
+const initializeFeeLedger = async (studentId, institutionId, year = Number(getISTParts().dateStr.slice(0, 4))) => {
   const exists = await FeeLedger.findOne({ student_id: studentId });
   if (!exists) {
     await FeeLedger.create({
+      institution: institutionId,
       student_id: studentId,
       year,
       months: buildEmptyMonths()
@@ -118,12 +120,12 @@ router.get('/', protect, async (req, res, next) => {
       : '';
     const cleanStatus = typeof status === 'string' && status.trim() ? status.trim() : '';
 
-    const query = {};
+    const query = { institution: req.institutionId };
 
     // Enforce class isolation for Student role
     if (req.user.role === 'Student') {
       if (req.user.studentProfile) {
-        const selfStudent = await Student.findById(req.user.studentProfile);
+        const selfStudent = await Student.findOne({ _id: req.user.studentProfile, institution: req.institutionId });
         if (!selfStudent) {
           return res.json({ success: true, count: 0, pages: 1, data: [] });
         }
@@ -159,7 +161,7 @@ router.get('/', protect, async (req, res, next) => {
       }
     }
 
-    const [ist, campusBillingMode] = [getISTParts(), await getCampusBillingMode()];
+    const [ist, campusBillingMode] = [getISTParts(), await getCampusBillingMode(req.institutionId)];
 
     const pageNum = Math.max(1, parseInt(page, 10) || 1);
     const limitNum = Math.min(5000, Math.max(1, parseInt(limit, 10) || 10));
@@ -182,7 +184,7 @@ router.get('/', protect, async (req, res, next) => {
         .lean();
       const candIds = candidates.filter(s => !s.is_free_tier).map(s => s._id);
       if (candIds.length > 0) {
-        const ledgers = await FeeLedger.find({ student_id: { $in: candIds } }).lean();
+        const ledgers = await FeeLedger.find({ institution: req.institutionId, student_id: { $in: candIds } }).lean();
         ledgers.forEach(l => ledgerMap.set(l.student_id.toString(), l));
       }
       const matched = candidates.filter(s => {
@@ -208,7 +210,7 @@ router.get('/', protect, async (req, res, next) => {
         .map(s => s._id);
 
       if (ledgerTargetIds.length > 0) {
-        const ledgers = await FeeLedger.find({ student_id: { $in: ledgerTargetIds } }).lean();
+        const ledgers = await FeeLedger.find({ institution: req.institutionId, student_id: { $in: ledgerTargetIds } }).lean();
         ledgers.forEach(l => ledgerMap.set(l.student_id.toString(), l));
       }
     }
@@ -281,7 +283,7 @@ router.get('/', protect, async (req, res, next) => {
 router.get('/promote/batches', protect, authorize('SuperAdmin'), async (req, res, next) => {
   try {
     const batches = await Student.aggregate([
-      { $match: { 'academic_history.promotion_batch_id': { $exists: true, $ne: '' } } },
+      { $match: { institution: req.institutionId, 'academic_history.promotion_batch_id': { $exists: true, $ne: '' } } },
       { $unwind: '$academic_history' },
       { $match: { 'academic_history.promotion_batch_id': { $exists: true, $ne: '' } } },
       {
@@ -343,15 +345,15 @@ router.get('/:id', protect, async (req, res, next) => {
       throw new Error('Not authorized to access other student profiles');
     }
 
-    const student = await Student.findById(req.params.id);
+    const student = await Student.findOne({ _id: req.params.id, institution: req.institutionId });
     if (!student) {
       res.status(404);
       throw new Error('Student not found');
     }
 
     const [ledger, campusBillingMode] = await Promise.all([
-      FeeLedger.findOne({ student_id: student._id }),
-      getCampusBillingMode()
+      FeeLedger.findOne({ institution: req.institutionId, student_id: student._id }),
+      getCampusBillingMode(req.institutionId)
     ]);
     const evalFee = evaluateStudentCurrentFeeStatus(student, ledger, campusBillingMode);
 
@@ -397,10 +399,17 @@ router.post('/', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, n
     }
 
     const cleanClassLevel = class_level.trim().toUpperCase();
-    const classExists = await ClassLevel.exists({ name: cleanClassLevel });
+    const classExists = await ClassLevel.exists({ institution: req.institutionId, name: cleanClassLevel });
     if (!classExists) {
       res.status(400);
       throw new Error(`Class level '${cleanClassLevel}' does not exist`);
+    }
+
+    const activeCount = await Student.countDocuments({ institution: req.institutionId, status: 'Active' });
+    const maxStudents = req.institution?.limits?.max_students ?? 500;
+    if ((status || 'Active') === 'Active' && activeCount >= maxStudents) {
+      res.status(403);
+      throw new Error(`Student limit reached (${maxStudents}) for ${req.institution?.name || 'this institution'}. Upgrade plan to enroll more.`);
     }
 
     // Generate a temporary unique roll number since it will be auto-recalculated
@@ -433,6 +442,7 @@ router.post('/', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, n
     }
 
     const student = await Student.create({
+      institution: req.institutionId,
       name,
       roll_number: uniqueTempRoll,
       class_level: cleanClassLevel,
@@ -448,14 +458,9 @@ router.post('/', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, n
       fee_billing_mode: cleanBillingMode
     });
 
-    // Auto-create FeeLedger
-    await initializeFeeLedger(student._id);
-
-    // Recalculate roll numbers for the class level
-    await recalculateRollNumbers(cleanClassLevel);
-
-    // Fetch the updated student profile with the correct roll number
-    const updatedStudent = await Student.findById(student._id);
+    await initializeFeeLedger(student._id, req.institutionId);
+    await recalculateRollNumbers(cleanClassLevel, req.institutionId);
+    const updatedStudent = await Student.findOne({ _id: student._id, institution: req.institutionId });
 
     res.status(201).json({
       success: true,
@@ -471,7 +476,7 @@ router.post('/', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, n
 // @access  Private (Admin/Teacher)
 router.put('/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
-    const student = await Student.findById(req.params.id);
+    const student = await Student.findOne({ _id: req.params.id, institution: req.institutionId });
     if (!student) {
       res.status(404);
       throw new Error('Student not found');
@@ -529,7 +534,7 @@ router.put('/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, res,
     if (typeof class_level === 'string' && class_level.trim()) {
       cleanClassLevel = class_level.trim().toUpperCase();
       if (cleanClassLevel !== oldClassLevel) {
-        const classExists = await ClassLevel.exists({ name: cleanClassLevel });
+        const classExists = await ClassLevel.exists({ institution: req.institutionId, name: cleanClassLevel });
         if (!classExists) {
           res.status(400);
           throw new Error(`Class level '${cleanClassLevel}' does not exist`);
@@ -568,13 +573,12 @@ router.put('/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, res,
       updateFields.fee_billing_mode = normalizedBillingMode;
     }
 
-    const updatedStudent = await Student.findByIdAndUpdate(
-      req.params.id,
+    const updatedStudent = await Student.findOneAndUpdate(
+      { _id: req.params.id, institution: req.institutionId },
       { $set: updateFields },
       { new: true, runValidators: true }
     );
 
-    // Deduplicate classes needing roll number recalculation
     const classesToRecalc = new Set([oldClassLevel]);
     if (cleanClassLevel && cleanClassLevel !== oldClassLevel) {
       classesToRecalc.add(cleanClassLevel);
@@ -583,21 +587,20 @@ router.put('/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, res,
       classesToRecalc.add(updatedStudent.class_level);
     }
     for (const cls of classesToRecalc) {
-      await recalculateRollNumbers(cls);
+      await recalculateRollNumbers(cls, req.institutionId);
     }
 
-    // Disconnect active sockets if student changed class or was deactivated so Socket.IO room authorization refreshes
     if (
       (cleanClassLevel && cleanClassLevel !== oldClassLevel) ||
       (updateFields.status && updateFields.status !== oldStatus && updateFields.status !== 'Active')
     ) {
-      const linkedUsers = await User.find({ studentProfile: student._id }).select('_id').lean();
+      const linkedUsers = await User.find({ institution: req.institutionId, studentProfile: student._id }).select('_id').lean();
       for (const u of linkedUsers) {
         disconnectUserSockets(u._id);
       }
     }
 
-    const finalStudent = await Student.findById(req.params.id);
+    const finalStudent = await Student.findOne({ _id: req.params.id, institution: req.institutionId });
 
     res.json({
       success: true,
@@ -613,7 +616,7 @@ router.put('/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, res,
 // @access  Private (Admin/Teacher)
 router.delete('/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
-    const student = await Student.findById(req.params.id);
+    const student = await Student.findOne({ _id: req.params.id, institution: req.institutionId });
     if (!student) {
       res.status(404);
       throw new Error('Student not found');
@@ -622,14 +625,12 @@ router.delete('/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, r
     const classLevel = student.class_level;
     const studentObjectId = student._id;
 
-    await Student.findByIdAndDelete(req.params.id);
-    // Delete Fee Ledger, remove biometric mappings + queue hardware R307S slot deletions,
-    // and clean up SpecialBatch & Attendance references
+    await Student.findOneAndDelete({ _id: req.params.id, institution: req.institutionId });
     await Promise.all([
-      FeeLedger.deleteOne({ student_id: studentObjectId }),
-      enqueueHardwareDeletesForStudent(studentObjectId, student.name),
+      FeeLedger.deleteOne({ institution: req.institutionId, student_id: studentObjectId }),
+      enqueueHardwareDeletesForStudent(studentObjectId, student.name, req.institutionId),
       SpecialBatch.updateMany(
-        {},
+        { institution: req.institutionId },
         {
           $pull: {
             students: studentObjectId,
@@ -639,24 +640,22 @@ router.delete('/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, r
         }
       ),
       Attendance.updateMany(
-        { 'records.student': studentObjectId },
+        { institution: req.institutionId, 'records.student': studentObjectId },
         { $pull: { records: { student: studentObjectId } } }
       ),
-      GateEntryLog.deleteMany({ student: studentObjectId })
+      GateEntryLog.deleteMany({ institution: req.institutionId, student: studentObjectId })
     ]);
 
-    // Delete associated User accounts if any and kick active Socket.IO sessions
-    const associatedUsers = await User.find({ studentProfile: studentObjectId });
+    const associatedUsers = await User.find({ institution: req.institutionId, studentProfile: studentObjectId });
     for (const user of associatedUsers) {
       disconnectUserSockets(user._id);
       if (user.profile_pic) {
         await deleteFromCloud(user.profile_pic);
       }
     }
-    await User.deleteMany({ studentProfile: studentObjectId });
+    await User.deleteMany({ institution: req.institutionId, studentProfile: studentObjectId });
 
-    // Recalculate rolls for the class level
-    await recalculateRollNumbers(classLevel);
+    await recalculateRollNumbers(classLevel, req.institutionId);
 
     res.json({
       success: true,
@@ -691,7 +690,7 @@ router.get('/attendance/bulk', protect, authorize('SuperAdmin', 'Teacher'), asyn
     // Fetch timetable schedule to discover scheduled periods for this class & day
     let scheduledSessions = [];
     try {
-      const timetableDoc = await Timetable.findOne();
+      const timetableDoc = await Timetable.findOne({ institution: req.institutionId });
       if (timetableDoc && Array.isArray(timetableDoc.data)) {
         const dayData = timetableDoc.data.find(d => d.day.toLowerCase() === dayOfWeekName.toLowerCase());
         if (dayData && Array.isArray(dayData.slots)) {
@@ -710,6 +709,7 @@ router.get('/attendance/bulk', protect, authorize('SuperAdmin', 'Teacher'), asyn
 
     // Find all attendance sheets logged for this class and date
     const allSheets = await Attendance.find({
+      institution: req.institutionId,
       class_level: cleanClassLevel,
       date: normalizedDate
     }).sort({ createdAt: 1 });
@@ -815,12 +815,12 @@ router.post('/attendance/bulk', protect, authorize('SuperAdmin', 'Teacher'), asy
     const cleanSession = (typeof session_name === 'string' && session_name.trim()) ? session_name.trim() : 'Session 1';
 
     // Serialize manual attendance save with concurrent biometric gate scans on the same sheet
-    const lockKey = makeSheetLockKey(cleanClassLevel, cleanDateStr, cleanSession);
+    const lockKey = makeSheetLockKey(cleanClassLevel, cleanDateStr, cleanSession, req.institutionId);
     const partialMerge = req.body?.partial_merge === true;
     await withSheetLock(lockKey, async () => {
-      // Preserve any existing biometric entry/exit remarks (and unmentioned classmates if partial_merge)
       const escapedSession = cleanSession.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const existingSheet = await Attendance.findOne({
+        institution: req.institutionId,
         class_level: cleanClassLevel,
         date: normalizedDate,
         session_name: { $regex: new RegExp(`^${escapedSession}$`, 'i') }
@@ -863,18 +863,17 @@ router.post('/attendance/bulk', protect, authorize('SuperAdmin', 'Teacher'), asy
       }
       const records = Array.from(dedupedRecords.values());
 
-      // Upsert attendance sheet for this specific session using canonical casing
       await Attendance.findOneAndUpdate(
-        { class_level: cleanClassLevel, date: normalizedDate, session_name: canonicalSession },
-        { $set: { class_level: cleanClassLevel, date: normalizedDate, session_name: canonicalSession, records } },
+        { institution: req.institutionId, class_level: cleanClassLevel, date: normalizedDate, session_name: canonicalSession },
+        { $set: { institution: req.institutionId, class_level: cleanClassLevel, date: normalizedDate, session_name: canonicalSession, records } },
         { upsert: true, new: true }
       );
     });
 
-    // Recalculate monthly attendance & dynamic roll numbers for all active students in the class
-    await recalculateMonthlyAttendance(cleanClassLevel, trackingMonth);
+    await recalculateMonthlyAttendance(cleanClassLevel, trackingMonth, req.institutionId);
 
     emitAttendanceUpdated({
+      institutionId: req.institutionId,
       class_level: cleanClassLevel,
       date: cleanDateStr,
       session_name: cleanSession,
@@ -895,7 +894,7 @@ router.post('/attendance/bulk', protect, authorize('SuperAdmin', 'Teacher'), asy
 // @access  Private (Admin/Teacher)
 router.patch('/:id/attendance', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
-    const student = await Student.findById(req.params.id).select('_id name class_level status').lean();
+    const student = await Student.findOne({ _id: req.params.id, institution: req.institutionId }).select('_id name class_level status').lean();
     if (!student) {
       res.status(404);
       throw new Error('Student not found');
@@ -920,13 +919,14 @@ router.patch('/:id/attendance', protect, authorize('SuperAdmin', 'Teacher'), asy
     const cleanClassLevel = String(student.class_level || '').trim().toUpperCase();
     const cleanSession = (typeof session_name === 'string' && session_name.trim() && session_name.trim() !== 'General Session')
       ? session_name.trim()
-      : await resolveActiveSessionForClass(cleanClassLevel, cleanDateStr, istNow.totalMinutes);
+      : await resolveActiveSessionForClass(cleanClassLevel, cleanDateStr, istNow.totalMinutes, req.institutionId);
 
-    const lockKey = makeSheetLockKey(cleanClassLevel, cleanDateStr, cleanSession);
+    const lockKey = makeSheetLockKey(cleanClassLevel, cleanDateStr, cleanSession, req.institutionId);
     await withSheetLock(lockKey, async () => {
       const applyUpdate = async () => {
         for (let attempt = 0; attempt < 3; attempt++) {
           const sheet = await Attendance.findOne({
+            institution: req.institutionId,
             class_level: cleanClassLevel,
             date: normalizedDate,
             session_name: cleanSession
@@ -960,6 +960,7 @@ router.patch('/:id/attendance', protect, authorize('SuperAdmin', 'Teacher'), asy
       if (!updated) {
         try {
           await Attendance.create({
+            institution: req.institutionId,
             class_level: cleanClassLevel,
             date: normalizedDate,
             session_name: cleanSession,
@@ -979,8 +980,9 @@ router.patch('/:id/attendance', protect, authorize('SuperAdmin', 'Teacher'), asy
       }
     });
 
-    await recalculateMonthlyAttendance(cleanClassLevel, trackingMonth);
+    await recalculateMonthlyAttendance(cleanClassLevel, trackingMonth, req.institutionId);
     emitAttendanceUpdated({
+      institutionId: req.institutionId,
       class_level: cleanClassLevel,
       date: cleanDateStr,
       session_name: cleanSession,
@@ -1012,14 +1014,14 @@ router.get('/:id/attendance', protect, async (req, res, next) => {
       throw new Error('Not authorized to access other student attendance records');
     }
 
-    const student = await Student.findById(studentId).select('class_level current_session_start').lean();
+    const student = await Student.findOne({ _id: studentId, institution: req.institutionId }).select('class_level current_session_start').lean();
     if (!student) {
       res.status(404);
       throw new Error('Student not found');
     }
 
     const scope = String(req.query.scope || 'current').trim().toLowerCase();
-    const filter = { 'records.student': studentId };
+    const filter = { institution: req.institutionId, 'records.student': studentId };
     if (scope !== 'all') {
       filter.class_level = student.class_level;
       if (student.current_session_start) {
@@ -1092,7 +1094,7 @@ router.post('/:id/test-scores', protect, authorize('SuperAdmin', 'Teacher'), asy
       throw new Error('Marks obtained cannot be greater than total marks');
     }
 
-    const student = await Student.findById(req.params.id);
+    const student = await Student.findOne({ _id: req.params.id, institution: req.institutionId });
     if (!student) {
       res.status(404);
       throw new Error('Student not found');
@@ -1119,9 +1121,9 @@ router.post('/:id/test-scores', protect, authorize('SuperAdmin', 'Teacher'), asy
     await student.save();
 
     // Recalculate roll numbers for this class since school test scores changed
-    await recalculateRollNumbers(student.class_level);
+    await recalculateRollNumbers(student.class_level, req.institutionId);
 
-    const finalStudent = await Student.findById(req.params.id);
+    const finalStudent = await Student.findOne({ _id: req.params.id, institution: req.institutionId });
 
     res.status(201).json({
       success: true,
@@ -1167,7 +1169,7 @@ router.post('/:id/tuition-test-scores', protect, authorize('SuperAdmin', 'Teache
       throw new Error('Marks obtained cannot be greater than total marks');
     }
 
-    const student = await Student.findById(req.params.id);
+    const student = await Student.findOne({ _id: req.params.id, institution: req.institutionId });
     if (!student) {
       res.status(404);
       throw new Error('Student not found');
@@ -1206,7 +1208,7 @@ router.post('/:id/tuition-test-scores', protect, authorize('SuperAdmin', 'Teache
 const handleScoreUpdate = (scoreArrayField, recalcRolls) => async (req, res, next) => {
   try {
     const { subject, test_name, marks_obtained, total_marks, date } = req.body || {};
-    const student = await Student.findById(req.params.id);
+    const student = await Student.findOne({ _id: req.params.id, institution: req.institutionId });
     if (!student) {
       res.status(404);
       throw new Error('Student not found');
@@ -1245,10 +1247,10 @@ const handleScoreUpdate = (scoreArrayField, recalcRolls) => async (req, res, nex
 
     await student.save();
     if (recalcRolls) {
-      await recalculateRollNumbers(student.class_level);
+      await recalculateRollNumbers(student.class_level, req.institutionId);
     }
 
-    const finalStudent = await Student.findById(req.params.id);
+    const finalStudent = await Student.findOne({ _id: req.params.id, institution: req.institutionId });
     res.json({ success: true, data: finalStudent });
   } catch (error) {
     next(error);
@@ -1257,7 +1259,7 @@ const handleScoreUpdate = (scoreArrayField, recalcRolls) => async (req, res, nex
 
 const handleScoreDelete = (scoreArrayField, recalcRolls) => async (req, res, next) => {
   try {
-    const student = await Student.findById(req.params.id);
+    const student = await Student.findOne({ _id: req.params.id, institution: req.institutionId });
     if (!student) {
       res.status(404);
       throw new Error('Student not found');
@@ -1272,10 +1274,10 @@ const handleScoreDelete = (scoreArrayField, recalcRolls) => async (req, res, nex
     scoreDoc.deleteOne();
     await student.save();
     if (recalcRolls) {
-      await recalculateRollNumbers(student.class_level);
+      await recalculateRollNumbers(student.class_level, req.institutionId);
     }
 
-    const finalStudent = await Student.findById(req.params.id);
+    const finalStudent = await Student.findOne({ _id: req.params.id, institution: req.institutionId });
     res.json({ success: true, data: finalStudent });
   } catch (error) {
     next(error);
@@ -1288,7 +1290,7 @@ router.put('/:id/tuition-test-scores/:scoreId', protect, authorize('SuperAdmin',
 router.delete('/:id/tuition-test-scores/:scoreId', protect, authorize('SuperAdmin', 'Teacher'), handleScoreDelete('tuition_test_scores', false));
 
 // Shared planner for promotion preview & execution (supports single-class, studentIds, and multi-class top-down runs)
-const buildPromotionPlan = async (body = {}) => {
+const buildPromotionPlan = async (body = {}, institutionId) => {
   const {
     studentIds,
     sourceClass,
@@ -1308,7 +1310,7 @@ const buildPromotionPlan = async (body = {}) => {
     throw err;
   }
 
-  const allClasses = await ClassLevel.find().lean();
+  const allClasses = await ClassLevel.find({ institution: institutionId }).lean();
   const classOrderMap = new Map();
   const validClassNames = new Set();
   for (const cls of allClasses) {
@@ -1397,12 +1399,14 @@ const buildPromotionPlan = async (body = {}) => {
   let studentQuery;
   if (explicitStudentIds) {
     studentQuery = {
+      institution: institutionId,
       _id: { $in: explicitStudentIds },
       status: 'Active',
       class_level: { $ne: 'GRADUATED' }
     };
   } else {
     studentQuery = {
+      institution: institutionId,
       class_level: { $in: orderedMappings.map(m => m.sourceClass) },
       status: 'Active'
     };
@@ -1417,12 +1421,12 @@ const buildPromotionPlan = async (body = {}) => {
 
   const studentIdsList = fetchedStudents.map(s => s._id);
   const [existingLedgers, fpCountsAgg, activeBatches] = await Promise.all([
-    FeeLedger.find({ student_id: { $in: studentIdsList } }).lean(),
+    FeeLedger.find({ institution: institutionId, student_id: { $in: studentIdsList } }).lean(),
     FingerprintTemplate.aggregate([
-      { $match: { student: { $in: studentIdsList } } },
+      { $match: { institution: institutionId, student: { $in: studentIdsList } } },
       { $group: { _id: '$student', count: { $sum: 1 } } }
     ]),
-    SpecialBatch.find({ status: 'Active', students: { $in: studentIdsList } })
+    SpecialBatch.find({ institution: institutionId, status: 'Active', students: { $in: studentIdsList } })
       .select('_id students')
       .lean()
   ]);
@@ -1549,7 +1553,7 @@ const buildPromotionPlan = async (body = {}) => {
 // @access  Private (SuperAdmin only)
 router.post('/promote/preview', protect, authorize('SuperAdmin'), async (req, res, next) => {
   try {
-    const plan = await buildPromotionPlan(req.body || {});
+    const plan = await buildPromotionPlan(req.body || {}, req.institutionId);
     res.json({
       success: true,
       data: {
@@ -1579,23 +1583,24 @@ router.post('/promote/preview', protect, authorize('SuperAdmin'), async (req, re
   }
 });
 
-// In-process lock preventing concurrent promotion / rollback double-execution
-let promotionLockActive = false;
+// Per-institution lock preventing concurrent promotion / rollback double-execution
+const activePromotionLocks = new Set();
 
 // @desc    Promote students to next class level (transactional top-down batch, checklist, or single)
 // @route   POST /api/students/promote
 // @access  Private (SuperAdmin only)
-router.post('/promote', protect, authorize('SuperAdmin'), async (req, res, next) => {
-  if (promotionLockActive) {
+router.post('/promote', authorize('SuperAdmin'), async (req, res, next) => {
+  const lockKey = String(req.institutionId);
+  if (activePromotionLocks.has(lockKey)) {
     return res.status(409).json({ success: false, message: 'Another promotion or rollback is currently in progress. Please wait.' });
   }
-  promotionLockActive = true;
+  activePromotionLocks.add(lockKey);
   try {
     const body = req.body || {};
     const clearGraduatedBiometrics = body.clearGraduatedBiometrics !== false;
     const removeGraduatedFromBatches = body.removeGraduatedFromBatches !== false;
 
-    const plan = await buildPromotionPlan(body);
+    const plan = await buildPromotionPlan(body, req.institutionId);
     const { parsedYear, carryForwardArrears, plannedActions, skippedStudents, affectedClasses, summary } = plan;
 
     if (plannedActions.length === 0) {
@@ -1723,6 +1728,7 @@ router.post('/promote', protect, authorize('SuperAdmin'), async (req, res, next)
                 arrears_transaction_method: null
               },
               $setOnInsert: {
+                institution: req.institutionId,
                 student_id: student._id
               }
             },
@@ -1766,32 +1772,30 @@ router.post('/promote', protect, authorize('SuperAdmin'), async (req, res, next)
         }
         if (gradStudentIdsForBatches.length > 0) {
           await SpecialBatch.updateMany(
-            { status: 'Active', students: { $in: gradStudentIdsForBatches } },
+            { institution: req.institutionId, status: 'Active', students: { $in: gradStudentIdsForBatches } },
             { $pull: { students: { $in: gradStudentIdsForBatches } } },
             opts
           );
         }
       });
     } finally {
-      // Always recalculate roll numbers for affected non-GRADUATED classes so no student stays on TEMP_PROMOTE_*
       for (const cls of affectedClasses) {
         if (cls !== 'GRADUATED') {
-          await recalculateRollNumbers(cls);
+          await recalculateRollNumbers(cls, req.institutionId);
         }
       }
     }
 
-    // Post-commit side effects: biometric hardware cleanup & real-time client notifications
     if (clearGraduatedBiometrics && gradStudentsForBiometrics.length > 0) {
       for (const gs of gradStudentsForBiometrics) {
-        await enqueueHardwareDeletesForStudent(gs._id, gs.name).catch(err => {
+        await enqueueHardwareDeletesForStudent(gs._id, gs.name, req.institutionId).catch(err => {
           gateLog.error('Promotion biometric cleanup failed', { student: gs.name, err });
         });
       }
     }
 
     const allAffectedStudentIds = plannedActions.map(a => a.student._id);
-    const linkedUsers = await User.find({ studentProfile: { $in: allAffectedStudentIds } })
+    const linkedUsers = await User.find({ institution: req.institutionId, studentProfile: { $in: allAffectedStudentIds } })
       .select('_id studentProfile')
       .lean();
     const userIdsByStudentId = new Map();
@@ -1801,21 +1805,21 @@ router.post('/promote', protect, authorize('SuperAdmin'), async (req, res, next)
       userIdsByStudentId.get(key).push(u._id);
     }
 
+    emitToInstitutionRoom(req.institutionId, 'GATE_MONITOR', 'session_promoted', {
+      promotionBatchId,
+      academicYear: parsedYear,
+      count: processedStudents.length
+    });
     const io = getIO();
-    if (io) {
-      io.to('GATE_MONITOR').emit('session_promoted', {
-        promotionBatchId,
-        academicYear: parsedYear,
-        count: processedStudents.length
-      });
-      for (const moved of movedActiveStudentIds) {
-        const payload = {
-          student_id: String(moved.studentId),
-          oldClass: moved.oldClass,
-          newClass: moved.newClass,
-          academicYear: parsedYear
-        };
-        io.to(`USER_${moved.studentId}`).emit('session_promoted', payload);
+    for (const moved of movedActiveStudentIds) {
+      const payload = {
+        student_id: String(moved.studentId),
+        oldClass: moved.oldClass,
+        newClass: moved.newClass,
+        academicYear: parsedYear
+      };
+      emitToInstitutionRoom(req.institutionId, `USER_${moved.studentId}`, 'session_promoted', payload);
+      if (io) {
         for (const uid of (userIdsByStudentId.get(String(moved.studentId)) || [])) {
           io.to(`AUTH_USER_${uid}`).emit('session_promoted', payload);
         }
@@ -1850,18 +1854,19 @@ router.post('/promote', protect, authorize('SuperAdmin'), async (req, res, next)
   } catch (error) {
     next(error);
   } finally {
-    promotionLockActive = false;
+    activePromotionLocks.delete(lockKey);
   }
 });
 
 // @desc    Rollback a session promotion batch (or single student's latest promotion)
 // @route   POST /api/students/promote/rollback
 // @access  Private (SuperAdmin only)
-router.post('/promote/rollback', protect, authorize('SuperAdmin'), async (req, res, next) => {
-  if (promotionLockActive) {
+router.post('/promote/rollback', authorize('SuperAdmin'), async (req, res, next) => {
+  const lockKey = String(req.institutionId);
+  if (activePromotionLocks.has(lockKey)) {
     return res.status(409).json({ success: false, message: 'Another promotion or rollback is currently in progress. Please wait.' });
   }
-  promotionLockActive = true;
+  activePromotionLocks.add(lockKey);
   try {
     const { promotionBatchId, studentId, force = false } = req.body || {};
     const cleanBatchId = typeof promotionBatchId === 'string' ? promotionBatchId.trim() : '';
@@ -1873,8 +1878,8 @@ router.post('/promote/rollback', protect, authorize('SuperAdmin'), async (req, r
     }
 
     const query = cleanBatchId
-      ? { 'academic_history.promotion_batch_id': cleanBatchId }
-      : { _id: cleanStudentId };
+      ? { institution: req.institutionId, 'academic_history.promotion_batch_id': cleanBatchId }
+      : { institution: req.institutionId, _id: cleanStudentId };
 
     const students = await Student.find(query).lean();
     if (students.length === 0) {
@@ -1884,8 +1889,8 @@ router.post('/promote/rollback', protect, authorize('SuperAdmin'), async (req, r
 
     const studentIds = students.map(s => s._id);
     const [validClassDocs, currentLedgers] = await Promise.all([
-      ClassLevel.find().select('name').lean(),
-      FeeLedger.find({ student_id: { $in: studentIds } }).lean()
+      ClassLevel.find({ institution: req.institutionId }).select('name').lean(),
+      FeeLedger.find({ institution: req.institutionId, student_id: { $in: studentIds } }).lean()
     ]);
     const validClassNames = new Set(validClassDocs.map(c => String(c.name || '').trim().toUpperCase()));
     const ledgerByStudentId = new Map(currentLedgers.map(l => [String(l.student_id), l]));
@@ -2064,7 +2069,7 @@ router.post('/promote/rollback', protect, authorize('SuperAdmin'), async (req, r
           }
           for (const [bId, sIds] of studentsByBatch.entries()) {
             await SpecialBatch.updateOne(
-              { _id: bId },
+              { _id: bId, institution: req.institutionId },
               { $addToSet: { students: { $each: sIds } } },
               opts
             );
@@ -2074,20 +2079,18 @@ router.post('/promote/rollback', protect, authorize('SuperAdmin'), async (req, r
     } finally {
       for (const cls of affectedClasses) {
         if (cls !== 'GRADUATED') {
-          await recalculateRollNumbers(cls);
+          await recalculateRollNumbers(cls, req.institutionId);
         }
       }
     }
 
     const rolledIds = rollbackPlans.map(p => p.student._id);
-    const linkedUsers = await User.find({ studentProfile: { $in: rolledIds } }).select('_id studentProfile').lean();
+    const linkedUsers = await User.find({ institution: req.institutionId, studentProfile: { $in: rolledIds } }).select('_id studentProfile').lean();
+    emitToInstitutionRoom(req.institutionId, 'GATE_MONITOR', 'session_promoted', { rollback: true, promotionBatchId: cleanBatchId || null });
     const io = getIO();
-    if (io) {
-      io.to('GATE_MONITOR').emit('session_promoted', { rollback: true, promotionBatchId: cleanBatchId || null });
-      for (const u of linkedUsers) {
-        io.to(`USER_${u.studentProfile}`).emit('session_promoted', { rollback: true });
-        io.to(`AUTH_USER_${u._id}`).emit('session_promoted', { rollback: true });
-      }
+    for (const u of linkedUsers) {
+      emitToInstitutionRoom(req.institutionId, `USER_${u.studentProfile}`, 'session_promoted', { rollback: true });
+      if (io) io.to(`AUTH_USER_${u._id}`).emit('session_promoted', { rollback: true });
     }
 
     const timer = setTimeout(() => {
@@ -2108,7 +2111,7 @@ router.post('/promote/rollback', protect, authorize('SuperAdmin'), async (req, r
   } catch (error) {
     next(error);
   } finally {
-    promotionLockActive = false;
+    activePromotionLocks.delete(lockKey);
   }
 });
 

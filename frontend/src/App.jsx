@@ -9,13 +9,15 @@ import Logo from './components/Logo';
 import Footer from './components/Footer';
 import PageTitleUpdater from './components/PageTitleUpdater';
 import ThemeToggle from './components/ThemeToggle';
-import { Menu, X } from 'lucide-react';
+import { Menu, X, ShieldCheck, ArrowLeftRight } from 'lucide-react';
 import { applyThemeAccent, getSavedThemeAccent } from './config/theme';
+import { resolveAssetUrl } from './utils/url';
 import axios from 'axios';
 
 // Route-level code splitting for faster initial bundle load
 const Login = lazy(() => import('./pages/Login'));
 const Register = lazy(() => import('./pages/Register'));
+const PlatformAdmin = lazy(() => import('./pages/PlatformAdmin'));
 const Dashboard = lazy(() => import('./pages/Dashboard'));
 const ClassGrid = lazy(() => import('./pages/ClassGrid'));
 const FeeLedgerPanel = lazy(() => import('./pages/FeeLedgerPanel'));
@@ -90,7 +92,7 @@ class ErrorBoundary extends React.Component {
 }
 
 const ProtectedRoute = ({ children, allowedRoles }) => {
-  const { user, token, loading } = useAuth();
+  const { user, token, loading, activeInstitutionId } = useAuth();
 
   if (loading) {
     return null;
@@ -100,20 +102,34 @@ const ProtectedRoute = ({ children, allowedRoles }) => {
     return <Navigate to="/login" replace />;
   }
 
-  if (allowedRoles && !allowedRoles.includes(user.role)) {
-    return <Navigate to="/" replace />;
+  if (allowedRoles) {
+    const allowedDirectly = allowedRoles.includes(user.role);
+    const allowedAsPlatformInCampus =
+      user.role === 'PlatformAdmin' &&
+      Boolean(activeInstitutionId) &&
+      allowedRoles.includes('SuperAdmin') &&
+      !allowedRoles.includes('PlatformAdmin');
+
+    if (!allowedDirectly && !allowedAsPlatformInCampus) {
+      return <Navigate to={user.role === 'PlatformAdmin' && !activeInstitutionId ? '/platform' : '/'} replace />;
+    }
   }
 
   return children;
 };
 
 const Layout = () => {
+  const { user, institution, activeInstitutionId, exitInstitution } = useAuth();
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const location = useLocation();
   const [viewportHeight, setViewportHeight] = useState('100dvh');
   const mainRef = useRef(null);
 
   const isChatPage = location.pathname === '/chats';
+  const isImpersonating = user?.role === 'PlatformAdmin' && Boolean(activeInstitutionId);
+  const instLogoUrl = institution?.logo_url ? resolveAssetUrl(institution.logo_url) : null;
+  const instName = institution?.name || 'EduStride';
+  const instTagline = institution?.tagline || 'ERP & LMS';
 
   // Scroll to top on route change (except when staying on chat)
   useEffect(() => {
@@ -142,6 +158,10 @@ const Layout = () => {
     };
   }, [isChatPage]);
 
+  if (user?.role === 'PlatformAdmin' && !activeInstitutionId) {
+    return <Navigate to="/platform" replace />;
+  }
+
   return (
     <div 
       style={{ height: isChatPage ? viewportHeight : undefined }}
@@ -163,14 +183,38 @@ const Layout = () => {
           isChatPage ? 'h-full overflow-hidden' : 'min-h-full lg:h-full lg:overflow-hidden'
         }`}
       >
+        {isImpersonating && (
+          <div className="bg-primary-600/20 border-b border-primary-500/30 px-4 py-2 flex items-center justify-between gap-3 text-xs shrink-0 z-30">
+            <div className="flex items-center gap-2 min-w-0 text-primary-100">
+              <ShieldCheck size={14} className="text-primary-400 shrink-0" />
+              <span className="font-semibold truncate">
+                Platform Mode: <strong className="text-white">{instName}</strong>{' '}
+                {institution?.code ? <span className="font-mono text-primary-300">({institution.code})</span> : null}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => exitInstitution()}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-primary-600/30 hover:bg-primary-600/50 border border-primary-400/40 text-[11px] font-bold text-white shrink-0 cursor-pointer transition"
+            >
+              <ArrowLeftRight size={12} />
+              <span>Platform Console</span>
+            </button>
+          </div>
+        )}
+
         {/* Sticky Mobile Header */}
         {!isChatPage && (
           <header className="lg:hidden sticky top-0 flex items-center justify-between px-4 sm:px-5 py-3.5 sm:py-4 bg-dark-900/80 backdrop-blur-md border-b border-dark-800/80 z-30 shrink-0">
-            <div className="flex items-center gap-3">
-              <Logo size={32} className="border border-primary-500/20 rounded-lg bg-dark-950/40" />
-              <div>
-                <span className="text-sm font-bold text-white font-outfit tracking-tight block">EduStride</span>
-                <span className="text-[9px] uppercase tracking-wider text-slate-400 font-semibold block leading-none">ERP & LMS</span>
+            <div className="flex items-center gap-3 min-w-0">
+              {instLogoUrl ? (
+                <img src={instLogoUrl} alt={instName} className="w-8 h-8 border border-primary-500/20 rounded-lg object-cover bg-dark-950/40 shrink-0" />
+              ) : (
+                <Logo size={32} className="border border-primary-500/20 rounded-lg bg-dark-950/40 shrink-0" />
+              )}
+              <div className="min-w-0">
+                <span className="text-sm font-bold text-white font-outfit tracking-tight block truncate">{instName}</span>
+                <span className="text-[9px] uppercase tracking-wider text-slate-400 font-semibold block leading-none truncate">{instTagline}</span>
               </div>
             </div>
             
@@ -242,9 +286,10 @@ const Layout = () => {
 };
 
 const AppContent = () => {
-  const { user, token, loading } = useAuth();
+  const { user, token, loading, institution } = useAuth();
   const [showPreloader, setShowPreloader] = useState(true);
   const systemThemeRef = useRef(null);
+  const prevInstIdRef = useRef(null);
 
   // Apply saved theme immediately on mount to eliminate initial accent flash
   useEffect(() => {
@@ -253,13 +298,17 @@ const AppContent = () => {
   }, []);
 
   useEffect(() => {
+    const currentInstId = institution?.id || null;
+    const instChanged = prevInstIdRef.current !== currentInstId;
+    prevInstIdRef.current = currentInstId;
+
     const applyActiveTheme = async (forceRefresh = false) => {
       let activeColor = systemThemeRef.current || 'indigo';
       let hasSystemTheme = systemThemeRef.current !== null;
 
-      if (forceRefresh || systemThemeRef.current === null) {
+      if (forceRefresh || instChanged || systemThemeRef.current === null) {
         try {
-          const sysResponse = await axios.get('/api/system/theme', forceRefresh ? { skipDedup: true } : undefined);
+          const sysResponse = await axios.get('/api/system/theme', (forceRefresh || instChanged) ? { skipDedup: true } : undefined);
           if (sysResponse.data.success && sysResponse.data.theme_color) {
             activeColor = sysResponse.data.theme_color;
             systemThemeRef.current = activeColor;
@@ -294,7 +343,7 @@ const AppContent = () => {
     return () => {
       window.removeEventListener('systemThemeUpdated', handleSystemThemeUpdate);
     };
-  }, [user?.id, user?.theme_color]);
+  }, [user?.id, user?.theme_color, institution?.id]);
 
   return (
     <>
@@ -307,6 +356,11 @@ const AppContent = () => {
           <Suspense fallback={<RouteLoader />}>
             <Routes>
               <Route path="/login" element={<Login />} />
+              <Route path="/platform" element={
+                <ProtectedRoute allowedRoles={['PlatformAdmin']}>
+                  <PlatformAdmin />
+                </ProtectedRoute>
+              } />
               {!loading && !user && !token ? (
                 <Route path="/register" element={<Register />} />
               ) : null}

@@ -121,6 +121,7 @@ class BackgroundSocketService : Service() {
     @Volatile private var currentSocketUrl: String? = null
     @Volatile private var currentClassRooms: String? = null
     @Volatile private var currentAuthToken: String? = null
+    @Volatile private var currentInstitutionId: String? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -205,6 +206,7 @@ class BackgroundSocketService : Service() {
         val classLevel = prefs.getString("user_class", "").orEmpty().trim()
         val name = prefs.getString("user_name", "").orEmpty().trim()
         val authToken = SecureTokenStore.readToken(this)
+        val instId = prefs.getString("active_institution_id", "").orEmpty().trim()
         val savedSocketUrl = prefs.getString("socket_url", "").orEmpty().trim()
         val webUrl = prefs.getString("web_url", "https://edustride.in").orEmpty().ifBlank { "https://edustride.in" }
 
@@ -226,7 +228,8 @@ class BackgroundSocketService : Service() {
             if (socket != null &&
                 currentSocketUrl == socketUrl &&
                 currentClassRooms == classLevel &&
-                currentAuthToken == authToken
+                currentAuthToken == authToken &&
+                currentInstitutionId == instId
             ) {
                 return
             }
@@ -248,7 +251,10 @@ class BackgroundSocketService : Service() {
                 reconnectionDelay = 4000L
                 reconnectionDelayMax = 20000L
                 timeout = 15000L
-                auth = mapOf("token" to authToken)
+                auth = buildMap {
+                    put("token", authToken)
+                    if (instId.isNotBlank()) put("institutionId", instId)
+                }
             }
 
             val createdSocket: Socket
@@ -257,6 +263,7 @@ class BackgroundSocketService : Service() {
                 currentSocketUrl = socketUrl
                 currentClassRooms = classLevel
                 currentAuthToken = authToken
+                currentInstitutionId = instId
                 createdSocket = IO.socket(socketUrl, opts)
                 socket = createdSocket
             }

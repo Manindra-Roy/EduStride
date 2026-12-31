@@ -9,8 +9,14 @@ import androidx.lifecycle.viewModelScope
 import com.edustride.app.BackgroundSocketService
 import com.edustride.app.EduStrideApp
 import com.edustride.app.SecureTokenStore
+import com.edustride.app.data.model.InstitutionDto
+import com.edustride.app.data.model.LoginInstitutionOption
+import com.edustride.app.data.model.LoginResult
+import com.edustride.app.data.model.SharedGson
 import com.edustride.app.data.model.SpecialBatchDto
 import com.edustride.app.data.model.UserDto
+import com.google.gson.JsonParser
+import retrofit2.HttpException
 import com.edustride.app.data.realtime.RealtimeEvent
 import com.edustride.app.data.remote.safeApiCall
 import com.edustride.app.data.repository.CacheRepository
@@ -38,6 +44,8 @@ data class InAppBanner(
 data class AppSessionState(
     val isBootstrapping: Boolean = true,
     val user: UserDto? = null,
+    val institution: InstitutionDto? = null,
+    val activeInstitutionId: String? = null,
     val systemInitialized: Boolean = true,
     val classes: List<String> = emptyList(),
     val enrolledBatchIds: List<String> = emptyList(),
@@ -209,20 +217,27 @@ class AppViewModel : ViewModel() {
         viewModelScope.launch {
             // 1. Instant cold-start hydration from Room cache
             val cachedUser = cache.readObject("current_user", UserDto::class.java)
+            val cachedInst = cache.readObject("current_institution", InstitutionDto::class.java)
+            val savedInstId = prefs.getActiveInstitutionId().ifBlank { null }
             val cachedClasses = cache.readList<String>("classes_list", CacheRepository.listType<String>()) ?: emptyList()
             val token = SecureTokenStore.readToken(app)
 
             if (token.isNotEmpty() && cachedUser != null) {
                 callManager.syncUserIdentity(cachedUser.email, cachedUser.displayName(), cachedUser.isStaff)
+                val shouldLoadCampus = !cachedUser.isPlatformAdmin || !savedInstId.isNullOrBlank()
                 _state.update {
                     it.copy(
                         user = cachedUser,
-                        classes = cachedClasses,
+                        institution = cachedInst,
+                        activeInstitutionId = savedInstId,
+                        classes = if (shouldLoadCampus) cachedClasses else emptyList(),
                         userAccent = cachedUser.themeColor ?: prefs.getUserAccent(),
                         isBootstrapping = false
                     )
                 }
-                connectRealtimeForUser(cachedUser, cachedClasses, emptyList())
+                if (shouldLoadCampus) {
+                    connectRealtimeForUser(cachedUser, cachedClasses, emptyList())
+                }
             }
 
             // 2. Fetch system theme + init status + classes in background
@@ -244,7 +259,9 @@ class AppViewModel : ViewModel() {
                     _state.update { it.copy(systemInitialized = resp.initialized) }
                 }
             }
-            launch { refreshClasses() }
+            if (cachedUser == null || !cachedUser.isPlatformAdmin || !savedInstId.isNullOrBlank()) {
+                launch { refreshClasses() }
+            }
             launch { checkForAppUpdate(silent = true) }
 
             // 3. Validate session with /api/auth/me
@@ -253,13 +270,28 @@ class AppViewModel : ViewModel() {
                 res.onSuccess { auth ->
                     val freshUser = auth.user
                     if (freshUser != null) {
-                        onAuthenticated(freshUser, token, persistToken = false)
+                        onAuthenticated(freshUser, token, auth.institution, persistToken = false)
                     } else {
                         clearLocalSession()
                     }
                 }.onFailure { err ->
-                    // If offline and we had a cached user, keep offline session alive!
-                    if (cachedUser == null || err.message?.contains("401") == true) {
+                    // If PlatformAdmin's saved active institution was deleted/invalid, clear just that and retry
+                    if ((err.message?.contains("400") == true || err.message?.contains("404") == true) && prefs.getActiveInstitutionId().isNotBlank()) {
+                        prefs.clearActiveInstitution()
+                        cache.saveObject("current_institution", null)
+                        _state.update { it.copy(activeInstitutionId = null, institution = null) }
+                        val retry = safeApiCall { api.getMe() }
+                        retry.onSuccess { auth ->
+                            val freshUser = auth.user
+                            if (freshUser != null) {
+                                onAuthenticated(freshUser, token, auth.institution, persistToken = false)
+                            } else {
+                                clearLocalSession()
+                            }
+                        }.onFailure {
+                            clearLocalSession()
+                        }
+                    } else if (cachedUser == null || err.message?.contains("401") == true) {
                         clearLocalSession()
                     }
                 }
@@ -268,22 +300,59 @@ class AppViewModel : ViewModel() {
         }
     }
 
-    suspend fun login(email: String, password: String): Result<UserDto> {
-        val res = safeApiCall("Sign in failed") {
-            api.login(mapOf("email" to email.trim(), "password" to password.trim()))
+    suspend fun login(email: String, password: String, institutionCode: String? = null): LoginResult {
+        val cleanCode = institutionCode?.trim()?.uppercase().orEmpty()
+        val payload = buildMap<String, Any?> {
+            put("email", email.trim())
+            put("password", password.trim())
+            if (cleanCode.isNotEmpty()) put("institution_code", cleanCode)
         }
-        return res.fold(
-            onSuccess = { auth ->
-                val token = auth.token
-                val user = auth.user
-                if (!token.isNullOrBlank() && user != null) {
-                    onAuthenticated(user, token).map { user }
-                } else {
-                    Result.failure(Exception(auth.message ?: "Invalid server response"))
+        return try {
+            val auth = api.login(payload)
+            val token = auth.token
+            val user = auth.user
+            if (!token.isNullOrBlank() && user != null) {
+                if (cleanCode.isNotEmpty()) {
+                    prefs.setLastInstitutionCode(cleanCode)
+                } else if (auth.institution?.code?.isNotBlank() == true && !user.isPlatformAdmin) {
+                    prefs.setLastInstitutionCode(auth.institution.code)
                 }
-            },
-            onFailure = { Result.failure(it) }
-        )
+                if (!user.isPlatformAdmin) {
+                    prefs.clearActiveInstitution()
+                }
+                val authRes = onAuthenticated(user, token, auth.institution)
+                authRes.fold(
+                    onSuccess = { LoginResult.Success(user) },
+                    onFailure = { LoginResult.Failure(it.message ?: "Unable to store session") }
+                )
+            } else {
+                LoginResult.Failure(auth.message ?: "Invalid server response")
+            }
+        } catch (e: HttpException) {
+            val raw = try { e.response()?.errorBody()?.string() } catch (_: Exception) { null }
+            if (e.code() == 409 && !raw.isNullOrBlank()) {
+                try {
+                    val obj = JsonParser.parseString(raw).asJsonObject
+                    if (obj.get("requires_institution_code")?.asBoolean == true) {
+                        val msg = obj.get("message")?.takeIf { !it.isJsonNull }?.asString
+                            ?: "Multiple institutions match this account. Please select one."
+                        val options = mutableListOf<LoginInstitutionOption>()
+                        obj.getAsJsonArray("institutions")?.forEach { elem ->
+                            try {
+                                options.add(SharedGson.fromJson(elem, LoginInstitutionOption::class.java))
+                            } catch (_: Exception) {
+                            }
+                        }
+                        return LoginResult.RequiresInstitutionCode(msg, options)
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            val msg = com.edustride.app.data.model.extractApiErrorMessage(raw, "Sign in failed (HTTP ${e.code()})")
+            LoginResult.Failure(msg)
+        } catch (e: Exception) {
+            LoginResult.Failure(e.message ?: "Network error — check your connection.")
+        }
     }
 
     suspend fun register(
@@ -315,7 +384,7 @@ class AppViewModel : ViewModel() {
                 if (user != null) {
                     _state.update { it.copy(systemInitialized = true) }
                     if (autoLoginIfRoot && !auth.token.isNullOrBlank()) {
-                        onAuthenticated(user, auth.token).map { user }
+                        onAuthenticated(user, auth.token, auth.institution).map { user }
                     } else {
                         Result.success(user)
                     }
@@ -327,33 +396,117 @@ class AppViewModel : ViewModel() {
         )
     }
 
-    private suspend fun onAuthenticated(user: UserDto, token: String, persistToken: Boolean = true): Result<Unit> {
+    private suspend fun onAuthenticated(
+        user: UserDto,
+        token: String,
+        institution: InstitutionDto? = null,
+        persistToken: Boolean = true
+    ): Result<Unit> {
         if (persistToken && !SecureTokenStore.saveToken(app, token)) {
             return Result.failure(Exception("Unable to store secure session token on device"))
         }
         cache.saveObject("current_user", user)
+        if (institution != null) {
+            cache.saveObject("current_institution", institution)
+            if (user.isPlatformAdmin) {
+                prefs.setActiveInstitution(institution.id, institution.code, institution.name, institution.tagline, institution.logoUrl)
+            }
+        } else if (user.isPlatformAdmin && persistToken) {
+            prefs.clearActiveInstitution()
+            cache.saveObject("current_institution", null)
+        }
+        val activeInstId = if (user.isPlatformAdmin) prefs.getActiveInstitutionId().ifBlank { null } else null
         prefs.setUserAccent(user.themeColor)
         callManager.syncUserIdentity(user.email, user.displayName(), user.isStaff)
-        val initialClasses = _state.value.classes
-        connectRealtimeForUser(user, initialClasses, emptyList())
+        val shouldLoadCampus = !user.isPlatformAdmin || !activeInstId.isNullOrBlank()
+        val initialClasses = if (shouldLoadCampus) _state.value.classes else emptyList()
+        if (shouldLoadCampus) {
+            connectRealtimeForUser(user, initialClasses, emptyList())
+        } else {
+            socket.disconnect()
+        }
         _state.update {
             it.copy(
                 user = user,
+                institution = institution,
+                activeInstitutionId = activeInstId,
+                classes = initialClasses,
                 userAccent = user.themeColor,
                 systemInitialized = true,
                 isBootstrapping = false
             )
         }
-        // Hydrate fresh classes + special batches in viewModelScope so LoginScreen unmount never cancels it
+        if (shouldLoadCampus) {
+            // Hydrate fresh classes + special batches in viewModelScope so LoginScreen unmount never cancels it
+            viewModelScope.launch {
+                val classes = refreshClasses()
+                val batches = safeApiCall { api.getSpecialBatches() }.getOrNull()?.data ?: emptyList()
+                cache.saveObject("special_batches_list", batches)
+                val batchIds = batches.map { it.id }.filter { it.isNotBlank() }
+                _state.update { it.copy(enrolledBatchIds = batchIds) }
+                connectRealtimeForUser(user, classes, batchIds)
+            }
+        }
+        return Result.success(Unit)
+    }
+
+    fun enterInstitution(inst: InstitutionDto) {
+        val currentUser = _state.value.user ?: return
+        if (!currentUser.isPlatformAdmin || inst.id.isBlank()) return
         viewModelScope.launch {
+            prefs.setActiveInstitution(inst.id, inst.code, inst.name, inst.tagline, inst.logoUrl)
+            cache.saveObject("current_institution", inst)
+            cache.saveObject("classes_list", emptyList<String>())
+            cache.saveObject("special_batches_list", emptyList<SpecialBatchDto>())
+            _state.update {
+                it.copy(
+                    institution = inst,
+                    activeInstitutionId = inst.id,
+                    classes = emptyList(),
+                    enrolledBatchIds = emptyList()
+                )
+            }
+            launch {
+                safeApiCall { api.getSystemTheme() }.onSuccess { resp ->
+                    resp.themeColor?.let { accent ->
+                        prefs.setSystemAccent(accent)
+                        _state.update { s -> s.copy(systemAccent = accent) }
+                    }
+                }
+            }
+            launch {
+                safeApiCall { api.getCallSettings() }.onSuccess { resp ->
+                    callManager.setStudentCallsEnabledState(resp.studentCallsEnabled)
+                }
+            }
             val classes = refreshClasses()
             val batches = safeApiCall { api.getSpecialBatches() }.getOrNull()?.data ?: emptyList()
             cache.saveObject("special_batches_list", batches)
             val batchIds = batches.map { it.id }.filter { it.isNotBlank() }
             _state.update { it.copy(enrolledBatchIds = batchIds) }
-            connectRealtimeForUser(user, classes, batchIds)
+            connectRealtimeForUser(currentUser, classes, batchIds)
         }
-        return Result.success(Unit)
+    }
+
+    fun exitInstitution() {
+        viewModelScope.launch {
+            prefs.clearActiveInstitution()
+            cache.saveObject("current_institution", null)
+            socket.disconnect()
+            try {
+                app.stopService(Intent(app, BackgroundSocketService::class.java))
+            } catch (_: Exception) {
+            }
+            _state.update {
+                it.copy(
+                    institution = null,
+                    activeInstitutionId = null,
+                    classes = emptyList(),
+                    enrolledBatchIds = emptyList(),
+                    socketConnected = false
+                )
+            }
+        }
     }
 
     private fun connectRealtimeForUser(user: UserDto, classes: List<String>, batchIds: List<String>) {
@@ -573,6 +726,9 @@ class AppViewModel : ViewModel() {
         _state.update {
             it.copy(
                 user = null,
+                institution = null,
+                activeInstitutionId = null,
+                classes = emptyList(),
                 enrolledBatchIds = emptyList(),
                 socketConnected = false,
                 activeBanner = null

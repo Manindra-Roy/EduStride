@@ -8,7 +8,10 @@ export const socket = io(socketUrl, {
   autoConnect: false,
   transports: ['polling', 'websocket'],
   auth: (cb) => {
-    cb({ token: localStorage.getItem('token') || '' });
+    cb({
+      token: localStorage.getItem('token') || '',
+      institutionId: localStorage.getItem('edustride_active_institution_id') || ''
+    });
   }
 });
 

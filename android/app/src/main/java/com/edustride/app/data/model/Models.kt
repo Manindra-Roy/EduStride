@@ -100,6 +100,112 @@ data class ChatUploadResponse(
 )
 
 // ==========================================
+// INSTITUTION & PLATFORM
+// ==========================================
+
+data class InstitutionLimitsDto(
+    @SerializedName("max_students") val maxStudents: Int = 500,
+    @SerializedName("max_teachers") val maxTeachers: Int = 50,
+    @SerializedName("max_devices") val maxDevices: Int = 5,
+    @SerializedName("max_batches") val maxBatches: Int = 20
+)
+
+data class InstitutionSettingsDto(
+    @SerializedName("fee_billing_mode") val feeBillingMode: String = "prepaid",
+    @SerializedName("student_calls_enabled") val studentCallsEnabled: Boolean = true
+)
+
+data class InstitutionDto(
+    val id: String = "",
+    val code: String = "",
+    val name: String = "EduStride",
+    val tagline: String = "Institutional Intranet Portal",
+    @SerializedName("logo_url") val logoUrl: String? = null,
+    @SerializedName("theme_color") val themeColor: String = "indigo",
+    @SerializedName("contact_email") val contactEmail: String = "",
+    @SerializedName("contact_phone") val contactPhone: String = "",
+    val address: String = "",
+    val status: String = "Active",
+    val plan: String = "Pro",
+    val limits: InstitutionLimitsDto = InstitutionLimitsDto(),
+    val settings: InstitutionSettingsDto = InstitutionSettingsDto()
+)
+
+data class InstitutionLookupResponse(
+    val success: Boolean = false,
+    val message: String? = null,
+    val institution: InstitutionDto? = null
+)
+
+data class InstitutionStatsDto(
+    val studentCount: Int = 0,
+    val teacherCount: Int = 0,
+    val deviceCount: Int = 0,
+    val batchCount: Int = 0
+)
+
+data class PlatformInstitutionDto(
+    val id: String = "",
+    val code: String = "",
+    val name: String = "",
+    val tagline: String = "Institutional Intranet Portal",
+    @SerializedName("logo_url") val logoUrl: String? = null,
+    @SerializedName("theme_color") val themeColor: String = "indigo",
+    @SerializedName("contact_email") val contactEmail: String = "",
+    @SerializedName("contact_phone") val contactPhone: String = "",
+    val address: String = "",
+    val status: String = "Active",
+    val plan: String = "Pro",
+    val limits: InstitutionLimitsDto = InstitutionLimitsDto(),
+    val settings: InstitutionSettingsDto = InstitutionSettingsDto(),
+    val stats: InstitutionStatsDto = InstitutionStatsDto(),
+    val superAdminEmail: String = ""
+) {
+    fun toInstitutionDto(): InstitutionDto = InstitutionDto(
+        id = id,
+        code = code,
+        name = name,
+        tagline = tagline,
+        logoUrl = logoUrl,
+        themeColor = themeColor,
+        contactEmail = contactEmail,
+        contactPhone = contactPhone,
+        address = address,
+        status = status,
+        plan = plan,
+        limits = limits,
+        settings = settings
+    )
+}
+
+data class PlatformOverviewDto(
+    val totalInstitutions: Int = 0,
+    val activeInstitutions: Int = 0,
+    val suspendedInstitutions: Int = 0,
+    val totalStudents: Int = 0,
+    val totalTeachers: Int = 0,
+    val totalDevices: Int = 0,
+    val totalBatches: Int = 0,
+    val recentInstitutions: List<PlatformInstitutionDto> = emptyList()
+)
+
+data class LoginInstitutionOption(
+    val code: String = "",
+    val name: String = "",
+    @SerializedName("logo_url") val logoUrl: String? = null,
+    @SerializedName("theme_color") val themeColor: String = "indigo"
+)
+
+sealed class LoginResult {
+    data class Success(val user: UserDto) : LoginResult()
+    data class RequiresInstitutionCode(
+        val message: String,
+        val institutions: List<LoginInstitutionOption>
+    ) : LoginResult()
+    data class Failure(val message: String) : LoginResult()
+}
+
+// ==========================================
 // AUTH & USER
 // ==========================================
 
@@ -107,7 +213,8 @@ data class AuthResponse(
     val success: Boolean = false,
     val message: String? = null,
     val token: String? = null,
-    val user: UserDto? = null
+    val user: UserDto? = null,
+    val institution: InstitutionDto? = null
 )
 
 data class UserDto(
@@ -115,13 +222,15 @@ data class UserDto(
     @SerializedName("_id") val mongoId: String? = null,
     val email: String = "",
     val role: String = "Student",
+    val institution: String? = null,
     val studentProfile: JsonElement? = null,
     @SerializedName("profile_pic") val profilePic: String? = null,
     @SerializedName("theme_color") val themeColor: String? = null,
     val createdAt: String? = null
 ) {
     val id: String get() = idField?.takeIf { it.isNotBlank() } ?: mongoId.orEmpty()
-    val isSuperAdmin: Boolean get() = role.equals("SuperAdmin", ignoreCase = true)
+    val isPlatformAdmin: Boolean get() = role.equals("PlatformAdmin", ignoreCase = true)
+    val isSuperAdmin: Boolean get() = role.equals("SuperAdmin", ignoreCase = true) || isPlatformAdmin
     val isTeacher: Boolean get() = role.equals("Teacher", ignoreCase = true)
     val isStaff: Boolean get() = isSuperAdmin || isTeacher
     val isStudent: Boolean get() = role.equals("Student", ignoreCase = true)
