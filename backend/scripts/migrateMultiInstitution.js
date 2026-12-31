@@ -37,7 +37,7 @@ const TENANT_MODELS = [
   { name: 'SpecialBatch', model: SpecialBatch, filter: {}, exemptUniqueKeys: [] },
   { name: 'BiometricDevice', model: BiometricDevice, filter: {}, exemptUniqueKeys: ['device_id'] },
   { name: 'FingerprintTemplate', model: FingerprintTemplate, filter: {}, exemptUniqueKeys: ['device_id'] },
-  { name: 'GateEntryLog', model: GateEntryLog, filter: {}, exemptUniqueKeys: ['scan_id'] },
+  { name: 'GateEntryLog', model: GateEntryLog, filter: {}, exemptUniqueKeys: [] },
   {
     name: 'SystemSetting',
     model: SystemSetting,

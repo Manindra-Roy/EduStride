@@ -245,6 +245,13 @@ fun LoginScreen(
                     label = { Text("Institution Code (Optional)") },
                     placeholder = { Text("Leave blank if single campus") },
                     leadingIcon = { Icon(Icons.Default.Apartment, contentDescription = null, tint = c.accent) },
+                    trailingIcon = if (institutionCode.isNotEmpty()) {
+                        {
+                            IconButton(onClick = { institutionCode = ""; errorMsg = null }) {
+                                Icon(Icons.Default.Close, contentDescription = "Clear institution code", tint = c.textMuted)
+                            }
+                        }
+                    } else null,
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                     shape = RoundedCornerShape(16.dp),
@@ -335,7 +342,10 @@ fun LoginScreen(
             shape = RoundedCornerShape(22.dp),
             title = { Text("Select Your Institution", color = c.textPrimary, fontWeight = FontWeight.Bold) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     Text(
                         "Multiple campuses match this email and password. Choose which institution to open:",
                         style = MaterialTheme.typography.bodySmall,

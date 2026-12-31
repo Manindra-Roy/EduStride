@@ -366,6 +366,10 @@ router.post('/login', async (req, res, next) => {
           user = matched[0];
         } else {
           const activeMatches = matched.filter(c => c.role === 'PlatformAdmin' || c.institution?.status === 'Active');
+          if (activeMatches.length === 0) {
+            res.status(403);
+            throw new Error('This institution is currently suspended. Please contact platform support.');
+          }
           if (activeMatches.length === 1) {
             user = activeMatches[0];
           } else {

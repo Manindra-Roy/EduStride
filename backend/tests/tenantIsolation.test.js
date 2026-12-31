@@ -6,6 +6,7 @@ import { normalizeRoom, scopeRoom } from '../config/socket.js';
 import { serializeInstitution, requireInstitution, authorize } from '../middleware/auth.js';
 import { getCampusBillingMode, setCampusBillingMode } from '../services/billingService.js';
 import { acquireCronLease, completeCronLease, releaseCronLease } from '../services/cron.js';
+import { computeOutgoingFeeArrears } from '../services/promotionService.js';
 
 import Institution from '../models/Institution.js';
 import User from '../models/User.js';
@@ -210,6 +211,7 @@ test('all tenant Mongoose schemas define institution ref and expected compound u
   assert.ok(hasUniqueIndex(ClassLevel, ['institution', 'name']), 'ClassLevel unique (institution, name)');
   assert.ok(hasUniqueIndex(Attendance, ['institution', 'class_level', 'date', 'session_name']), 'Attendance compound unique');
   assert.ok(hasUniqueIndex(FeeLedger, ['institution', 'student_id']), 'FeeLedger unique (institution, student_id)');
+  assert.ok(hasUniqueIndex(GateEntryLog, ['institution', 'scan_id']), 'GateEntryLog unique (institution, scan_id)');
   assert.ok(hasUniqueIndex(Subject, ['institution', 'name', 'class_level']), 'Subject unique (institution, name, class_level)');
   assert.ok(hasUniqueIndex(SystemSetting, ['institution', 'key']), 'SystemSetting unique (institution, key)');
 
@@ -221,4 +223,25 @@ test('all tenant Mongoose schemas define institution ref and expected compound u
   const validPlatform = new User({ email: 'owner@edustride.in', password: 'secret', role: 'PlatformAdmin', institution: new mongoose.Types.ObjectId() });
   await validPlatform.validate();
   assert.equal(validPlatform.institution, null, 'PlatformAdmin institution must be forced to null');
+});
+
+test('computeOutgoingFeeArrears respects postpaid campus billing mode', () => {
+  const istDec = { dateStr: '2026-12-15' };
+  const student = {
+    is_free_tier: false,
+    monthly_fee: 1000,
+    fee_billing_mode: 'inherit',
+    joining_date: new Date('2026-10-01T00:00:00.000Z')
+  };
+  const ledger = {
+    year: 2026,
+    arrears_status: 'None',
+    months: [
+      { month_name: 'October', status: 'Paid', amount_paid: 1000 },
+      { month_name: 'November', status: 'Unpaid', amount_paid: 0 },
+      { month_name: 'December', status: 'Unpaid', amount_paid: 0 }
+    ]
+  };
+  assert.equal(computeOutgoingFeeArrears(student, ledger, istDec, 'prepaid'), 2000);
+  assert.equal(computeOutgoingFeeArrears(student, ledger, istDec, 'postpaid'), 1000);
 });

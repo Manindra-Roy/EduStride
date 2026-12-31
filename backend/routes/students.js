@@ -71,9 +71,9 @@ const buildEmptyMonths = () => MONTH_NAMES.map(m => ({
   transactions: []
 }));
 
-// Helper to initialize 12-month ledger for a student (queries unique student_id, uses IST year)
+// Helper to initialize 12-month ledger for a student (scoped to institution, uses IST year)
 const initializeFeeLedger = async (studentId, institutionId, year = Number(getISTParts().dateStr.slice(0, 4))) => {
-  const exists = await FeeLedger.findOne({ student_id: studentId });
+  const exists = await FeeLedger.findOne({ institution: institutionId, student_id: studentId });
   if (!exists) {
     await FeeLedger.create({
       institution: institutionId,
@@ -110,7 +110,7 @@ const computePendingArrears = (ledger) => {
 // @desc    Get all students (with search, filter, pagination)
 // @route   GET /api/students
 // @access  Private
-router.get('/', protect, async (req, res, next) => {
+router.get('/', async (req, res, next) => {
   try {
     const { class_level, search, fee_status, status, include_graduated, page = 1, limit = 10 } = req.query;
     const cleanSearch = typeof search === 'string' && search.trim() ? search.trim() : '';
@@ -280,7 +280,7 @@ router.get('/', protect, async (req, res, next) => {
 // @desc    Get recent promotion batch runs for audit & rollback
 // @route   GET /api/students/promote/batches
 // @access  Private (SuperAdmin only)
-router.get('/promote/batches', protect, authorize('SuperAdmin'), async (req, res, next) => {
+router.get('/promote/batches', authorize('SuperAdmin'), async (req, res, next) => {
   try {
     const batches = await Student.aggregate([
       { $match: { institution: req.institutionId, 'academic_history.promotion_batch_id': { $exists: true, $ne: '' } } },
@@ -337,7 +337,7 @@ router.get('/promote/batches', protect, authorize('SuperAdmin'), async (req, res
 // @desc    Get single student details
 // @route   GET /api/students/:id
 // @access  Private
-router.get('/:id', protect, async (req, res, next) => {
+router.get('/:id', async (req, res, next) => {
   try {
     // If Student role, restrict to their own ID
     if (req.user.role === 'Student' && req.user.studentProfile?.toString() !== req.params.id) {
@@ -377,7 +377,7 @@ router.get('/:id', protect, async (req, res, next) => {
 // @desc    Create a new student
 // @route   POST /api/students
 // @access  Private (Admin/Teacher)
-router.post('/', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+router.post('/', authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
     const {
       name,
@@ -474,7 +474,7 @@ router.post('/', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, n
 // @desc    Update a student (whitelisted fields only)
 // @route   PUT /api/students/:id
 // @access  Private (Admin/Teacher)
-router.put('/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+router.put('/:id', authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
     const student = await Student.findOne({ _id: req.params.id, institution: req.institutionId });
     if (!student) {
@@ -515,6 +515,14 @@ router.put('/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, res,
       updateFields.secondary_contact = secondary_contact.trim();
     }
     if (typeof status === 'string' && ['Active', 'Inactive'].includes(status)) {
+      if (oldStatus !== 'Active' && status === 'Active') {
+        const activeCount = await Student.countDocuments({ institution: req.institutionId, status: 'Active' });
+        const maxStudents = req.institution?.limits?.max_students ?? 500;
+        if (activeCount >= maxStudents) {
+          res.status(403);
+          throw new Error(`Student limit reached (${maxStudents}). Upgrade institution plan to reactivate more students.`);
+        }
+      }
       updateFields.status = status;
     }
     if (joining_date !== undefined) {
@@ -614,7 +622,7 @@ router.put('/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, res,
 // @desc    Delete a student (and clean up all references)
 // @route   DELETE /api/students/:id
 // @access  Private (Admin/Teacher)
-router.delete('/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+router.delete('/:id', authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
     const student = await Student.findOne({ _id: req.params.id, institution: req.institutionId });
     if (!student) {
@@ -669,7 +677,7 @@ router.delete('/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, r
 // @desc    Get bulk attendance for a class on a specific date and session, integrated with schedule
 // @route   GET /api/students/attendance/bulk
 // @access  Private (Admin/Teacher)
-router.get('/attendance/bulk', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+router.get('/attendance/bulk', authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
     const { class_level, date, session_name } = req.query;
     if (typeof class_level !== 'string' || !class_level.trim() || typeof date !== 'string' || !date.trim()) {
@@ -795,7 +803,7 @@ router.get('/attendance/bulk', protect, authorize('SuperAdmin', 'Teacher'), asyn
 // @desc    Bulk log daily attendance for a class & session
 // @route   POST /api/students/attendance/bulk
 // @access  Private (Admin/Teacher)
-router.post('/attendance/bulk', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+router.post('/attendance/bulk', authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
     const { class_level, date, session_name, attendance_list } = req.body || {};
     if (typeof class_level !== 'string' || !class_level.trim() || !Array.isArray(attendance_list) || typeof date !== 'string' || !date.trim()) {
@@ -892,7 +900,7 @@ router.post('/attendance/bulk', protect, authorize('SuperAdmin', 'Teacher'), asy
 // @desc    Merge single-student attendance update (e.g. Android quick swipe) without overwriting classmates
 // @route   PATCH /api/students/:id/attendance
 // @access  Private (Admin/Teacher)
-router.patch('/:id/attendance', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+router.patch('/:id/attendance', authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
     const student = await Student.findOne({ _id: req.params.id, institution: req.institutionId }).select('_id name class_level status').lean();
     if (!student) {
@@ -919,7 +927,7 @@ router.patch('/:id/attendance', protect, authorize('SuperAdmin', 'Teacher'), asy
     const cleanClassLevel = String(student.class_level || '').trim().toUpperCase();
     const cleanSession = (typeof session_name === 'string' && session_name.trim() && session_name.trim() !== 'General Session')
       ? session_name.trim()
-      : await resolveActiveSessionForClass(cleanClassLevel, cleanDateStr, istNow.totalMinutes, req.institutionId);
+      : await resolveActiveSessionForClass(cleanClassLevel, cleanDateStr, istNow.totalMinutes, '', req.institutionId);
 
     const lockKey = makeSheetLockKey(cleanClassLevel, cleanDateStr, cleanSession, req.institutionId);
     await withSheetLock(lockKey, async () => {
@@ -1005,7 +1013,7 @@ router.patch('/:id/attendance', protect, authorize('SuperAdmin', 'Teacher'), asy
 // @desc    Get detailed daily attendance history for a student
 // @route   GET /api/students/:id/attendance
 // @access  Private
-router.get('/:id/attendance', protect, async (req, res, next) => {
+router.get('/:id/attendance', async (req, res, next) => {
   try {
     const studentId = req.params.id;
 
@@ -1062,7 +1070,7 @@ router.get('/:id/attendance', protect, async (req, res, next) => {
 // @desc    Add a test score for a student
 // @route   POST /api/students/:id/test-scores
 // @access  Private (Admin/Teacher)
-router.post('/:id/test-scores', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+router.post('/:id/test-scores', authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
     const { subject, test_name, marks_obtained, total_marks, date } = req.body || {};
 
@@ -1137,7 +1145,7 @@ router.post('/:id/test-scores', protect, authorize('SuperAdmin', 'Teacher'), asy
 // @desc    Add a tuition test score for a student
 // @route   POST /api/students/:id/tuition-test-scores
 // @access  Private (Admin/Teacher)
-router.post('/:id/tuition-test-scores', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+router.post('/:id/tuition-test-scores', authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
     const { subject, test_name, marks_obtained, total_marks, date } = req.body || {};
 
@@ -1284,10 +1292,10 @@ const handleScoreDelete = (scoreArrayField, recalcRolls) => async (req, res, nex
   }
 };
 
-router.put('/:id/test-scores/:scoreId', protect, authorize('SuperAdmin', 'Teacher'), handleScoreUpdate('test_scores', true));
-router.delete('/:id/test-scores/:scoreId', protect, authorize('SuperAdmin', 'Teacher'), handleScoreDelete('test_scores', true));
-router.put('/:id/tuition-test-scores/:scoreId', protect, authorize('SuperAdmin', 'Teacher'), handleScoreUpdate('tuition_test_scores', false));
-router.delete('/:id/tuition-test-scores/:scoreId', protect, authorize('SuperAdmin', 'Teacher'), handleScoreDelete('tuition_test_scores', false));
+router.put('/:id/test-scores/:scoreId', authorize('SuperAdmin', 'Teacher'), handleScoreUpdate('test_scores', true));
+router.delete('/:id/test-scores/:scoreId', authorize('SuperAdmin', 'Teacher'), handleScoreDelete('test_scores', true));
+router.put('/:id/tuition-test-scores/:scoreId', authorize('SuperAdmin', 'Teacher'), handleScoreUpdate('tuition_test_scores', false));
+router.delete('/:id/tuition-test-scores/:scoreId', authorize('SuperAdmin', 'Teacher'), handleScoreDelete('tuition_test_scores', false));
 
 // Shared planner for promotion preview & execution (supports single-class, studentIds, and multi-class top-down runs)
 const buildPromotionPlan = async (body = {}, institutionId) => {
@@ -1420,7 +1428,8 @@ const buildPromotionPlan = async (body = {}, institutionId) => {
   }
 
   const studentIdsList = fetchedStudents.map(s => s._id);
-  const [existingLedgers, fpCountsAgg, activeBatches] = await Promise.all([
+  const [campusBillingMode, existingLedgers, fpCountsAgg, activeBatches] = await Promise.all([
+    getCampusBillingMode(institutionId),
     FeeLedger.find({ institution: institutionId, student_id: { $in: studentIdsList } }).lean(),
     FingerprintTemplate.aggregate([
       { $match: { institution: institutionId, student: { $in: studentIdsList } } },
@@ -1481,7 +1490,7 @@ const buildPromotionPlan = async (body = {}, institutionId) => {
         perStudentDecisions
       });
 
-      const outgoingArrears = computeOutgoingFeeArrears(student, currentLedger);
+      const outgoingArrears = computeOutgoingFeeArrears(student, currentLedger, getISTParts(), campusBillingMode);
       const carriedArrears = carryForwardArrears !== false ? outgoingArrears : 0;
       const oldClass = String(student.class_level || '').trim().toUpperCase();
       affectedClasses.add(oldClass);
@@ -1551,7 +1560,7 @@ const buildPromotionPlan = async (body = {}, institutionId) => {
 // @desc    Dry-run preview of Student Session Promotion impact
 // @route   POST /api/students/promote/preview
 // @access  Private (SuperAdmin only)
-router.post('/promote/preview', protect, authorize('SuperAdmin'), async (req, res, next) => {
+router.post('/promote/preview', authorize('SuperAdmin'), async (req, res, next) => {
   try {
     const plan = await buildPromotionPlan(req.body || {}, req.institutionId);
     res.json({
@@ -1715,7 +1724,7 @@ router.post('/promote', authorize('SuperAdmin'), async (req, res, next) => {
 
         ledgerBulkOps.push({
           updateOne: {
-            filter: { student_id: student._id },
+            filter: { institution: req.institutionId, student_id: student._id },
             update: {
               $set: {
                 year: parsedYear,
@@ -1738,7 +1747,7 @@ router.post('/promote', authorize('SuperAdmin'), async (req, res, next) => {
       } else if (currentLedger && !carryForwardArrears && outgoingArrears > 0) {
         ledgerBulkOps.push({
           updateOne: {
-            filter: { student_id: student._id },
+            filter: { institution: req.institutionId, student_id: student._id },
             update: {
               $set: {
                 arrears_status: 'Waived',
@@ -2027,7 +2036,7 @@ router.post('/promote/rollback', authorize('SuperAdmin'), async (req, res, next)
       if (Array.isArray(lastEntry.fee_ledger) && lastEntry.fee_ledger.length > 0) {
         ledgerBulkOps.push({
           updateOne: {
-            filter: { student_id: student._id },
+            filter: { institution: req.institutionId, student_id: student._id },
             update: {
               $set: {
                 year: restoredYear,

@@ -111,6 +111,16 @@ class CacheRepository(private val db: EduStrideDatabase) {
         }
     }
 
+    suspend fun clearTenantCache() = withContext(Dispatchers.IO) {
+        val savedUserEntry = db.cacheDao().get("current_user")
+        db.cacheDao().clearAll()
+        if (savedUserEntry != null) {
+            db.cacheDao().put(savedUserEntry)
+        }
+        db.studentCacheDao().clearAll()
+        db.chatCacheDao().clearAll()
+    }
+
     suspend fun clearAll() = withContext(Dispatchers.IO) {
         db.cacheDao().clearAll()
         db.studentCacheDao().clearAll()

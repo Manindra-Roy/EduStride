@@ -135,6 +135,17 @@ class NativeVoiceCallManager(
         }
     }
 
+    fun resetTenantState() {
+        leaveOrEndCall(terminateForAll = false)
+        _state.update {
+            it.copy(
+                activeRoomCalls = emptyMap(),
+                incomingBanner = null,
+                errorMessage = null
+            )
+        }
+    }
+
     fun formatRoomLabel(room: String, customLabel: String? = null): String {
         if (!customLabel.isNullOrBlank()) return customLabel
         val trimmed = room.trim()

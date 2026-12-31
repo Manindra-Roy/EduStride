@@ -53,7 +53,7 @@ const RemoteAudioPlayer = ({ stream }) => {
 };
 
 export const CallProvider = ({ children }) => {
-  const { user, loading: authLoading, logout, reloadUser, activeInstitutionId } = useAuth();
+  const { user, loading: authLoading, logout, reloadUser, activeInstitutionId, exitInstitution } = useAuth();
   const location = useLocation();
   const navigate = useNavigate();
 
@@ -439,15 +439,16 @@ export const CallProvider = ({ children }) => {
     // Wait until initial /api/auth/me resolves so page reload never wipes Android background sync session
     if (authLoading) return;
 
-    if (!userId || (userRole === 'PlatformAdmin' && !activeInstitutionId)) {
-      handleEndCall(false);
-      activeCallsMapRef.current.clear();
-      roomLabelsRef.current.clear();
-      setIncomingCall(null);
-      setActiveRoomCall(null);
-      setCurrentRoom('');
-      clearAllToasts();
+    // Always reset tenant-scoped call/room/toast state before connecting to a new user or campus
+    handleEndCall(false);
+    activeCallsMapRef.current.clear();
+    roomLabelsRef.current.clear();
+    setIncomingCall(null);
+    setActiveRoomCall(null);
+    setCurrentRoom('');
+    clearAllToasts();
 
+    if (!userId || (userRole === 'PlatformAdmin' && !activeInstitutionId)) {
       if (socket.connected) {
         socket.disconnect();
       }
@@ -455,6 +456,10 @@ export const CallProvider = ({ children }) => {
         nativeBridge.logoutUser();
       }
       return;
+    }
+
+    if (socket.connected) {
+      socket.disconnect();
     }
 
     let effectCancelled = false;
@@ -821,7 +826,12 @@ export const CallProvider = ({ children }) => {
     const handleConnectError = (err) => {
       const msg = err?.message || '';
       console.error('Global Socket connection error:', msg);
-      if (/invalid|expired|invalidated|authentication required|user not found/i.test(msg)) {
+      if (/target institution not found/i.test(msg) && userRef.current?.role === 'PlatformAdmin') {
+        socket.disconnect();
+        exitInstitution();
+        return;
+      }
+      if (/invalid|expired|invalidated|authentication required|user not found|suspended|inactive|graduated|not linked/i.test(msg)) {
         socket.disconnect();
         logout();
       }
@@ -900,6 +910,7 @@ export const CallProvider = ({ children }) => {
     userId,
     userRole,
     activeInstitutionId,
+    exitInstitution,
     studentProfileId,
     studentClassLevel,
     logout,

@@ -360,7 +360,15 @@ class RealtimeSocketManager(
             val rawErr = args.firstOrNull()?.toString().orEmpty()
             Log.w(TAG, "Socket error: $rawErr")
             val lower = rawErr.lowercase()
-            if (lower.contains("invalid") || lower.contains("expired") || lower.contains("authentication") || lower.contains("inactive") || lower.contains("invalidated")) {
+            if (lower.contains("invalid") ||
+                lower.contains("expired") ||
+                lower.contains("authentication") ||
+                lower.contains("inactive") ||
+                lower.contains("invalidated") ||
+                lower.contains("suspended") ||
+                lower.contains("not found") ||
+                lower.contains("not linked")
+            ) {
                 s.disconnect()
             }
         }

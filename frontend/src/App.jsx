@@ -298,17 +298,23 @@ const AppContent = () => {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
     const currentInstId = institution?.id || null;
     const instChanged = prevInstIdRef.current !== currentInstId;
     prevInstIdRef.current = currentInstId;
 
     const applyActiveTheme = async (forceRefresh = false) => {
+      // Let Login.jsx ?code=XXX preview own the theme while unauthenticated
+      if (!user && window.location.pathname === '/login' && new URLSearchParams(window.location.search).get('code')) {
+        return;
+      }
       let activeColor = systemThemeRef.current || 'indigo';
       let hasSystemTheme = systemThemeRef.current !== null;
 
       if (forceRefresh || instChanged || systemThemeRef.current === null) {
         try {
           const sysResponse = await axios.get('/api/system/theme', (forceRefresh || instChanged) ? { skipDedup: true } : undefined);
+          if (cancelled) return;
           if (sysResponse.data.success && sysResponse.data.theme_color) {
             activeColor = sysResponse.data.theme_color;
             systemThemeRef.current = activeColor;
@@ -319,6 +325,7 @@ const AppContent = () => {
         }
       }
 
+      if (cancelled) return;
       if (user) {
         if (user.theme_color) {
           activeColor = user.theme_color;
@@ -341,6 +348,7 @@ const AppContent = () => {
 
     window.addEventListener('systemThemeUpdated', handleSystemThemeUpdate);
     return () => {
+      cancelled = true;
       window.removeEventListener('systemThemeUpdated', handleSystemThemeUpdate);
     };
   }, [user?.id, user?.theme_color, institution?.id]);

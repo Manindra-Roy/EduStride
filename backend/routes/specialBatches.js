@@ -787,12 +787,20 @@ router.post('/:id/attendance', authorize('SuperAdmin', 'Teacher'), async (req, r
       (r.session_name || 'Session 1') === session
     );
 
-    // Deduplicate attendance records by student ID and skip null entries
+    // Deduplicate attendance records by student ID, validate tenant ownership, and skip invalid entries
+    const candidateIds = records
+      .map(r => (r && r.student ? String(r.student).trim() : ''))
+      .filter(id => /^[0-9a-fA-F]{24}$/.test(id));
+    const validStudents = candidateIds.length > 0
+      ? await Student.find({ _id: { $in: candidateIds }, institution: req.institutionId }).select('_id').lean()
+      : [];
+    const allowedStudentIds = new Set(validStudents.map(s => String(s._id)));
+
     const dedupedRecordsMap = new Map();
     for (const rec of records) {
       if (!rec || !rec.student) continue;
       const sid = String(rec.student).trim();
-      if (!sid) continue;
+      if (!allowedStudentIds.has(sid)) continue;
       dedupedRecordsMap.set(sid, {
         student: sid,
         status: rec.status || 'Absent',
@@ -831,7 +839,7 @@ router.post('/:id/attendance', authorize('SuperAdmin', 'Teacher'), async (req, r
 // @route   POST /api/special-batches/:id/test-scores
 // @desc    Record exam test score entry for special batch
 // @access  Private (SuperAdmin, owning Teacher)
-router.post('/:id/test-scores', protect, authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
+router.post('/:id/test-scores', authorize('SuperAdmin', 'Teacher'), async (req, res, next) => {
   try {
     const { test_name, subject, total_marks, passing_marks, date, scores } = req.body || {};
     const totalNum = Number(total_marks);
@@ -850,11 +858,19 @@ router.post('/:id/test-scores', protect, authorize('SuperAdmin', 'Teacher'), asy
       passingNum = Math.min(40, totalNum);
     }
 
+    const candidateScoreIds = scores
+      .map(s => (s && s.student ? String(s.student).trim() : ''))
+      .filter(id => /^[0-9a-fA-F]{24}$/.test(id));
+    const validScoreStudents = candidateScoreIds.length > 0
+      ? await Student.find({ _id: { $in: candidateScoreIds }, institution: req.institutionId }).select('_id').lean()
+      : [];
+    const allowedScoreStudentIds = new Set(validScoreStudents.map(s => String(s._id)));
+
     const dedupedScoresMap = new Map();
     for (const s of scores) {
       if (!s || !s.student) continue;
       const sid = String(s.student).trim();
-      if (!sid) continue;
+      if (!allowedScoreStudentIds.has(sid)) continue;
       const obtained = Number(s.marks_obtained || 0);
       if (!Number.isFinite(obtained) || obtained < 0 || obtained > totalNum) {
         return res.status(400).json({ success: false, message: `Marks obtained must be between 0 and ${totalNum}` });

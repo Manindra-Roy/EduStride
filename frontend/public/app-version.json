@@ -1,10 +1,10 @@
 {
-  "versionName": "4.0.0",
-  "versionCode": 20,
-  "apkFilename": "EduStride-v4.0.0.apk",
-  "downloadUrl": "https://edustride.in/EduStride-v4.0.0.apk",
+  "versionName": "4.0.1",
+  "versionCode": 21,
+  "apkFilename": "EduStride-v4.0.1.apk",
+  "downloadUrl": "https://edustride.in/EduStride-v4.0.1.apk",
   "fallbackDownloadUrl": "https://api.edustride.in/api/system/download-apk",
-  "releaseNotes": "Multi-Institutional Platform Release: Platform Owner console, optional Institution Code login with campus disambiguation, dynamic campus logo/name/tagline branding, and strict per-institution data & Socket.IO isolation.",
+  "releaseNotes": "Multi-tenant hardening release fixing 30 audited bugs across Backend, Web, and Android: tenant-scoped biometric scan_id, quick-swipe attendance fix, postpaid promotion arrears fix, cross-tenant cache/Room/call cleanup on campus switch, PlatformAdmin Edit/Delete/Refresh/Settings UI, and edge-to-edge layout fixes.",
   "forceUpdate": false,
   "minSupportedVersionCode": 1
 }

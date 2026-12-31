@@ -2,15 +2,22 @@ const DEFAULT_TTL_MS = 1200;
 const MAX_CACHE_ENTRIES = 60;
 
 let installed = false;
+let cacheEpoch = 0;
 const inFlight = new Map();
 const recentCache = new Map();
 
-const extractAuthHeader = (headers, fallbackAuth = '') => {
-  if (!headers) return fallbackAuth;
+const extractHeader = (headers, key, fallback = '') => {
+  if (!headers) return fallback;
   if (typeof headers.get === 'function') {
-    return headers.get('Authorization') || headers.get('authorization') || fallbackAuth;
+    return headers.get(key) || headers.get(key.toLowerCase()) || fallback;
   }
-  return headers.Authorization || headers.authorization || fallbackAuth;
+  const lower = key.toLowerCase();
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === lower && v !== undefined && v !== null) {
+      return v;
+    }
+  }
+  return fallback;
 };
 
 const pruneCache = (now) => {
@@ -27,7 +34,9 @@ const pruneCache = (now) => {
 };
 
 export const clearGetDedupCache = () => {
+  cacheEpoch++;
   recentCache.clear();
+  inFlight.clear();
 };
 
 export const installAxiosDedup = (axiosInstance) => {
@@ -39,11 +48,11 @@ export const installAxiosDedup = (axiosInstance) => {
   const buildKey = (config) => {
     const uri = axiosInstance.getUri(config);
     const fallbackAuth = axiosInstance.defaults.headers?.common?.Authorization || '';
-    const auth = extractAuthHeader(config.headers, fallbackAuth);
-    return `${uri}||${auth}`;
+    const auth = extractHeader(config.headers, 'Authorization', fallbackAuth);
+    const fallbackInst = axiosInstance.defaults.headers?.common?.['X-Institution-Id'] || '';
+    const instId = extractHeader(config.headers, 'X-Institution-Id', fallbackInst);
+    return `${uri}||${auth}||${instId}`;
   };
-
-  let cacheEpoch = 0;
 
   axiosInstance.defaults.adapter = async (config) => {
     const method = String(config.method || 'get').toLowerCase();

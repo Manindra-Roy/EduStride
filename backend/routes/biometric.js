@@ -539,9 +539,9 @@ router.post('/device/scan', authenticateDevice, async (req, res, next) => {
     // Non-blocking heartbeat timestamp update
     BiometricDevice.updateOne({ _id: device._id }, { $set: { last_heartbeat: new Date() } }).catch(() => {});
 
-    // 1. Check scan_id idempotency FIRST if provided (offline retry deduplication)
+    // 1. Check scan_id idempotency FIRST if provided (offline retry deduplication, scoped per institution)
     if (cleanScanId) {
-      const existingByScanId = await GateEntryLog.findOne({ scan_id: cleanScanId })
+      const existingByScanId = await GateEntryLog.findOne({ institution: req.institutionId, scan_id: cleanScanId })
         .populate('student', 'name class_level roll_number')
         .lean();
       if (existingByScanId) {
@@ -598,7 +598,7 @@ router.post('/device/scan', authenticateDevice, async (req, res, next) => {
       .populate('student', 'institution name roll_number class_level status parent_name parent_email primary_contact')
       .lean();
 
-    if (!template || !template.student) {
+    if (!template || !template.student || String(template.student.institution) !== String(req.institutionId)) {
       return res.status(404).json({
         success: false,
         status: 'UNASSIGNED',
@@ -619,7 +619,7 @@ router.post('/device/scan', authenticateDevice, async (req, res, next) => {
     // 3. Serialize per student._id to prevent multi-finger / multi-scanner cooldown bypass
     const responseData = await withStudentScanLock(student._id, async () => {
       if (cleanScanId) {
-        const racedExisting = await GateEntryLog.findOne({ scan_id: cleanScanId }).lean();
+        const racedExisting = await GateEntryLog.findOne({ institution: req.institutionId, scan_id: cleanScanId }).lean();
         if (racedExisting) {
           const existingIst = getISTParts(new Date(racedExisting.timestamp));
           return {
@@ -739,7 +739,7 @@ router.post('/device/scan', authenticateDevice, async (req, res, next) => {
         logDoc = await GateEntryLog.create(logPayload);
       } catch (createErr) {
         if (createErr?.code === 11000 && cleanScanId) {
-          const dup = await GateEntryLog.findOne({ scan_id: cleanScanId }).lean();
+          const dup = await GateEntryLog.findOne({ institution: req.institutionId, scan_id: cleanScanId }).lean();
           if (dup) {
             const dupIst = getISTParts(new Date(dup.timestamp));
             return {
@@ -1330,7 +1330,7 @@ router.put('/devices/:deviceId/toggle', protect, requireInstitution, authorize('
         const currentTray = normalizeTrayConfig(device.tray_config);
         device.tray_config = normalizeTrayConfig({ ...currentTray, ...tray_config });
       }
-      if (regenerate_key === true && req.user.role === 'SuperAdmin') {
+      if (regenerate_key === true && (req.user.role === 'SuperAdmin' || req.user.role === 'PlatformAdmin')) {
         device.api_key = crypto.randomBytes(24).toString('hex');
       }
 
@@ -1933,7 +1933,7 @@ router.post('/devices/:deviceId/cancel-command', protect, requireInstitution, au
       const hasClearAllQueued = Array.isArray(device.command_queue) &&
         device.command_queue.some(c => c.action === 'CLEAR_ALL');
 
-      if (req.user.role !== 'SuperAdmin' && (isClearAllActive || (req.body?.clear_queue === true && hasClearAllQueued))) {
+      if (req.user.role !== 'SuperAdmin' && req.user.role !== 'PlatformAdmin' && (isClearAllActive || (req.body?.clear_queue === true && hasClearAllQueued))) {
         return {
           httpStatus: 403,
           body: {

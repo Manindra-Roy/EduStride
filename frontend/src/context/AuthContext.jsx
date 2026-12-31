@@ -205,6 +205,10 @@ export const AuthProvider = ({ children }) => {
       const response = await axios.post('/api/auth/register', payload);
       if (response.data.success) {
         const tokenVal = response.data.token;
+        clearGetDedupCache();
+        localStorage.removeItem(ACTIVE_INSTITUTION_KEY);
+        delete axios.defaults.headers.common['X-Institution-Id'];
+        setActiveInstitutionId(null);
         axios.defaults.headers.common['Authorization'] = `Bearer ${tokenVal}`;
         localStorage.setItem('token', tokenVal);
         skipNextLoadRef.current = true;
@@ -233,13 +237,11 @@ export const AuthProvider = ({ children }) => {
     clearGetDedupCache();
     localStorage.setItem(ACTIVE_INSTITUTION_KEY, cleanId);
     axios.defaults.headers.common['X-Institution-Id'] = cleanId;
-    setActiveInstitutionId(cleanId);
-    setInstitution(instObj);
     if (socket.connected) {
       socket.disconnect();
     }
-    socket.connect();
-    window.dispatchEvent(new Event('systemThemeUpdated'));
+    setActiveInstitutionId(cleanId);
+    setInstitution(instObj);
     window.dispatchEvent(new Event('classesUpdated'));
   }, []);
 
@@ -247,12 +249,11 @@ export const AuthProvider = ({ children }) => {
     clearGetDedupCache();
     localStorage.removeItem(ACTIVE_INSTITUTION_KEY);
     delete axios.defaults.headers.common['X-Institution-Id'];
-    setActiveInstitutionId(null);
-    setInstitution(null);
     if (socket.connected) {
       socket.disconnect();
     }
-    window.dispatchEvent(new Event('systemThemeUpdated'));
+    setActiveInstitutionId(null);
+    setInstitution(null);
   }, []);
 
   const updateInstitution = useCallback((instObj) => {

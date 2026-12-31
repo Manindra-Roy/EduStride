@@ -149,7 +149,11 @@ fun ProfileSettingsDialog(
                     Text(user.displayName(), style = MaterialTheme.typography.titleMedium, color = c.textPrimary)
                     Text(user.email, style = MaterialTheme.typography.bodySmall, color = c.textMuted)
                     Spacer(Modifier.height(6.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    @OptIn(ExperimentalLayoutApi::class)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                         StatusPill(user.role, c.accent, c.accentSoft, leadingDot = true)
                         session.institution?.let { inst ->
                             StatusPill("${inst.name} (${inst.code})", c.success, c.successBg)

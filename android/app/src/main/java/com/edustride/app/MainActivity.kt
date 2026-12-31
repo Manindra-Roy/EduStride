@@ -66,6 +66,7 @@ import com.edustride.app.ui.components.AmbientMeshBackdrop
 import com.edustride.app.ui.components.AppUpdateSheet
 import com.edustride.app.ui.components.FloatingActiveCallPill
 import com.edustride.app.ui.components.IncomingVoiceCallBanner
+import com.edustride.app.ui.components.LocalPlatformBannerActive
 import com.edustride.app.ui.components.ProfileSettingsDialog
 import com.edustride.app.ui.components.SpotlightSearchOverlay
 import com.edustride.app.ui.components.StatusPill
@@ -214,8 +215,20 @@ private fun EduStrideNativeRoot(appViewModel: AppViewModel) {
     }
 
     val user = session.user!!
+    var showProfileDialog by remember { mutableStateOf(false) }
     if (user.isPlatformAdmin && session.activeInstitutionId.isNullOrBlank()) {
-        com.edustride.app.ui.screens.PlatformAdminScreen(session = session, appViewModel = appViewModel)
+        com.edustride.app.ui.screens.PlatformAdminScreen(
+            session = session,
+            appViewModel = appViewModel,
+            onOpenProfile = { showProfileDialog = true }
+        )
+        if (showProfileDialog) {
+            ProfileSettingsDialog(
+                session = session,
+                appViewModel = appViewModel,
+                onDismiss = { showProfileDialog = false }
+            )
+        }
         if (session.showUpdateSheet && session.availableUpdate != null) {
             AppUpdateSheet(
                 updateInfo = session.availableUpdate!!,
@@ -233,12 +246,12 @@ private fun EduStrideNativeRoot(appViewModel: AppViewModel) {
     }
     val instDisplayName = session.institution?.name?.takeIf { it.isNotBlank() } ?: "EduStride"
     val instTagline = session.institution?.tagline?.takeIf { it.isNotBlank() } ?: "NATIVE ERP & LMS"
+    val inPlatformMode = user.isPlatformAdmin && !session.activeInstitutionId.isNullOrBlank()
     val context = LocalContext.current
     val callState by appViewModel.callState.collectAsStateWithLifecycle()
     val navController = rememberNavController()
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
-    var showProfileDialog by remember { mutableStateOf(false) }
     var showSpotlight by remember { mutableStateOf(false) }
     var pendingCallArgs by remember { mutableStateOf<Triple<String, Boolean, String?>?>(null) }
 
@@ -531,6 +544,7 @@ private fun EduStrideNativeRoot(appViewModel: AppViewModel) {
                     )
                 }
             }
+            CompositionLocalProvider(LocalPlatformBannerActive provides inPlatformMode) {
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 AmbientMeshBackdrop()
                 NavHost(
@@ -627,7 +641,7 @@ private fun EduStrideNativeRoot(appViewModel: AppViewModel) {
                             )
                         )
                     )
-                    .statusBarsPadding()
+                    .then(if (!inPlatformMode) Modifier.statusBarsPadding() else Modifier)
                     .padding(horizontal = 14.dp, vertical = 10.dp)
             ) {
                 val title = when {
@@ -953,6 +967,7 @@ private fun EduStrideNativeRoot(appViewModel: AppViewModel) {
                         }
                     }
                 }
+            }
             }
             }
         }

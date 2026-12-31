@@ -25,7 +25,7 @@ const getFallbackClassRank = (name) => {
  * Compute unpaid tuition dues from the outgoing session's FeeLedger plus any prior unsettled arrears.
  * Skips pre-enrollment months for mid-year joiners when ledger.year and joining/session start date exist.
  */
-export const computeOutgoingFeeArrears = (student, ledger, istParts = getISTParts()) => {
+export const computeOutgoingFeeArrears = (student, ledger, istParts = getISTParts(), campusMode = 'prepaid') => {
   if (!student) return 0;
   let total = 0;
 
@@ -47,7 +47,7 @@ export const computeOutgoingFeeArrears = (student, ledger, istParts = getISTPart
           const mYear = resolveLedgerMonthYear(mIdx, ledger.year, currentYear, currentMonthIdx);
           const isFuture = mYear > currentYear || (mYear === currentYear && mIdx > currentMonthIdx);
           const isCurrent = mYear === currentYear && mIdx === currentMonthIdx;
-          const isPostpaidStudent = resolveEffectiveBillingMode(student, 'prepaid') === 'postpaid';
+          const isPostpaidStudent = resolveEffectiveBillingMode(student, campusMode) === 'postpaid';
           if (isFuture || (isPostpaidStudent && isCurrent)) {
             continue;
           }

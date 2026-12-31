@@ -236,9 +236,12 @@ const Sidebar = ({ isOpen, setIsOpen }) => {
         contact_phone: institution.contact_phone || '',
         address: institution.address || ''
       });
-      setInstMsg({ type: '', text: '' });
     }
   }, [showProfileModal, institution]);
+
+  useEffect(() => {
+    setInstMsg({ type: '', text: '' });
+  }, [showProfileModal, institution?.id]);
 
   const handleSaveInstitution = async (e) => {
     e.preventDefault();

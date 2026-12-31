@@ -202,14 +202,14 @@ fun ProvisionScreen(
                     item {
                         EduCard {
                             Text(
-                                if (isRootBootstrap) "Create Root SuperAdmin" else "Provision User Account",
+                                if (isRootBootstrap) "Create Platform Owner" else "Provision User Account",
                                 style = MaterialTheme.typography.titleLarge,
                                 color = c.textPrimary
                             )
                             Spacer(Modifier.height(4.dp))
                             Text(
                                 if (isRootBootstrap)
-                                    "First-time setup: create the primary SuperAdmin login for this EduStride instance."
+                                    "First-time setup: create the primary PlatformAdmin login for this EduStride instance."
                                 else
                                     "Create login credentials for Teachers or bind a login to an existing Student profile.",
                                 style = MaterialTheme.typography.bodySmall,

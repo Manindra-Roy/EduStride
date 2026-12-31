@@ -291,12 +291,21 @@ class BackgroundSocketService : Service() {
                 if (socket !== createdSocket) return@on
                 val rawError = extractSocketErrorMessage(args)
                 Log.w(TAG, "Socket connect_error: $rawError")
-                if (rawError.contains("Authentication", ignoreCase = true) ||
+                if (rawError.contains("target institution not found", ignoreCase = true)) {
+                    Log.w(TAG, "Target institution no longer exists. Disconnecting background socket.")
+                    synchronized(socketLock) {
+                        if (socket !== createdSocket) return@on
+                        teardownSocketLocked()
+                    }
+                    stopSelf()
+                } else if (rawError.contains("Authentication", ignoreCase = true) ||
                     rawError.contains("Invalid or expired", ignoreCase = true) ||
                     rawError.contains("Session invalidated", ignoreCase = true) ||
                     rawError.contains("User not found", ignoreCase = true) ||
                     rawError.contains("inactive", ignoreCase = true) ||
-                    rawError.contains("graduated", ignoreCase = true)
+                    rawError.contains("graduated", ignoreCase = true) ||
+                    rawError.contains("suspended", ignoreCase = true) ||
+                    rawError.contains("not linked", ignoreCase = true)
                 ) {
                     Log.w(TAG, "Authentication rejected by server. Clearing token and stopping service.")
                     synchronized(socketLock) {
@@ -630,6 +639,7 @@ class BackgroundSocketService : Service() {
         currentSocketUrl = null
         currentClassRooms = null
         currentAuthToken = null
+        currentInstitutionId = null
     }
 
     private fun teardownSocket() {

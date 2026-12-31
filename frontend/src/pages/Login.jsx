@@ -47,6 +47,20 @@ const Login = () => {
     if (!clean || clean.length < 2) {
       setPreviewInst(null);
       setLookupState('idle');
+      applyThemeAccent('indigo', { persist: false });
+      return;
+    }
+
+    if (clean === 'PLATFORM') {
+      setPreviewInst({
+        code: 'PLATFORM',
+        name: 'EduStride Platform Console',
+        tagline: 'Platform Owner Console',
+        logo_url: null,
+        theme_color: 'indigo'
+      });
+      setLookupState('found');
+      applyThemeAccent('indigo', { persist: false });
       return;
     }
 
@@ -64,11 +78,13 @@ const Login = () => {
         } else if (!cancelled) {
           setPreviewInst(null);
           setLookupState('not_found');
+          applyThemeAccent('indigo', { persist: false });
         }
       } catch {
         if (!cancelled) {
           setPreviewInst(null);
           setLookupState('not_found');
+          applyThemeAccent('indigo', { persist: false });
         }
       }
     }, 350);

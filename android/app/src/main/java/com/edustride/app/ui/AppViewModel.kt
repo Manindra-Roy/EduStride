@@ -123,7 +123,13 @@ class AppViewModel : ViewModel() {
                         safeApiCall { api.getMe() }.onSuccess { auth ->
                             auth.user?.let { freshUser ->
                                 cache.saveObject("current_user", freshUser)
-                                _state.update { s -> s.copy(user = freshUser) }
+                                auth.institution?.let { cache.saveObject("current_institution", it) }
+                                _state.update { s ->
+                                    s.copy(
+                                        user = freshUser,
+                                        institution = auth.institution ?: s.institution
+                                    )
+                                }
                                 connectRealtimeForUser(freshUser, refreshedClasses, _state.value.enrolledBatchIds)
                             }
                         }
@@ -275,11 +281,19 @@ class AppViewModel : ViewModel() {
                         clearLocalSession()
                     }
                 }.onFailure { err ->
+                    val httpCode = (err.cause as? HttpException)?.code()
                     // If PlatformAdmin's saved active institution was deleted/invalid, clear just that and retry
-                    if ((err.message?.contains("400") == true || err.message?.contains("404") == true) && prefs.getActiveInstitutionId().isNotBlank()) {
-                        prefs.clearActiveInstitution()
-                        cache.saveObject("current_institution", null)
-                        _state.update { it.copy(activeInstitutionId = null, institution = null) }
+                    if ((httpCode == 400 || httpCode == 404) && prefs.getActiveInstitutionId().isNotBlank()) {
+                        callManager.resetTenantState()
+                        prefs.clearBackgroundSession()
+                        cache.clearTenantCache()
+                        socket.disconnect()
+                        try {
+                            app.stopService(Intent(app, BackgroundSocketService::class.java))
+                        } catch (_: Exception) {
+                        }
+                        prefs.setSystemAccent("indigo")
+                        _state.update { it.copy(activeInstitutionId = null, institution = null, classes = emptyList(), enrolledBatchIds = emptyList(), systemAccent = "indigo") }
                         val retry = safeApiCall { api.getMe() }
                         retry.onSuccess { auth ->
                             val freshUser = auth.user
@@ -291,7 +305,7 @@ class AppViewModel : ViewModel() {
                         }.onFailure {
                             clearLocalSession()
                         }
-                    } else if (cachedUser == null || err.message?.contains("401") == true) {
+                    } else if (cachedUser == null || httpCode == 401) {
                         clearLocalSession()
                     }
                 }
@@ -312,12 +326,14 @@ class AppViewModel : ViewModel() {
             val token = auth.token
             val user = auth.user
             if (!token.isNullOrBlank() && user != null) {
-                if (cleanCode.isNotEmpty()) {
-                    prefs.setLastInstitutionCode(cleanCode)
-                } else if (auth.institution?.code?.isNotBlank() == true && !user.isPlatformAdmin) {
-                    prefs.setLastInstitutionCode(auth.institution.code)
-                }
-                if (!user.isPlatformAdmin) {
+                if (user.isPlatformAdmin) {
+                    prefs.setLastInstitutionCode("")
+                    prefs.clearActiveInstitution()
+                } else {
+                    val codeToSave = auth.institution?.code?.takeIf { it.isNotBlank() } ?: cleanCode
+                    if (codeToSave.isNotEmpty() && codeToSave != "PLATFORM") {
+                        prefs.setLastInstitutionCode(codeToSave)
+                    }
                     prefs.clearActiveInstitution()
                 }
                 val authRes = onAuthenticated(user, token, auth.institution)
@@ -417,6 +433,11 @@ class AppViewModel : ViewModel() {
         }
         val activeInstId = if (user.isPlatformAdmin) prefs.getActiveInstitutionId().ifBlank { null } else null
         prefs.setUserAccent(user.themeColor)
+        val resolvedSysAccent = institution?.themeColor?.takeIf { it.isNotBlank() } ?: if (user.isPlatformAdmin && activeInstId.isNullOrBlank()) "indigo" else prefs.getSystemAccent()
+        prefs.setSystemAccent(resolvedSysAccent)
+        institution?.settings?.let { st ->
+            callManager.setStudentCallsEnabledState(st.studentCallsEnabled)
+        }
         callManager.syncUserIdentity(user.email, user.displayName(), user.isStaff)
         val shouldLoadCampus = !user.isPlatformAdmin || !activeInstId.isNullOrBlank()
         val initialClasses = if (shouldLoadCampus) _state.value.classes else emptyList()
@@ -431,6 +452,7 @@ class AppViewModel : ViewModel() {
                 institution = institution,
                 activeInstitutionId = activeInstId,
                 classes = initialClasses,
+                systemAccent = resolvedSysAccent,
                 userAccent = user.themeColor,
                 systemInitialized = true,
                 isBootstrapping = false
@@ -454,23 +476,29 @@ class AppViewModel : ViewModel() {
         val currentUser = _state.value.user ?: return
         if (!currentUser.isPlatformAdmin || inst.id.isBlank()) return
         viewModelScope.launch {
+            callManager.resetTenantState()
+            socket.disconnect()
+            cache.clearTenantCache()
+            val accent = inst.themeColor.takeIf { it.isNotBlank() } ?: "indigo"
+            prefs.setSystemAccent(accent)
+            callManager.setStudentCallsEnabledState(inst.settings.studentCallsEnabled)
             prefs.setActiveInstitution(inst.id, inst.code, inst.name, inst.tagline, inst.logoUrl)
             cache.saveObject("current_institution", inst)
-            cache.saveObject("classes_list", emptyList<String>())
-            cache.saveObject("special_batches_list", emptyList<SpecialBatchDto>())
             _state.update {
                 it.copy(
                     institution = inst,
                     activeInstitutionId = inst.id,
+                    systemAccent = accent,
                     classes = emptyList(),
-                    enrolledBatchIds = emptyList()
+                    enrolledBatchIds = emptyList(),
+                    socketConnected = false
                 )
             }
             launch {
                 safeApiCall { api.getSystemTheme() }.onSuccess { resp ->
-                    resp.themeColor?.let { accent ->
-                        prefs.setSystemAccent(accent)
-                        _state.update { s -> s.copy(systemAccent = accent) }
+                    resp.themeColor?.let { fetched ->
+                        prefs.setSystemAccent(fetched)
+                        _state.update { s -> s.copy(systemAccent = fetched) }
                     }
                 }
             }
@@ -490,9 +518,11 @@ class AppViewModel : ViewModel() {
 
     fun exitInstitution() {
         viewModelScope.launch {
-            prefs.clearActiveInstitution()
-            cache.saveObject("current_institution", null)
+            callManager.resetTenantState()
             socket.disconnect()
+            prefs.clearBackgroundSession()
+            cache.clearTenantCache()
+            prefs.setSystemAccent("indigo")
             try {
                 app.stopService(Intent(app, BackgroundSocketService::class.java))
             } catch (_: Exception) {
@@ -501,9 +531,11 @@ class AppViewModel : ViewModel() {
                 it.copy(
                     institution = null,
                     activeInstitutionId = null,
+                    systemAccent = "indigo",
                     classes = emptyList(),
                     enrolledBatchIds = emptyList(),
-                    socketConnected = false
+                    socketConnected = false,
+                    activeBanner = null
                 )
             }
         }
@@ -538,7 +570,9 @@ class AppViewModel : ViewModel() {
     }
 
     fun ensureBackgroundServiceIfLoggedIn() {
-        if (_state.value.user != null && prefs.isBackgroundPushEnabled() && !BackgroundSocketService.isRunning()) {
+        val u = _state.value.user
+        val hasCampusContext = u != null && (!u.isPlatformAdmin || !_state.value.activeInstitutionId.isNullOrBlank())
+        if (hasCampusContext && prefs.isBackgroundPushEnabled() && !BackgroundSocketService.isRunning()) {
             startBackgroundServiceSafely(app)
         }
     }
@@ -551,7 +585,9 @@ class AppViewModel : ViewModel() {
     fun setBackgroundPushEnabled(enabled: Boolean) {
         prefs.setBackgroundPushEnabled(enabled)
         _state.update { it.copy(backgroundPushEnabled = enabled) }
-        if (enabled && _state.value.user != null) {
+        val u = _state.value.user
+        val hasCampusContext = u != null && (!u.isPlatformAdmin || !_state.value.activeInstitutionId.isNullOrBlank())
+        if (enabled && hasCampusContext) {
             startBackgroundServiceSafely(app)
         } else if (!enabled) {
             try {
@@ -700,8 +736,20 @@ class AppViewModel : ViewModel() {
         safeApiCall { api.getMe() }.onSuccess { resp ->
             resp.user?.let { fresh ->
                 cache.saveObject("current_user", fresh)
+                resp.institution?.let { inst ->
+                    cache.saveObject("current_institution", inst)
+                    if (fresh.isPlatformAdmin) {
+                        prefs.setActiveInstitution(inst.id, inst.code, inst.name, inst.tagline, inst.logoUrl)
+                    }
+                }
                 callManager.syncUserIdentity(fresh.email, fresh.displayName(), fresh.isStaff)
-                _state.update { it.copy(user = fresh, userAccent = fresh.themeColor) }
+                _state.update {
+                    it.copy(
+                        user = fresh,
+                        institution = resp.institution ?: it.institution,
+                        userAccent = fresh.themeColor
+                    )
+                }
             }
         }
     }
@@ -718,6 +766,7 @@ class AppViewModel : ViewModel() {
         socket.disconnect()
         SecureTokenStore.clearToken(app)
         prefs.clearBackgroundSession()
+        prefs.setSystemAccent("indigo")
         cache.clearAll()
         try {
             app.stopService(Intent(app, BackgroundSocketService::class.java))
@@ -728,6 +777,7 @@ class AppViewModel : ViewModel() {
                 user = null,
                 institution = null,
                 activeInstitutionId = null,
+                systemAccent = "indigo",
                 classes = emptyList(),
                 enrolledBatchIds = emptyList(),
                 socketConnected = false,

@@ -240,13 +240,17 @@ app.use('/uploads', async (req, res, next) => {
           try {
             const token = authHeader.slice(7).trim();
             const decoded = jwt.verify(token, process.env.JWT_SECRET);
-            const requester = await User.findById(decoded.id).select('role institution tokenVersion').lean();
+            const requester = await User.findById(decoded.id)
+              .select('role institution tokenVersion')
+              .populate('institution', 'status')
+              .lean();
             if (requester && (decoded.tv ?? 0) === (requester.tokenVersion || 0)) {
               if (requester.role === 'PlatformAdmin') {
                 allowStaffDraft = true;
               } else if (
                 (requester.role === 'SuperAdmin' || requester.role === 'Teacher') &&
-                String(requester.institution) === String(draftDoc.institution)
+                requester.institution?.status === 'Active' &&
+                String(requester.institution._id) === String(draftDoc.institution)
               ) {
                 allowStaffDraft = true;
               }

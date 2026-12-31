@@ -2237,9 +2237,15 @@ fun SegmentedLedProgressBar(
     }
 }
 
+val LocalPlatformBannerActive = compositionLocalOf { false }
+
 @Composable
 fun topOverlayPadding(): Dp {
-    return WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 68.dp
+    return if (LocalPlatformBannerActive.current) {
+        68.dp
+    } else {
+        WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 68.dp
+    }
 }
 
 @Composable

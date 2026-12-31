@@ -50,9 +50,21 @@ const EMPTY_CREATE_FORM = {
   starter_classes: 'IX, X, XI, XII'
 };
 
+const parseLimit = (val, fallback, min = 0) => {
+  if (val === '' || val === null || val === undefined) return fallback;
+  const n = Number(val);
+  return Number.isFinite(n) ? Math.max(min, Math.floor(n)) : fallback;
+};
+
 const PlatformAdmin = () => {
-  const { user, logout, enterInstitution } = useAuth();
+  const { user, logout, enterInstitution, activeInstitutionId, exitInstitution } = useAuth();
   const navigate = useNavigate();
+
+  useEffect(() => {
+    if (activeInstitutionId) {
+      exitInstitution();
+    }
+  }, [activeInstitutionId, exitInstitution]);
 
   const [overview, setOverview] = useState(null);
   const [institutions, setInstitutions] = useState([]);
@@ -150,10 +162,10 @@ const PlatformAdmin = () => {
         contact_phone: createForm.contact_phone.trim(),
         address: createForm.address.trim(),
         limits: {
-          max_students: Number(createForm.max_students) || 500,
-          max_teachers: Number(createForm.max_teachers) || 50,
-          max_devices: Number(createForm.max_devices) || 5,
-          max_batches: Number(createForm.max_batches) || 20
+          max_students: parseLimit(createForm.max_students, 500, 1),
+          max_teachers: parseLimit(createForm.max_teachers, 50, 1),
+          max_devices: parseLimit(createForm.max_devices, 5, 0),
+          max_batches: parseLimit(createForm.max_batches, 20, 0)
         },
         settings: {
           fee_billing_mode: createForm.fee_billing_mode,
@@ -214,10 +226,10 @@ const PlatformAdmin = () => {
         plan: editForm.plan,
         status: editForm.status,
         limits: {
-          max_students: Number(editForm.max_students) || 500,
-          max_teachers: Number(editForm.max_teachers) || 50,
-          max_devices: Number(editForm.max_devices) || 0,
-          max_batches: Number(editForm.max_batches) || 0
+          max_students: parseLimit(editForm.max_students, editingInst.limits?.max_students ?? 500, 1),
+          max_teachers: parseLimit(editForm.max_teachers, editingInst.limits?.max_teachers ?? 50, 1),
+          max_devices: parseLimit(editForm.max_devices, editingInst.limits?.max_devices ?? 5, 0),
+          max_batches: parseLimit(editForm.max_batches, editingInst.limits?.max_batches ?? 20, 0)
         },
         settings: {
           fee_billing_mode: editForm.fee_billing_mode,
@@ -307,6 +319,9 @@ const PlatformAdmin = () => {
         data: { confirm_code: deleteConfirmCode.trim().toUpperCase() }
       });
       if (res.data?.success) {
+        if (String(activeInstitutionId) === String(deleteTarget.id)) {
+          exitInstitution();
+        }
         setDeleteTarget(null);
         setDeleteConfirmCode('');
         setBanner({ type: 'success', text: res.data.message || 'Institution deleted.' });
@@ -655,16 +670,16 @@ const PlatformAdmin = () => {
 
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                 {[
-                  { key: 'max_students', label: 'Max Students' },
-                  { key: 'max_teachers', label: 'Max Teachers' },
-                  { key: 'max_devices', label: 'Max Devices' },
-                  { key: 'max_batches', label: 'Max Batches' }
+                  { key: 'max_students', label: 'Max Students', min: 1 },
+                  { key: 'max_teachers', label: 'Max Teachers', min: 1 },
+                  { key: 'max_devices', label: 'Max Devices', min: 0 },
+                  { key: 'max_batches', label: 'Max Batches', min: 0 }
                 ].map((lim) => (
                   <div key={lim.key}>
                     <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">{lim.label}</label>
                     <input
                       type="number"
-                      min={0}
+                      min={lim.min}
                       value={createForm[lim.key]}
                       onChange={(e) => setCreateForm({ ...createForm, [lim.key]: e.target.value })}
                       className="w-full px-3 py-2 rounded-xl bg-dark-950 border border-dark-800 text-white font-mono outline-none focus:border-primary-500"
@@ -793,14 +808,14 @@ const PlatformAdmin = () => {
 
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                 {[
-                  { key: 'max_students', label: 'Max Students' },
-                  { key: 'max_teachers', label: 'Max Teachers' },
-                  { key: 'max_devices', label: 'Max Devices' },
-                  { key: 'max_batches', label: 'Max Batches' }
+                  { key: 'max_students', label: 'Max Students', min: 1 },
+                  { key: 'max_teachers', label: 'Max Teachers', min: 1 },
+                  { key: 'max_devices', label: 'Max Devices', min: 0 },
+                  { key: 'max_batches', label: 'Max Batches', min: 0 }
                 ].map((lim) => (
                   <div key={lim.key}>
                     <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">{lim.label}</label>
-                    <input type="number" min={0} value={editForm[lim.key]} onChange={(e) => setEditForm({ ...editForm, [lim.key]: e.target.value })} className="w-full px-3 py-2 rounded-xl bg-dark-950 border border-dark-800 text-white font-mono outline-none focus:border-primary-500" />
+                    <input type="number" min={lim.min} value={editForm[lim.key]} onChange={(e) => setEditForm({ ...editForm, [lim.key]: e.target.value })} className="w-full px-3 py-2 rounded-xl bg-dark-950 border border-dark-800 text-white font-mono outline-none focus:border-primary-500" />
                   </div>
                 ))}
               </div>

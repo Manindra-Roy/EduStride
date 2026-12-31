@@ -73,6 +73,9 @@ const gateEntryLogSchema = new mongoose.Schema({
 
 gateEntryLogSchema.index({ institution: 1, date: -1, timestamp: -1 });
 gateEntryLogSchema.index({ institution: 1, student: 1, date: 1, timestamp: -1 });
-gateEntryLogSchema.index({ scan_id: 1 }, { unique: true, sparse: true });
+gateEntryLogSchema.index(
+  { institution: 1, scan_id: 1 },
+  { unique: true, partialFilterExpression: { scan_id: { $type: 'string' } } }
+);
 
 export default mongoose.model('GateEntryLog', gateEntryLogSchema);

@@ -12,10 +12,12 @@ export const getDisplayName = (user) => {
   if (!user) return 'Teacher';
   return (
     user.studentProfile?.name ||
-    (user.role === 'SuperAdmin'
-      ? 'Admin'
-      : user.email
-        ? user.email.split('@')[0]
-        : 'Teacher')
+    (user.role === 'PlatformAdmin'
+      ? 'Platform Owner'
+      : user.role === 'SuperAdmin'
+        ? 'Admin'
+        : user.email
+          ? user.email.split('@')[0]
+          : 'Teacher')
   );
 };

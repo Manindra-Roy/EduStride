@@ -10,6 +10,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Login
+import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -34,7 +36,8 @@ import kotlinx.coroutines.launch
 @Composable
 fun PlatformAdminScreen(
     session: AppSessionState,
-    appViewModel: AppViewModel
+    appViewModel: AppViewModel,
+    onOpenProfile: () -> Unit = {}
 ) {
     val c = LocalEduColors.current
     val api = EduStrideApp.instance.apiClient.api
@@ -47,7 +50,9 @@ fun PlatformAdminScreen(
     var banner by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
 
     var showCreateDialog by remember { mutableStateOf(false) }
+    var editTarget by remember { mutableStateOf<PlatformInstitutionDto?>(null) }
     var resetTarget by remember { mutableStateOf<PlatformInstitutionDto?>(null) }
+    var deleteTarget by remember { mutableStateOf<PlatformInstitutionDto?>(null) }
 
     fun loadAll() {
         scope.launch {
@@ -77,6 +82,7 @@ fun PlatformAdminScreen(
 
     Scaffold(
         containerColor = c.canvas,
+        contentWindowInsets = WindowInsets.navigationBars,
         floatingActionButton = {
             ExtendedFloatingActionButton(
                 onClick = { showCreateDialog = true },
@@ -91,40 +97,39 @@ fun PlatformAdminScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .statusBarsPadding()
         ) {
-            // Top bar
+            // Top bar (owns status bar padding cleanly once)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(c.surface)
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                    .statusBarsPadding()
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Box(
                     modifier = Modifier
-                        .size(40.dp)
+                        .size(38.dp)
                         .clip(RoundedCornerShape(12.dp))
                         .background(c.accentSoft)
                         .border(1.dp, c.accent.copy(alpha = 0.35f), RoundedCornerShape(12.dp)),
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(Icons.Default.AdminPanelSettings, contentDescription = null, tint = c.accent)
+                    Icon(Icons.Default.AdminPanelSettings, contentDescription = null, tint = c.accent, modifier = Modifier.size(20.dp))
                 }
-                Spacer(Modifier.width(12.dp))
+                Spacer(Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("EduStride Platform", style = MaterialTheme.typography.titleMedium, color = c.textPrimary, fontWeight = FontWeight.Bold)
+                    Text("EduStride Platform", style = MaterialTheme.typography.titleMedium, color = c.textPrimary, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(session.user?.email.orEmpty(), style = MaterialTheme.typography.labelSmall, color = c.textMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                IconButton(onClick = { appViewModel.setDarkMode(!session.isDarkMode) }) {
-                    Icon(
-                        if (session.isDarkMode) Icons.Default.LightMode else Icons.Default.DarkMode,
-                        contentDescription = "Toggle theme",
-                        tint = c.textSecondary
-                    )
+                IconButton(onClick = { loadAll() }, enabled = !isLoading) {
+                    Icon(Icons.Default.Refresh, contentDescription = "Refresh", tint = c.textSecondary)
+                }
+                IconButton(onClick = onOpenProfile) {
+                    Icon(Icons.Default.Settings, contentDescription = "Settings", tint = c.textSecondary)
                 }
                 IconButton(onClick = { appViewModel.logout() }) {
-                    Icon(Icons.Default.Logout, contentDescription = "Sign out", tint = c.danger)
+                    Icon(Icons.AutoMirrored.Filled.Logout, contentDescription = "Sign out", tint = c.danger)
                 }
             }
             HorizontalDivider(color = c.border)
@@ -204,6 +209,20 @@ fun PlatformAdminScreen(
                     item { LinearProgressIndicator(modifier = Modifier.fillMaxWidth()) }
                 }
 
+                if (!isLoading && filtered.isEmpty()) {
+                    item {
+                        EmptyStateCard(
+                            icon = Icons.Default.Apartment,
+                            title = if (search.isBlank()) "No Institutions Yet" else "No Matching Campuses",
+                            subtitle = if (search.isBlank()) "Tap 'New Campus' to provision your first institution." else "Try a different name, code, or admin email.",
+                            actionLabel = if (search.isBlank()) "New Campus" else "Clear Search",
+                            onAction = {
+                                if (search.isBlank()) showCreateDialog = true else search = ""
+                            }
+                        )
+                    }
+                }
+
                 items(filtered, key = { it.id }) { inst ->
                     val isActive = inst.status.equals("Active", ignoreCase = true)
                     EduCard(contentPadding = 16.dp, cornerRadius = 20.dp) {
@@ -251,17 +270,31 @@ fun PlatformAdminScreen(
 
                         Spacer(Modifier.height(12.dp))
 
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Button(
-                                onClick = { appViewModel.enterInstitution(inst.toInstitutionDto()) },
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.weight(1f)
+                        Button(
+                            onClick = { appViewModel.enterInstitution(inst.toInstitutionDto()) },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.Login, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Enter Campus", maxLines = 1, softWrap = false, fontWeight = FontWeight.Bold)
+                        }
+
+                        Spacer(Modifier.height(8.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedIconButton(
+                                onClick = { editTarget = inst },
+                                border = BorderStroke(1.dp, c.borderStrong),
+                                modifier = Modifier.size(40.dp)
                             ) {
-                                Icon(Icons.Default.Login, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Enter Campus")
+                                Icon(Icons.Default.Edit, contentDescription = "Edit institution", tint = c.textSecondary, modifier = Modifier.size(18.dp))
                             }
-                            OutlinedButton(
+                            OutlinedIconButton(
                                 onClick = {
                                     scope.launch {
                                         val nextStatus = if (isActive) "Suspended" else "Active"
@@ -273,9 +306,8 @@ fun PlatformAdminScreen(
                                             .onFailure { banner = false to (it.message ?: "Failed to update status") }
                                     }
                                 },
-                                shape = RoundedCornerShape(12.dp),
                                 border = BorderStroke(1.dp, (if (isActive) c.warning else c.success).copy(alpha = 0.5f)),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                                modifier = Modifier.size(40.dp)
                             ) {
                                 Icon(
                                     if (isActive) Icons.Default.PauseCircle else Icons.Default.PlayCircle,
@@ -284,12 +316,19 @@ fun PlatformAdminScreen(
                                     modifier = Modifier.size(18.dp)
                                 )
                             }
-                            OutlinedButton(
+                            OutlinedIconButton(
                                 onClick = { resetTarget = inst },
-                                shape = RoundedCornerShape(12.dp),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                                border = BorderStroke(1.dp, c.info.copy(alpha = 0.45f)),
+                                modifier = Modifier.size(40.dp)
                             ) {
                                 Icon(Icons.Default.Key, contentDescription = "Reset Admin Password", tint = c.info, modifier = Modifier.size(18.dp))
+                            }
+                            OutlinedIconButton(
+                                onClick = { deleteTarget = inst },
+                                border = BorderStroke(1.dp, c.danger.copy(alpha = 0.45f)),
+                                modifier = Modifier.size(40.dp)
+                            ) {
+                                Icon(Icons.Default.DeleteOutline, contentDescription = "Delete institution", tint = c.danger, modifier = Modifier.size(18.dp))
                             }
                         }
                     }
@@ -307,6 +346,8 @@ fun PlatformAdminScreen(
         var starterClasses by remember { mutableStateOf("IX, X, XI, XII") }
         var createErr by remember { mutableStateOf<String?>(null) }
         var saving by remember { mutableStateOf(false) }
+
+        val validCode = code.length in 2..24 && code.first().isLetterOrDigit()
 
         AlertDialog(
             onDismissRequest = { if (!saving) showCreateDialog = false },
@@ -345,7 +386,7 @@ fun PlatformAdminScreen(
             },
             confirmButton = {
                 Button(
-                    enabled = !saving && code.length >= 2 && name.isNotBlank() && adminEmail.contains("@") && adminPassword.length >= 6,
+                    enabled = !saving && validCode && name.isNotBlank() && adminEmail.contains("@") && adminPassword.trim().length >= 6,
                     onClick = {
                         scope.launch {
                             saving = true
@@ -373,6 +414,67 @@ fun PlatformAdminScreen(
             },
             dismissButton = {
                 TextButton(enabled = !saving, onClick = { showCreateDialog = false }) { Text("Cancel", color = c.textMuted) }
+            }
+        )
+    }
+
+    if (editTarget != null) {
+        val target = editTarget!!
+        var name by remember(target.id) { mutableStateOf(target.name) }
+        var tagline by remember(target.id) { mutableStateOf(target.tagline) }
+        var plan by remember(target.id) { mutableStateOf(target.plan) }
+        var billingMode by remember(target.id) { mutableStateOf(target.settings.feeBillingMode) }
+        var editErr by remember { mutableStateOf<String?>(null) }
+        var saving by remember { mutableStateOf(false) }
+
+        AlertDialog(
+            onDismissRequest = { if (!saving) editTarget = null },
+            containerColor = c.surface,
+            shape = RoundedCornerShape(22.dp),
+            title = { Text("Edit ${target.code}", color = c.textPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (!editErr.isNullOrBlank()) {
+                        Text(editErr!!, color = c.danger, style = MaterialTheme.typography.bodySmall)
+                    }
+                    OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Institution Name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = tagline, onValueChange = { tagline = it }, label = { Text("Tagline") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    Text("Plan", style = MaterialTheme.typography.labelMedium, color = c.textSecondary)
+                    FilterChipRow(items = listOf("Free", "Pro", "Enterprise"), selected = plan, onSelect = { plan = it })
+                    Text("Billing Mode", style = MaterialTheme.typography.labelMedium, color = c.textSecondary)
+                    FilterChipRow(items = listOf("prepaid", "postpaid"), selected = billingMode, onSelect = { billingMode = it }, labelMapper = { it.replaceFirstChar(Char::uppercase) })
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !saving && name.isNotBlank(),
+                    onClick = {
+                        scope.launch {
+                            saving = true
+                            editErr = null
+                            val body = mapOf(
+                                "name" to name.trim(),
+                                "tagline" to tagline.trim(),
+                                "plan" to plan,
+                                "settings" to mapOf("fee_billing_mode" to billingMode)
+                            )
+                            safeApiCall { api.updatePlatformInstitution(target.id, body) }
+                                .onSuccess {
+                                    editTarget = null
+                                    banner = true to "Updated ${name.trim()}."
+                                    loadAll()
+                                }
+                                .onFailure { editErr = it.message ?: "Failed to update institution." }
+                            saving = false
+                        }
+                    }
+                ) { Text(if (saving) "Saving..." else "Save") }
+            },
+            dismissButton = {
+                TextButton(enabled = !saving, onClick = { editTarget = null }) { Text("Cancel", color = c.textMuted) }
             }
         )
     }
@@ -410,7 +512,7 @@ fun PlatformAdminScreen(
             },
             confirmButton = {
                 Button(
-                    enabled = !resetting && newPwd.length >= 6,
+                    enabled = !resetting && newPwd.trim().length >= 6,
                     onClick = {
                         scope.launch {
                             resetting = true
@@ -428,6 +530,62 @@ fun PlatformAdminScreen(
             },
             dismissButton = {
                 TextButton(enabled = !resetting, onClick = { resetTarget = null }) { Text("Cancel", color = c.textMuted) }
+            }
+        )
+    }
+
+    if (deleteTarget != null) {
+        val target = deleteTarget!!
+        var confirmCode by remember(target.id) { mutableStateOf("") }
+        var delErr by remember { mutableStateOf<String?>(null) }
+        var deleting by remember { mutableStateOf(false) }
+
+        AlertDialog(
+            onDismissRequest = { if (!deleting) deleteTarget = null },
+            containerColor = c.surface,
+            shape = RoundedCornerShape(22.dp),
+            title = { Text("Delete Institution", color = c.danger, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Permanently delete ${target.name} and ALL its students, teachers, attendance, fee ledgers, devices, and chats. Type ${target.code} to confirm:",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = c.textSecondary
+                    )
+                    if (!delErr.isNullOrBlank()) {
+                        Text(delErr!!, color = c.danger, style = MaterialTheme.typography.bodySmall)
+                    }
+                    OutlinedTextField(
+                        value = confirmCode,
+                        onValueChange = { confirmCode = it.uppercase().trim() },
+                        label = { Text(target.code) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !deleting && confirmCode == target.code,
+                    colors = ButtonDefaults.buttonColors(containerColor = c.danger, contentColor = Color.White),
+                    onClick = {
+                        scope.launch {
+                            deleting = true
+                            delErr = null
+                            safeApiCall { api.deletePlatformInstitution(target.id, confirmCode) }
+                                .onSuccess {
+                                    deleteTarget = null
+                                    banner = true to (it.message ?: "Institution deleted.")
+                                    loadAll()
+                                }
+                                .onFailure { delErr = it.message ?: "Delete failed." }
+                            deleting = false
+                        }
+                    }
+                ) { Text(if (deleting) "Deleting..." else "Delete Forever") }
+            },
+            dismissButton = {
+                TextButton(enabled = !deleting, onClick = { deleteTarget = null }) { Text("Cancel", color = c.textMuted) }
             }
         )
     }
