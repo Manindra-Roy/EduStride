@@ -101,7 +101,7 @@ fun ClassChatScreen(
         )
     }
     LaunchedEffect(rooms) {
-        if (activeRoom.isBlank() && rooms.isNotEmpty()) {
+        if (rooms.isNotEmpty() && rooms.none { it.roomKey.equals(activeRoom, ignoreCase = true) }) {
             activeRoom = rooms.first().roomKey
         }
     }
@@ -314,7 +314,15 @@ fun ClassChatScreen(
         onDispose {
             socket.leaveChatRoom()
             stopPlayback()
-            try { mediaRecorder?.release() } catch (_: Exception) {}
+            val rec = mediaRecorder
+            val file = recordedFile
+            mediaRecorder = null
+            recordedFile = null
+            if (rec != null) {
+                try { rec.stop() } catch (_: Exception) {}
+                try { rec.release() } catch (_: Exception) {}
+            }
+            file?.delete()
         }
     }
 

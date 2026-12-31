@@ -124,6 +124,7 @@ const ClassGrid = () => {
   const [subjectChapterDrafts, setSubjectChapterDrafts] = useState({});
   const savedSubjectTimerRef = useRef(null);
   const fetchStudentsSeqRef = useRef(0);
+  const fetchSubjectsSeqRef = useRef(0);
 
   useEffect(() => {
     return () => {
@@ -132,8 +133,10 @@ const ClassGrid = () => {
   }, []);
 
   const fetchClassSubjects = async () => {
+    const reqSeq = ++fetchSubjectsSeqRef.current;
     try {
       const res = await axios.get('/api/subjects', { params: { class_level } });
+      if (reqSeq !== fetchSubjectsSeqRef.current) return;
       if (res.data.success && Array.isArray(res.data.data)) {
         const subjectNames = res.data.data.map(s => s.name);
         setSubjects(subjectNames);
@@ -241,12 +244,13 @@ const ClassGrid = () => {
   const [submitting, setSubmitting] = useState(false);
 
   // Fetch student listings for this class level with cancellation guard against rapid class switches
-  const fetchStudents = async (silent = false) => {
+  const fetchStudents = async (silent = false, { skipDedup = false } = {}) => {
     const requestSeq = ++fetchStudentsSeqRef.current;
     if (!silent) setLoading(true);
     try {
       const res = await axios.get('/api/students', {
-        params: { class_level, limit: 1000 }
+        params: { class_level, limit: 1000 },
+        ...(skipDedup ? { skipDedup: true } : {})
       });
       if (requestSeq !== fetchStudentsSeqRef.current) {
         return [];
@@ -321,8 +325,8 @@ const ClassGrid = () => {
       if (liveRefreshTimer) clearTimeout(liveRefreshTimer);
       liveRefreshTimer = setTimeout(async () => {
         liveRefreshTimer = null;
-        // 1. Silently refresh class roster & attendance percentages / roll numbers
-        const freshList = await fetchStudents(true);
+        // 1. Silently refresh class roster & attendance percentages / roll numbers (bypass dedup cache)
+        const freshList = await fetchStudents(true, { skipDedup: true });
 
         // 2. Refresh detailed daily attendance logs if a student detail panel is open
         const currentSelected = selectedStudentRef.current;
@@ -331,7 +335,7 @@ const ClassGrid = () => {
           const isSelf = isStudent && (user.studentProfile?._id || user.studentProfile) === currentSelected._id;
           if (!isStudent || isSelf) {
             try {
-              const attRes = await axios.get(`/api/students/${currentSelected._id}/attendance`);
+              const attRes = await axios.get(`/api/students/${currentSelected._id}/attendance`, { skipDedup: true });
               if (attRes.data.success) {
                 setDetailedAttendance(attRes.data.data);
               }

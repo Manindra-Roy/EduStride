@@ -1,3 +1,4 @@
+import path from 'path';
 import { Server } from 'socket.io';
 import jwt from 'jsonwebtoken';
 import ChatMessage from '../models/ChatMessage.js';
@@ -13,18 +14,36 @@ const socketLog = createLogger('SOCKET');
 const callLog = createLogger('CALL');
 
 const extractOwnedChatAttachmentUrl = (messageText) => {
-  if (typeof messageText !== 'string' || !messageText.startsWith('{')) return null;
+  if (typeof messageText !== 'string') return null;
+  const trimmed = messageText.trim();
+  if (!trimmed.startsWith('{')) return null;
   try {
-    const parsed = JSON.parse(messageText);
+    const parsed = JSON.parse(trimmed);
     const content = parsed?.isAttachment === true ? String(parsed.content || '').trim() : '';
-    if (content.startsWith('/uploads/chat/') || (content.includes('res.cloudinary.com/') && content.includes('chat_attachments'))) {
-      return content;
+    if (!content || content.includes('\0') || content.includes('\\')) return null;
+
+    if (content.startsWith('/uploads/chat/')) {
+      const normalized = path.posix.normalize(content);
+      return normalized.startsWith('/uploads/chat/') ? normalized : null;
+    }
+
+    if (/^https:\/\//i.test(content)) {
+      const parsedUrl = new URL(content);
+      if (
+        parsedUrl.hostname.toLowerCase() === 'res.cloudinary.com' &&
+        !parsedUrl.pathname.includes('..') &&
+        /\/(?:image|video|raw)\/upload\/(?:v\d+\/)?aether_portal\/chat_attachments\//i.test(parsedUrl.pathname)
+      ) {
+        return content;
+      }
     }
   } catch {
     return null;
   }
   return null;
 };
+
+const escapeRegexLiteral = (str) => String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 const activeCalls = new Map(); // normalizedRoom -> callDetails
 const callParticipants = new Map(); // normalizedRoom -> Map<socketId, { socketId, name, role, userId }>
@@ -219,6 +238,13 @@ export const initSocket = (server) => {
     return Boolean(ownClass && room === ownClass);
   };
 
+  const canAccessChatRoom = async (user, room) => {
+    if (!user || !room) return false;
+    if (room === 'GATE_MONITOR' || room.startsWith('USER_') || room.startsWith('AUTH_USER_')) return false;
+    if (room === 'ALL' && !isStaffUser(user)) return false;
+    return canJoinRoom(user, room);
+  };
+
   const sendMembersList = (room) => {
     const membersMap = roomMembers.get(room);
     const membersList = membersMap ? Array.from(membersMap.values()) : [];
@@ -268,10 +294,21 @@ export const initSocket = (server) => {
     const isEmpty = !remaining || remaining.size === 0;
     const isHostLeaving = immediateHostEnd && currentCall.hostSocketId === socketId;
 
-    if (isHostLeaving || (immediateHostEnd && isEmpty)) {
+    if (isEmpty) {
       activeCalls.delete(room);
       callParticipants.delete(room);
       io.to(room).emit('call_ended', { class_level: room });
+      return;
+    }
+
+    if (isHostLeaving && remaining && remaining.size > 0) {
+      // Promote next participant (preferring staff) instead of terminating the call for everyone
+      const peers = Array.from(remaining.values());
+      const nextHost = peers.find(p => p.role === 'SuperAdmin' || p.role === 'Teacher') || peers[0];
+      currentCall.hostSocketId = nextHost.socketId;
+      currentCall.hostUserId = nextHost.userId || null;
+      currentCall.hostName = nextHost.name || currentCall.hostName;
+      io.to(room).emit('call_started', { ...currentCall });
     }
   };
 
@@ -357,7 +394,7 @@ export const initSocket = (server) => {
         if (!allowSocketEvent(socket, 'join_room_chat', 40, 10000)) return;
         const { class_level, is_hidden } = data || {};
         const room = normalizeRoom(class_level);
-        if (!room || !(await canJoinRoom(socket.user, room))) {
+        if (!room || !(await canAccessChatRoom(socket.user, room))) {
           return;
         }
 
@@ -390,9 +427,10 @@ export const initSocket = (server) => {
     // Listen for toggle_incognito status changes
     socket.on('toggle_incognito', async (data) => {
       try {
+        if (!allowSocketEvent(socket, 'toggle_incognito', 10, 10000)) return;
         const { class_level, is_hidden } = data || {};
         const room = normalizeRoom(class_level);
-        if (!room || !(await canJoinRoom(socket.user, room))) return;
+        if (!room || !(await canAccessChatRoom(socket.user, room))) return;
 
         const sender = getSocketSender(socket.user);
         const hidden = isStaffUser(socket.user) && Boolean(is_hidden);
@@ -426,7 +464,7 @@ export const initSocket = (server) => {
         if (!allowSocketEvent(socket, 'typing', 40, 10000)) return;
         const { class_level, is_typing } = data || {};
         const room = normalizeRoom(class_level);
-        if (!room || !(await canJoinRoom(socket.user, room))) return;
+        if (!room || !(await canAccessChatRoom(socket.user, room))) return;
 
         const sender = getSocketSender(socket.user);
         socket.to(room).emit('typing_status', {
@@ -449,7 +487,7 @@ export const initSocket = (server) => {
         if (!message_id || !room || typeof emoji !== 'string' || !emoji.trim()) return;
         const cleanEmoji = emoji.trim();
         if (cleanEmoji.length > MAX_EMOJI_LEN) return;
-        if (!(await canJoinRoom(socket.user, room))) return;
+        if (!(await canAccessChatRoom(socket.user, room))) return;
 
         const sender = getSocketSender(socket.user);
         for (let attempt = 0; attempt < 3; attempt++) {
@@ -498,23 +536,19 @@ export const initSocket = (server) => {
         if (!allowSocketEvent(socket, 'message', 20, 10000)) return;
         const { class_level, message_text, reply_to } = data || {};
         const room = normalizeRoom(class_level);
-        if (!room || !(await canJoinRoom(socket.user, room))) return;
-
-        // Block students from posting to global broadcast room
-        if (room === 'ALL' && !isStaffUser(socket.user)) {
-          return;
-        }
+        if (!room || !(await canAccessChatRoom(socket.user, room))) return;
 
         if (typeof message_text !== 'string' || message_text.trim().length === 0) {
           return;
         }
 
         let isAttachmentPayload = false;
-        if (message_text.startsWith('{') && message_text.includes('"isAttachment":true')) {
+        const trimmedMessage = message_text.trim();
+        if (trimmedMessage.startsWith('{')) {
           try {
-            const parsed = JSON.parse(message_text);
-            if (parsed && parsed.isAttachment === true && typeof parsed.content === 'string') {
-              if (!isValidChatAttachmentContent(parsed.content)) {
+            const parsed = JSON.parse(trimmedMessage);
+            if (parsed && parsed.isAttachment === true) {
+              if (typeof parsed.content !== 'string' || !isValidChatAttachmentContent(parsed.content)) {
                 return;
               }
               isAttachmentPayload = true;
@@ -567,7 +601,7 @@ export const initSocket = (server) => {
         if (!allowSocketEvent(socket, 'delete_message', 30, 10000)) return;
         const { message_id, class_level } = data || {};
         const room = normalizeRoom(class_level);
-        if (!message_id || !room || !(await canJoinRoom(socket.user, room))) return;
+        if (!message_id || !room || !(await canAccessChatRoom(socket.user, room))) return;
 
         const existingMsg = await ChatMessage.findById(message_id);
         if (!existingMsg) return;
@@ -584,7 +618,12 @@ export const initSocket = (server) => {
         await ChatMessage.findByIdAndDelete(message_id);
         const attachmentUrl = extractOwnedChatAttachmentUrl(existingMsg.message_text);
         if (attachmentUrl) {
-          deleteFromCloud(attachmentUrl).catch(() => {});
+          const stillReferenced = await ChatMessage.exists({
+            message_text: { $regex: escapeRegexLiteral(attachmentUrl) }
+          });
+          if (!stillReferenced) {
+            deleteFromCloud(attachmentUrl, { allowedLocalSubdir: 'chat' }).catch(() => {});
+          }
         }
 
         io.to(room).emit('message_deleted', message_id);
@@ -665,7 +704,10 @@ export const initSocket = (server) => {
         const { class_level } = data || {};
         const room = normalizeRoom(class_level);
         if (!room || !(await canJoinRoom(socket.user, room))) return;
-        if (!activeCalls.has(room)) return;
+        if (!activeCalls.has(room)) {
+          socket.emit('call_ended', { class_level: room, reason: 'This voice call has already ended.' });
+          return;
+        }
 
         const activeCall = activeCalls.get(room);
         if (activeCall?.hostUserId && activeCall.hostUserId === String(socket.user._id)) {

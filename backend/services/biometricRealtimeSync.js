@@ -6,7 +6,7 @@ import { createLogger } from '../utils/logger.js';
 
 const syncLog = createLogger('SYNC');
 
-const ONLINE_THRESHOLD_MS = 30000;
+const ONLINE_THRESHOLD_MS = 45000; // 45s covers active 5.5s / standby 12s polls + transient Wi-Fi/cloud retries
 const VALID_TRAY_MODES = new Set(['LIMIT_360', 'TIMED_360', 'ANGLE_180']);
 const VALID_TRAY_STATES = new Set(['UNKNOWN', 'CLOSED', 'OPEN', 'EXTENDING', 'RETRACTING', 'HOMING', 'STOPPED', 'FAULT']);
 

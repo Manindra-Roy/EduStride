@@ -18,6 +18,8 @@ import com.edustride.app.util.AppUpdateInfo
 import com.edustride.app.util.AppUpdateManager
 import com.edustride.app.util.FileUtils
 import com.edustride.app.util.UpdateDownloadProgress
+import com.google.gson.JsonNull
+import com.google.gson.JsonObject
 import java.io.File
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -105,8 +107,44 @@ class AppViewModel : ViewModel() {
         }
         viewModelScope.launch {
             socket.events.collect { ev ->
-                if (!prefs.areInAppToastsEnabled()) return@collect
                 val me = _state.value.user ?: return@collect
+                if (ev is RealtimeEvent.SessionPromoted) {
+                    launch {
+                        cache.cacheStudentsForClass("ALL", emptyList())
+                        val refreshedClasses = refreshClasses()
+                        safeApiCall { api.getMe() }.onSuccess { auth ->
+                            auth.user?.let { freshUser ->
+                                cache.saveObject("current_user", freshUser)
+                                _state.update { s -> s.copy(user = freshUser) }
+                                connectRealtimeForUser(freshUser, refreshedClasses, _state.value.enrolledBatchIds)
+                            }
+                        }
+                    }
+                    if (prefs.areInAppToastsEnabled()) {
+                        val staffClassRoute = _state.value.classes.firstOrNull()
+                            ?.let { "class/${android.net.Uri.encode(it)}" }
+                            ?: "dashboard"
+                        when {
+                            ev.rollback -> showBanner(
+                                "Session Rollback",
+                                "An academic session promotion was rolled back.",
+                                if (me.isStaff) staffClassRoute else "dashboard"
+                            )
+                            ev.newClass.isNotBlank() -> showBanner(
+                                "Session Promoted",
+                                "Promoted from Class ${ev.oldClass} to Class ${ev.newClass} (${ev.academicYear}).",
+                                "dashboard"
+                            )
+                            else -> showBanner(
+                                "Session Promotion Complete",
+                                "Processed ${ev.count} student(s) for Academic Year ${ev.academicYear}.",
+                                staffClassRoute
+                            )
+                        }
+                    }
+                    return@collect
+                }
+                if (!prefs.areInAppToastsEnabled()) return@collect
                 when (ev) {
                     is RealtimeEvent.NewMessage -> {
                         val isSelf = ev.message.senderId == me.id
@@ -137,39 +175,6 @@ class AppViewModel : ViewModel() {
                             val stName = stObj?.name?.ifBlank { null } ?: "Student"
                             val clsSuffix = stObj?.classLevel?.takeIf { it.isNotBlank() }?.let { " (Class $it)" } ?: ""
                             showBanner("Gate $evType", "$stName$clsSuffix $verb", "biometric-gate")
-                        }
-                    }
-                    is RealtimeEvent.SessionPromoted -> {
-                        launch {
-                            cache.cacheStudentsForClass("ALL", emptyList())
-                            val refreshedClasses = refreshClasses()
-                            safeApiCall { api.getMe() }.onSuccess { auth ->
-                                auth.user?.let { freshUser ->
-                                    cache.saveObject("current_user", freshUser)
-                                    _state.update { s -> s.copy(user = freshUser) }
-                                    connectRealtimeForUser(freshUser, refreshedClasses, _state.value.enrolledBatchIds)
-                                }
-                            }
-                        }
-                        val staffClassRoute = _state.value.classes.firstOrNull()
-                            ?.let { "class/${android.net.Uri.encode(it)}" }
-                            ?: "dashboard"
-                        when {
-                            ev.rollback -> showBanner(
-                                "Session Rollback",
-                                "An academic session promotion was rolled back.",
-                                if (me.isStaff) staffClassRoute else "dashboard"
-                            )
-                            ev.newClass.isNotBlank() -> showBanner(
-                                "Session Promoted",
-                                "Promoted from Class ${ev.oldClass} to Class ${ev.newClass} (${ev.academicYear}).",
-                                "dashboard"
-                            )
-                            else -> showBanner(
-                                "Session Promotion Complete",
-                                "Processed ${ev.count} student(s) for Academic Year ${ev.academicYear}.",
-                                staffClassRoute
-                            )
                         }
                     }
                     is RealtimeEvent.IncomingCall -> Unit
@@ -248,7 +253,7 @@ class AppViewModel : ViewModel() {
                 res.onSuccess { auth ->
                     val freshUser = auth.user
                     if (freshUser != null) {
-                        onAuthenticated(freshUser, token)
+                        onAuthenticated(freshUser, token, persistToken = false)
                     } else {
                         clearLocalSession()
                     }
@@ -272,8 +277,7 @@ class AppViewModel : ViewModel() {
                 val token = auth.token
                 val user = auth.user
                 if (!token.isNullOrBlank() && user != null) {
-                    onAuthenticated(user, token)
-                    Result.success(user)
+                    onAuthenticated(user, token).map { user }
                 } else {
                     Result.failure(Exception(auth.message ?: "Invalid server response"))
                 }
@@ -311,9 +315,10 @@ class AppViewModel : ViewModel() {
                 if (user != null) {
                     _state.update { it.copy(systemInitialized = true) }
                     if (autoLoginIfRoot && !auth.token.isNullOrBlank()) {
-                        onAuthenticated(user, auth.token)
+                        onAuthenticated(user, auth.token).map { user }
+                    } else {
+                        Result.success(user)
                     }
-                    Result.success(user)
                 } else {
                     Result.failure(Exception(auth.message ?: "Registration failed"))
                 }
@@ -322,9 +327,9 @@ class AppViewModel : ViewModel() {
         )
     }
 
-    private suspend fun onAuthenticated(user: UserDto, token: String) {
-        if (!SecureTokenStore.saveToken(app, token)) {
-            throw IllegalStateException("Unable to store secure session token on device")
+    private suspend fun onAuthenticated(user: UserDto, token: String, persistToken: Boolean = true): Result<Unit> {
+        if (persistToken && !SecureTokenStore.saveToken(app, token)) {
+            return Result.failure(Exception("Unable to store secure session token on device"))
         }
         cache.saveObject("current_user", user)
         prefs.setUserAccent(user.themeColor)
@@ -348,6 +353,7 @@ class AppViewModel : ViewModel() {
             _state.update { it.copy(enrolledBatchIds = batchIds) }
             connectRealtimeForUser(user, classes, batchIds)
         }
+        return Result.success(Unit)
     }
 
     private fun connectRealtimeForUser(user: UserDto, classes: List<String>, batchIds: List<String>) {
@@ -589,8 +595,12 @@ class AppViewModel : ViewModel() {
     }
 
     suspend fun updateUserAccent(accent: String?): Result<Unit> {
+        val body = JsonObject().apply {
+            if (accent == null) add("theme_color", JsonNull.INSTANCE)
+            else addProperty("theme_color", accent)
+        }
         val res = safeApiCall("Failed to update theme") {
-            api.updateUserTheme(mapOf("theme_color" to accent))
+            api.updateUserTheme(body)
         }
         return res.map {
             prefs.setUserAccent(accent)

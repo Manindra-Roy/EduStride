@@ -22,7 +22,7 @@ const gateLog = createLogger('GATE');
 
 const router = express.Router();
 
-const ONLINE_THRESHOLD_MS = 30000; // 30 seconds (active polls ~5.5s, low-power standby polls ~12s)
+const ONLINE_THRESHOLD_MS = 45000; // 45s covers active 5.5s / standby 12s polls + transient Wi-Fi/cloud retries
 const PENDING_TIMEOUT_MS = 120000; // 2 min waiting for device pickup (ENROLL / SYNC_SLOTS only)
 const IN_PROGRESS_TIMEOUT_MS = 180000; // 3 min waiting for enrollment completion (ENROLL / SYNC_SLOTS only)
 const AUTO_EXPIRABLE_ACTIONS = new Set([
@@ -213,9 +213,9 @@ const enqueueDeviceCommand = (device, cmdData) => {
  */
 export const enqueueHardwareDeletesForStudent = async (studentId, studentName = 'Deleted Student') => {
   const templates = await FingerprintTemplate.find({ student: studentId });
-  if (templates.length === 0) return;
-
-  await FingerprintTemplate.deleteMany({ student: studentId });
+  if (templates.length > 0) {
+    await FingerprintTemplate.deleteMany({ student: studentId });
+  }
 
   const byDevice = new Map();
   for (const t of templates) {
@@ -223,11 +223,46 @@ export const enqueueHardwareDeletesForStudent = async (studentId, studentName = 
     byDevice.get(t.device_id).push(t.slot_id);
   }
 
+  // Also cancel any in-flight or queued ENROLL commands targeting this student across all devices
+  const devicesWithEnroll = await BiometricDevice.find({
+    $or: [
+      { 'pending_command.action': 'ENROLL', 'pending_command.student': studentId },
+      { command_queue: { $elemMatch: { action: 'ENROLL', student: studentId } } }
+    ]
+  }).select('device_id').lean();
+  for (const d of devicesWithEnroll) {
+    if (!byDevice.has(d.device_id)) byDevice.set(d.device_id, []);
+  }
+  if (byDevice.size === 0) return;
+
   const io = getIO();
   for (const [deviceId, slots] of byDevice.entries()) {
     await withDeviceLock(deviceId, async () => {
       const device = await BiometricDevice.findOne({ device_id: deviceId });
       if (!device) return;
+
+      let mutated = false;
+      if (Array.isArray(device.command_queue) && device.command_queue.length > 0) {
+        const beforeLen = device.command_queue.length;
+        device.command_queue = device.command_queue.filter(
+          c => !(c.action === 'ENROLL' && c.student && String(c.student) === String(studentId))
+        );
+        if (device.command_queue.length !== beforeLen) mutated = true;
+      }
+
+      if (
+        isActiveCommand(device.pending_command) &&
+        device.pending_command.action === 'ENROLL' &&
+        device.pending_command.student &&
+        String(device.pending_command.student) === String(studentId)
+      ) {
+        device.pending_command.action = 'NONE';
+        device.pending_command.status = 'IDLE';
+        device.pending_command.student = null;
+        device.pending_command.message = `Cancelled enrollment for deleted student ${studentName}.`;
+        promoteNextCommand(device);
+        mutated = true;
+      }
 
       for (const slotId of slots) {
         enqueueDeviceCommand(device, {
@@ -237,20 +272,24 @@ export const enqueueHardwareDeletesForStudent = async (studentId, studentName = 
           student_name: studentName,
           message: `Erasing Slot #${slotId} (${studentName} deleted) from R307S sensor...`
         });
+        mutated = true;
       }
+      if (!mutated) return;
       await device.save();
 
       if (io) {
-        io.to('GATE_MONITOR').emit('gate_command_update', {
+        const payload = {
           device_id: device.device_id,
           command_id: device.pending_command?.command_id || '',
           action: device.pending_command?.action || 'DELETE',
-          slot_id: device.pending_command?.slot_id || slots[0],
+          slot_id: device.pending_command?.slot_id ?? (slots[0] ?? null),
           status: device.pending_command?.status || 'PENDING',
           student_name: studentName,
           message: device.pending_command?.message || `Queued hardware erase for ${studentName}`,
           queue_length: device.command_queue.length
-        });
+        };
+        recordCommandBroadcast(device.device_id, payload);
+        io.to('GATE_MONITOR').emit('gate_command_update', payload);
       }
     });
   }
@@ -538,7 +577,7 @@ router.post('/device/scan', authenticateDevice, async (req, res, next) => {
       });
     }
 
-    if (!Number.isInteger(slotId) || slotId < 1 || slotId > 1000) {
+    if (!Number.isInteger(slotId) || slotId < 1 || slotId > 999) {
       return res.status(400).json({
         success: false,
         status: 'INVALID_SLOT',
@@ -825,7 +864,7 @@ router.post('/device/command-ack', authenticateDevice, async (req, res, next) =>
       // If an ENROLL completed on the ESP32 AFTER staff canceled/replaced it in the app,
       // check if the slot is currently claimed by a newer ENROLL or template before queueing cleanup DELETE
       if (status === 'COMPLETED' && effectiveAction === 'ENROLL' && (!cmdIdMatches || !actionMatches || !currentCmd.student || currentCmd.action !== 'ENROLL')) {
-        if (Number.isInteger(effectiveSlot) && effectiveSlot >= 1 && effectiveSlot <= 1000) {
+        if (Number.isInteger(effectiveSlot) && effectiveSlot >= 1 && effectiveSlot <= 999) {
           const slotTargetedByPendingEnroll =
             isActiveCommand(device.pending_command) &&
             device.pending_command.action === 'ENROLL' &&
@@ -910,7 +949,7 @@ router.post('/device/command-ack', authenticateDevice, async (req, res, next) =>
           if (
             !Number.isInteger(effectiveSlot) ||
             effectiveSlot < 1 ||
-            effectiveSlot > 1000 ||
+            effectiveSlot > 999 ||
             (Number.isInteger(expectedSlot) && expectedSlot >= 1 && effectiveSlot !== expectedSlot)
           ) {
             return {
@@ -921,31 +960,43 @@ router.post('/device/command-ack', authenticateDevice, async (req, res, next) =>
               }
             };
           }
-          const fingerIdx = Number(currentCmd.finger_index) || 1;
-          const fingerLabel = currentCmd.finger_label || (fingerIdx === 2 ? 'Backup Finger' : 'Primary Finger');
-          // Clear any stale/orphan mapping occupying the same hardware slot before upsert
-          await FingerprintTemplate.deleteMany({
-            device_id: device.device_id,
-            slot_id: effectiveSlot,
-            $or: [
-              { student: { $ne: currentCmd.student } },
-              { finger_index: { $ne: fingerIdx } }
-            ]
-          });
-          // Save/update FingerprintTemplate mapping for this (device, student, finger_index)
-          await FingerprintTemplate.findOneAndUpdate(
-            { device_id: device.device_id, student: currentCmd.student, finger_index: fingerIdx },
-            {
+          // Verify the student still exists and is Active before saving template (prevents ghost templates if deleted mid-enroll)
+          const studentStillActive = await Student.exists({ _id: currentCmd.student, status: 'Active' });
+          if (!studentStillActive) {
+            enqueueDeviceCommand(device, {
+              action: 'DELETE',
+              slot_id: effectiveSlot,
+              student: null,
+              student_name: currentCmd.student_name || 'Deleted Student',
+              message: `Auto-cleaning Slot #${effectiveSlot} (student deleted/inactive during enrollment)...`
+            });
+          } else {
+            const fingerIdx = Number(currentCmd.finger_index) || 1;
+            const fingerLabel = currentCmd.finger_label || (fingerIdx === 2 ? 'Backup Finger' : 'Primary Finger');
+            // Clear any stale/orphan mapping occupying the same hardware slot before upsert
+            await FingerprintTemplate.deleteMany({
               device_id: device.device_id,
               slot_id: effectiveSlot,
-              student: currentCmd.student,
-              finger_index: fingerIdx,
-              finger_label: fingerLabel,
-              enrolled_by: currentCmd.enrolled_by || null,
-              enrolled_at: new Date()
-            },
-            { upsert: true, new: true }
-          );
+              $or: [
+                { student: { $ne: currentCmd.student } },
+                { finger_index: { $ne: fingerIdx } }
+              ]
+            });
+            // Save/update FingerprintTemplate mapping for this (device, student, finger_index)
+            await FingerprintTemplate.findOneAndUpdate(
+              { device_id: device.device_id, student: currentCmd.student, finger_index: fingerIdx },
+              {
+                device_id: device.device_id,
+                slot_id: effectiveSlot,
+                student: currentCmd.student,
+                finger_index: fingerIdx,
+                finger_label: fingerLabel,
+                enrolled_by: currentCmd.enrolled_by || null,
+                enrolled_at: new Date()
+              },
+              { upsert: true, new: true }
+            );
+          }
         } else if (effectiveAction === 'DELETE' && effectiveSlot) {
           await FingerprintTemplate.deleteOne({
             device_id: device.device_id,
@@ -960,7 +1011,9 @@ router.post('/device/command-ack', authenticateDevice, async (req, res, next) =>
           device.tray_state = 'CLOSED';
           device.tray_fault = '';
         } else if (effectiveAction === 'TRAY_STOP') {
-          device.tray_state = 'STOPPED';
+          if (['EXTENDING', 'RETRACTING', 'HOMING', 'UNKNOWN'].includes(device.tray_state)) {
+            device.tray_state = 'STOPPED';
+          }
         }
 
         device.pending_command.action = 'NONE';
@@ -1075,7 +1128,7 @@ router.post('/device/sync-slots', authenticateDevice, async (req, res, next) => 
       const hwSlotSet = new Set(
         rawSlots
           .map(s => Number(s))
-          .filter(s => Number.isInteger(s) && s >= 1 && s <= 1000)
+          .filter(s => Number.isInteger(s) && s >= 1 && s <= 999)
       );
 
       const sensorVerified = req.body?.sensor_verified === true;
@@ -1289,6 +1342,7 @@ router.put('/devices/:deviceId/toggle', protect, authorize('SuperAdmin', 'Teache
 
       const io = getIO();
       if (io) {
+        recordDeviceBroadcast(safeBroadcast);
         io.to('GATE_MONITOR').emit('gate_device_updated', safeBroadcast);
       }
 
@@ -1381,7 +1435,7 @@ router.post('/devices/:deviceId/enroll', protect, authorize('SuperAdmin', 'Teach
             if (c.slot_id) usedSet.add(c.slot_id);
           });
         }
-        for (let i = 1; i <= 1000; i++) {
+        for (let i = 1; i <= 999; i++) {
           if (!usedSet.has(i)) {
             targetSlot = i;
             break;
@@ -1390,7 +1444,7 @@ router.post('/devices/:deviceId/enroll', protect, authorize('SuperAdmin', 'Teach
       }
 
       if (!targetSlot) {
-        return { httpStatus: 400, body: { success: false, message: 'R307S sensor memory full (1000/1000 slots used)' } };
+        return { httpStatus: 400, body: { success: false, message: 'R307S sensor memory full (999/999 slots used)' } };
       }
 
       const { queued, command } = enqueueDeviceCommand(device, {
@@ -1410,7 +1464,7 @@ router.post('/devices/:deviceId/enroll', protect, authorize('SuperAdmin', 'Teach
 
       const io = getIO();
       if (io) {
-        io.to('GATE_MONITOR').emit('gate_command_update', {
+        const cmdPayload = {
           device_id: device.device_id,
           command_id: device.pending_command.command_id,
           action: device.pending_command.action,
@@ -1424,7 +1478,9 @@ router.post('/devices/:deviceId/enroll', protect, authorize('SuperAdmin', 'Teach
           finger_label: device.pending_command.finger_label || cleanFingerLabel,
           message: device.pending_command.message,
           queue_length: device.command_queue.length
-        });
+        };
+        recordCommandBroadcast(device.device_id, cmdPayload);
+        io.to('GATE_MONITOR').emit('gate_command_update', cmdPayload);
       }
 
       return {
@@ -1500,7 +1556,7 @@ router.delete('/devices/:deviceId/templates/:studentId', protect, authorize('Sup
 
       const io = getIO();
       if (io) {
-        io.to('GATE_MONITOR').emit('gate_command_update', {
+        const cmdPayload = {
           device_id: device.device_id,
           command_id: device.pending_command.command_id,
           action: device.pending_command.action,
@@ -1509,7 +1565,9 @@ router.delete('/devices/:deviceId/templates/:studentId', protect, authorize('Sup
           student_name: device.pending_command.student_name,
           message: device.pending_command.message,
           queue_length: device.command_queue.length
-        });
+        };
+        recordCommandBroadcast(device.device_id, cmdPayload);
+        io.to('GATE_MONITOR').emit('gate_command_update', cmdPayload);
       }
 
       const slotList = templatesToRemove.map(t => `#${t.slot_id}`).join(', ');
@@ -1577,7 +1635,7 @@ router.post('/devices/:deviceId/sync-slots', protect, authorize('SuperAdmin', 'T
 
       const io = getIO();
       if (io) {
-        io.to('GATE_MONITOR').emit('gate_command_update', {
+        const cmdPayload = {
           device_id: device.device_id,
           command_id: device.pending_command.command_id,
           action: device.pending_command.action,
@@ -1588,7 +1646,9 @@ router.post('/devices/:deviceId/sync-slots', protect, authorize('SuperAdmin', 'T
           student_name: device.pending_command.student_name,
           message: device.pending_command.message,
           queue_length: device.command_queue.length
-        });
+        };
+        recordCommandBroadcast(device.device_id, cmdPayload);
+        io.to('GATE_MONITOR').emit('gate_command_update', cmdPayload);
       }
 
       return {
@@ -1711,7 +1771,7 @@ router.post('/devices/:deviceId/tray-command', protect, authorize('SuperAdmin', 
 
       const io = getIO();
       if (io) {
-        io.to('GATE_MONITOR').emit('gate_command_update', {
+        const cmdPayload = {
           device_id: device.device_id,
           command_id: device.pending_command.command_id,
           action: device.pending_command.action,
@@ -1722,7 +1782,9 @@ router.post('/devices/:deviceId/tray-command', protect, authorize('SuperAdmin', 
           student_name: device.pending_command.student_name,
           message: device.pending_command.message,
           queue_length: device.command_queue.length
-        });
+        };
+        recordCommandBroadcast(device.device_id, cmdPayload);
+        io.to('GATE_MONITOR').emit('gate_command_update', cmdPayload);
       }
 
       return {
@@ -1783,7 +1845,7 @@ router.post('/devices/:deviceId/reboot', protect, authorize('SuperAdmin', 'Teach
 
       const io = getIO();
       if (io) {
-        io.to('GATE_MONITOR').emit('gate_command_update', {
+        const cmdPayload = {
           device_id: device.device_id,
           command_id: device.pending_command.command_id,
           action: 'REBOOT',
@@ -1794,7 +1856,9 @@ router.post('/devices/:deviceId/reboot', protect, authorize('SuperAdmin', 'Teach
           student_name: device.pending_command.student_name,
           message: device.pending_command.message,
           queue_length: device.command_queue.length
-        });
+        };
+        recordCommandBroadcast(device.device_id, cmdPayload);
+        io.to('GATE_MONITOR').emit('gate_command_update', cmdPayload);
       }
 
       return {
@@ -1839,7 +1903,7 @@ router.post('/devices/:deviceId/clear-all', protect, authorize('SuperAdmin'), as
 
       const io = getIO();
       if (io) {
-        io.to('GATE_MONITOR').emit('gate_command_update', {
+        const cmdPayload = {
           device_id: device.device_id,
           command_id: device.pending_command.command_id,
           action: 'CLEAR_ALL',
@@ -1849,7 +1913,9 @@ router.post('/devices/:deviceId/clear-all', protect, authorize('SuperAdmin'), as
           message: device.pending_command.message,
           enrolled_count: 0,
           queue_length: 0
-        });
+        };
+        recordCommandBroadcast(device.device_id, cmdPayload);
+        io.to('GATE_MONITOR').emit('gate_command_update', cmdPayload);
       }
 
       return {
@@ -1916,7 +1982,7 @@ router.post('/devices/:deviceId/cancel-command', protect, authorize('SuperAdmin'
 
       const io = getIO();
       if (io) {
-        io.to('GATE_MONITOR').emit('gate_command_update', promoted ? {
+        const cmdPayload = promoted ? {
           device_id: device.device_id,
           command_id: device.pending_command.command_id,
           action: device.pending_command.action,
@@ -1933,7 +1999,9 @@ router.post('/devices/:deviceId/cancel-command', protect, authorize('SuperAdmin'
           status: 'IDLE',
           message: 'Cancelled by user',
           queue_length: 0
-        });
+        };
+        recordCommandBroadcast(device.device_id, cmdPayload);
+        io.to('GATE_MONITOR').emit('gate_command_update', cmdPayload);
       }
 
       return {

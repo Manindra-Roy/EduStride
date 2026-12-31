@@ -200,25 +200,34 @@ const FeeLedgerPanel = () => {
         setCampusBillingMode(resolvedMode);
 
         const studentList = studentsRes.data.data || [];
-        // Map ledgers from student profiles and attach student profile details onto student_id
+        // Map ledgers from student profiles (synthesize placeholder for Free Tier so they remain visible!)
         const mappedLedgers = studentList.map(s => {
+          const studentMeta = {
+            _id: s._id,
+            name: s.name,
+            roll_number: s.roll_number,
+            class_level: s.class_level,
+            monthly_fee: s.monthly_fee,
+            is_free_tier: s.is_free_tier,
+            fee_billing_mode: s.fee_billing_mode || 'inherit',
+            effective_billing_mode: s.effective_billing_mode || (s.fee_billing_mode && s.fee_billing_mode !== 'inherit' ? s.fee_billing_mode : resolvedMode),
+            active_billing_month: s.active_billing_month || null,
+            fee_status: s.fee_status || null,
+            joining_date: s.joining_date || null,
+            current_session_start: s.current_session_start || null
+          };
           if (s.ledger) {
+            return { ...s.ledger, student_id: studentMeta };
+          }
+          if (s.is_free_tier) {
             return {
-              ...s.ledger,
-              student_id: {
-                _id: s._id,
-                name: s.name,
-                roll_number: s.roll_number,
-                class_level: s.class_level,
-                monthly_fee: s.monthly_fee,
-                is_free_tier: s.is_free_tier,
-                fee_billing_mode: s.fee_billing_mode || 'inherit',
-                effective_billing_mode: s.effective_billing_mode || (s.fee_billing_mode && s.fee_billing_mode !== 'inherit' ? s.fee_billing_mode : resolvedMode),
-                active_billing_month: s.active_billing_month || null,
-                fee_status: s.fee_status || null,
-                joining_date: s.joining_date || null,
-                current_session_start: s.current_session_start || null
-              }
+              _id: `free-${s._id}`,
+              year: new Date().getFullYear(),
+              months: [],
+              arrears_status: 'None',
+              arrears_balance: 0,
+              arrears_paid: 0,
+              student_id: studentMeta
             };
           }
           return null;
@@ -718,7 +727,8 @@ const FeeLedgerPanel = () => {
                                     const mState = getMonthDisplayState(
                                       m,
                                       ledger.student_id?.effective_billing_mode || campusBillingMode,
-                                      ledger.year
+                                      ledger.year,
+                                      ledger.student_id
                                     );
                                     return (
                                     <span 
@@ -731,8 +741,8 @@ const FeeLedgerPanel = () => {
                                             ? 'bg-amber-500/10 text-amber-400 border border-amber-500/20'
                                             : mState === 'Running'
                                               ? 'bg-sky-500/15 text-sky-300 border border-sky-500/30'
-                                              : mState === 'Upcoming'
-                                                ? 'bg-dark-900/80 text-slate-400 border border-dark-800'
+                                              : mState === 'Upcoming' || mState === 'Not Applicable'
+                                                ? 'bg-dark-900/80 text-slate-500 border border-dark-800'
                                                 : 'bg-rose-500/10 text-rose-400 border border-rose-500/20'
                                       }`}
                                     >
@@ -758,7 +768,7 @@ const FeeLedgerPanel = () => {
                       let unpaidCount = 0;
                       let pendingCount = 0;
                       ledger.months.forEach(m => {
-                        const mState = getMonthDisplayState(m, effMode, ledger.year);
+                        const mState = getMonthDisplayState(m, effMode, ledger.year, ledger.student_id);
                         if (mState === 'Paid') paidCount++;
                         else if (mState === 'Partial/Pending') pendingCount++;
                         else if (mState === 'Unpaid') unpaidCount++;
@@ -818,7 +828,8 @@ const FeeLedgerPanel = () => {
                                 const mState = getMonthDisplayState(
                                   m,
                                   ledger.student_id?.effective_billing_mode || campusBillingMode,
-                                  ledger.year
+                                  ledger.year,
+                                  ledger.student_id
                                 );
                                 return (
                                 <span
@@ -831,8 +842,8 @@ const FeeLedgerPanel = () => {
                                         ? 'bg-amber-500/10 text-amber-400 border border-amber-500/20'
                                         : mState === 'Running'
                                           ? 'bg-sky-500/15 text-sky-300 border border-sky-500/30'
-                                          : mState === 'Upcoming'
-                                            ? 'bg-dark-900/80 text-slate-400 border border-dark-800'
+                                          : mState === 'Upcoming' || mState === 'Not Applicable'
+                                            ? 'bg-dark-900/80 text-slate-500 border border-dark-800'
                                             : 'bg-rose-500/10 text-rose-400 border border-rose-500/20'
                                   }`}
                                 >
@@ -998,14 +1009,14 @@ const FeeLedgerPanel = () => {
                     ) : (
                       selectedLedger.months.map((m) => {
                         const effMode = selectedLedger.student_id?.effective_billing_mode || campusBillingMode;
-                        const mState = getMonthDisplayState(m, effMode, selectedLedger.year);
+                        const mState = getMonthDisplayState(m, effMode, selectedLedger.year, selectedLedger.student_id);
                         const indicatorBorder = mState === 'Paid'
                           ? 'border-l-2 border-l-emerald-500/60'
                           : mState === 'Partial/Pending'
                             ? 'border-l-2 border-l-amber-500/60'
                             : mState === 'Running'
                               ? 'border-l-2 border-l-sky-500/60'
-                              : mState === 'Upcoming'
+                              : mState === 'Upcoming' || mState === 'Not Applicable'
                                 ? 'border-l-2 border-l-slate-700/60'
                                 : 'border-l-2 border-l-rose-500/60';
                         return (
@@ -1024,8 +1035,8 @@ const FeeLedgerPanel = () => {
                                     ? 'bg-amber-500/10 text-amber-400 border border-amber-500/20'
                                     : mState === 'Running'
                                       ? 'bg-sky-500/10 text-sky-300 border border-sky-500/25'
-                                      : mState === 'Upcoming'
-                                        ? 'bg-dark-900/80 text-slate-400 border border-dark-800'
+                                      : mState === 'Upcoming' || mState === 'Not Applicable'
+                                        ? 'bg-dark-900/80 text-slate-500 border border-dark-800'
                                         : 'bg-rose-500/10 text-rose-400 border border-rose-500/20'
                               }`}>
                                 {mState === 'Running' ? 'Running (Postpaid)' : mState}
@@ -1133,14 +1144,14 @@ const FeeLedgerPanel = () => {
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               {selectedLedger.months.map((m) => {
                 const effMode = studentBillingMeta?.effective_billing_mode || campusBillingMode;
-                const mState = getMonthDisplayState(m, effMode, selectedLedger.year);
+                const mState = getMonthDisplayState(m, effMode, selectedLedger.year, selectedLedger.student_id);
                 const statusBorder = mState === 'Paid'
                   ? 'border-l-4 border-l-emerald-500 shadow-emerald-950/5'
                   : mState === 'Partial/Pending'
                     ? 'border-l-4 border-l-amber-500 shadow-amber-950/5'
                     : mState === 'Running'
                       ? 'border-l-4 border-l-sky-500 shadow-sky-950/5'
-                      : mState === 'Upcoming'
+                      : mState === 'Upcoming' || mState === 'Not Applicable'
                         ? 'border-l-4 border-l-slate-700 shadow-slate-950/5'
                         : 'border-l-4 border-l-rose-500 shadow-rose-950/5';
                 return (
@@ -1156,8 +1167,8 @@ const FeeLedgerPanel = () => {
                               ? 'bg-amber-500/10 text-amber-400 border border-amber-500/20'
                               : mState === 'Running'
                                 ? 'bg-sky-500/15 text-sky-300 border border-sky-500/25'
-                                : mState === 'Upcoming'
-                                  ? 'bg-dark-900/80 text-slate-400 border border-dark-800'
+                                : mState === 'Upcoming' || mState === 'Not Applicable'
+                                  ? 'bg-dark-900/80 text-slate-500 border border-dark-800'
                                   : 'bg-rose-500/10 text-rose-400 border border-rose-500/20'
                         }`}>
                           {mState === 'Running' ? 'Running (Postpaid)' : mState}
@@ -1167,7 +1178,9 @@ const FeeLedgerPanel = () => {
                     
                     <div className="text-right flex flex-col items-end gap-3 select-none">
                       <span className="text-base font-extrabold text-white font-outfit font-mono">₹{(m.amount_paid || (selectedLedger.student_id?.is_free_tier ? 0 : (selectedLedger.student_id?.monthly_fee || 0))).toLocaleString()}</span>
-                      {m.status !== 'Paid' ? (
+                      {mState === 'Not Applicable' ? (
+                        <span className="text-[10px] text-slate-500 font-bold uppercase tracking-wider">Not Enrolled</span>
+                      ) : m.status !== 'Paid' ? (
                         <button
                           onClick={() => {
                             setPayingMonth(m.month_name);

@@ -9,6 +9,7 @@ import mongoose from 'mongoose';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
+import jwt from 'jsonwebtoken';
 import connectDB from './config/db.js';
 import { isConfigured as isCloudinaryConfigured } from './config/cloudinary.js';
 import { initSocket, closeSocket } from './config/socket.js';
@@ -217,7 +218,7 @@ app.use('/uploads', async (req, res, next) => {
     } catch {
       return res.status(400).json({ success: false, message: 'Malformed upload path.' });
     }
-    if (decodedPath.includes('\0') || decodedPath.split('/').includes('..')) {
+    if (decodedPath.includes('\0') || decodedPath.includes('\\') || decodedPath.split('/').includes('..')) {
       return res.status(400).json({ success: false, message: 'Invalid upload path.' });
     }
     const normalizedSubPath = path.posix.normalize(decodedPath.startsWith('/') ? decodedPath : `/${decodedPath}`);
@@ -230,10 +231,31 @@ app.use('/uploads', async (req, res, next) => {
         SpecialBatch.exists({ extra_lessons: { $elemMatch: { file_url: pathRegex, workflow_stage: 'Drafting' } } })
       ]);
       if (isDraftMaterial || isDraftBatchLesson) {
-        return res.status(403).json({
-          success: false,
-          message: 'Unpublished draft study materials are not publicly accessible.'
-        });
+        // Allow authenticated SuperAdmin / Teacher staff to download their own draft handouts
+        let allowStaffDraft = false;
+        const authHeader = req.headers.authorization || '';
+        if (authHeader.startsWith('Bearer ')) {
+          try {
+            const token = authHeader.slice(7).trim();
+            const decoded = jwt.verify(token, process.env.JWT_SECRET);
+            const requester = await User.findById(decoded.id).select('role tokenVersion').lean();
+            if (
+              requester &&
+              (requester.role === 'SuperAdmin' || requester.role === 'Teacher') &&
+              (decoded.tokenVersion ?? 0) === (requester.tokenVersion ?? 0)
+            ) {
+              allowStaffDraft = true;
+            }
+          } catch {
+            allowStaffDraft = false;
+          }
+        }
+        if (!allowStaffDraft) {
+          return res.status(403).json({
+            success: false,
+            message: 'Unpublished draft study materials are not publicly accessible.'
+          });
+        }
       }
     }
     next();

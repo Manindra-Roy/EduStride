@@ -43,7 +43,7 @@ class BackgroundSocketService : Service() {
                 // Pause duplicate background socket while foreground RealtimeSocketManager owns the live stream
                 instance.teardownSocket()
                 instance.clearUnreadChatBuffers()
-            } else {
+            } else if (!EduStrideApp.instance.callManager.state.value.isInCall) {
                 instance.connectSocket()
             }
         }
@@ -287,7 +287,9 @@ class BackgroundSocketService : Service() {
                 if (rawError.contains("Authentication", ignoreCase = true) ||
                     rawError.contains("Invalid or expired", ignoreCase = true) ||
                     rawError.contains("Session invalidated", ignoreCase = true) ||
-                    rawError.contains("User not found", ignoreCase = true)
+                    rawError.contains("User not found", ignoreCase = true) ||
+                    rawError.contains("inactive", ignoreCase = true) ||
+                    rawError.contains("graduated", ignoreCase = true)
                 ) {
                     Log.w(TAG, "Authentication rejected by server. Clearing token and stopping service.")
                     synchronized(socketLock) {

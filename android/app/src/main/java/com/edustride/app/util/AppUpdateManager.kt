@@ -2,18 +2,24 @@ package com.edustride.app.util
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.edustride.app.BuildConfig
+import com.edustride.app.EduStrideApp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
 data class AppUpdateInfo(
@@ -43,6 +49,77 @@ data class UpdateDownloadProgress(
 object AppUpdateManager {
 
     private const val WEB_MANIFEST_URL = "https://edustride.in/app-version.json"
+
+    private val ALLOWED_UPDATE_HOSTS = setOf(
+        "edustride.in",
+        "api.edustride.in",
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com"
+    )
+
+    private fun isAllowedApkUrl(url: HttpUrl?): Boolean {
+        if (url == null) return false
+        val host = url.host.lowercase()
+        val configuredHost = EduStrideApp.instance.prefs.getApiBaseUrl().toHttpUrlOrNull()?.host?.lowercase()
+        val hostAllowed = host in ALLOWED_UPDATE_HOSTS || (!configuredHost.isNullOrBlank() && host == configuredHost)
+        if (!hostAllowed) return false
+        return url.scheme.equals("https", ignoreCase = true) ||
+            (BuildConfig.DEBUG && url.scheme.equals("http", ignoreCase = true))
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractCertSha256Set(pkgInfo: PackageInfo): Set<String> {
+        val sigs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val signingInfo = pkgInfo.signingInfo ?: return emptySet()
+            if (signingInfo.hasMultipleSigners()) signingInfo.apkContentsSigners
+            else signingInfo.signingCertificateHistory
+        } else {
+            pkgInfo.signatures
+        } ?: return emptySet()
+        return sigs.mapNotNull { sig ->
+            try {
+                val digest = MessageDigest.getInstance("SHA-256").digest(sig.toByteArray())
+                digest.joinToString("") { "%02x".format(it) }
+            } catch (_: Exception) {
+                null
+            }
+        }.toSet()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun verifyDownloadedApk(context: Context, apkFile: File): String? {
+        val pm = context.packageManager
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            PackageManager.GET_SIGNING_CERTIFICATES
+        } else {
+            PackageManager.GET_SIGNATURES
+        }
+        val archiveInfo = pm.getPackageArchiveInfo(apkFile.absolutePath, flags)
+            ?: return "Downloaded APK could not be parsed"
+        if (archiveInfo.packageName != context.packageName) {
+            return "Downloaded APK package mismatch (${archiveInfo.packageName})"
+        }
+        val archiveVersionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            archiveInfo.longVersionCode
+        } else {
+            archiveInfo.versionCode.toLong()
+        }
+        if (archiveVersionCode < BuildConfig.VERSION_CODE.toLong()) {
+            return "Downloaded APK version ($archiveVersionCode) is older than installed (${BuildConfig.VERSION_CODE})"
+        }
+        val installedInfo = try {
+            pm.getPackageInfo(context.packageName, flags)
+        } catch (e: Exception) {
+            return "Unable to verify installed app signature"
+        }
+        val installedCerts = extractCertSha256Set(installedInfo)
+        val archiveCerts = extractCertSha256Set(archiveInfo)
+        if (installedCerts.isEmpty() || archiveCerts.isEmpty() || installedCerts.intersect(archiveCerts).isEmpty()) {
+            return "Downloaded APK signing certificate does not match installed app"
+        }
+        return null
+    }
 
     private val client: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -245,8 +322,12 @@ object AppUpdateManager {
     ): Result<File> = withContext(Dispatchers.IO) {
         val urls = listOf(info.downloadUrl, info.fallbackDownloadUrl)
             .map { it.trim() }
-            .filter { it.startsWith("https://", true) || (BuildConfig.DEBUG && it.startsWith("http://", true)) }
+            .filter { isAllowedApkUrl(it.toHttpUrlOrNull()) }
             .distinct()
+
+        if (urls.isEmpty()) {
+            return@withContext Result.failure(Exception("Update download URL is not from an allowlisted HTTPS host"))
+        }
 
         val destFile = getCachedApkFile(context)
         val tempFile = File(context.cacheDir, "EduStride-update.apk.part")
@@ -264,6 +345,10 @@ object AppUpdateManager {
                 client.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) {
                         lastErr = Exception("Download HTTP ${resp.code}")
+                        return@use
+                    }
+                    if (!isAllowedApkUrl(resp.request.url)) {
+                        lastErr = Exception("Redirected update URL host is not allowlisted")
                         return@use
                     }
                     val body = resp.body ?: run {
@@ -299,8 +384,16 @@ object AppUpdateManager {
                         }
                     }
 
+                    if (total > 0L && readTotal != total) {
+                        throw Exception("Incomplete download ($readTotal / $total bytes)")
+                    }
                     if (tempFile.length() < 500_000L) {
                         throw Exception("Downloaded APK appears incomplete (${tempFile.length()} bytes)")
+                    }
+                    val verifyErr = verifyDownloadedApk(context, tempFile)
+                    if (verifyErr != null) {
+                        tempFile.delete()
+                        throw Exception(verifyErr)
                     }
                     if (destFile.exists()) destFile.delete()
                     if (!tempFile.renameTo(destFile)) {

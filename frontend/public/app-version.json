@@ -1,10 +1,10 @@
-{
-  "versionName": "3.8.2",
-  "versionCode": 18,
-  "apkFilename": "EduStride-v3.8.2.apk",
-  "downloadUrl": "https://edustride.in/EduStride-v3.8.2.apk",
+﻿{
+  "versionName": "3.8.3",
+  "versionCode": 19,
+  "apkFilename": "EduStride-v3.8.3.apk",
+  "downloadUrl": "https://edustride.in/EduStride-v3.8.3.apk",
   "fallbackDownloadUrl": "https://api.edustride.in/api/system/download-apk",
-  "releaseNotes": "EduStride v3.8.2: comprehensive security & stability fixes across web, backend, Android & ESP32 gate, improved voice/socket reliability, structured logging, and UI refinements.",
+  "releaseNotes": "EduStride v3.8.3: 53 security & stability fixes across backend, web, Android & ESP32 gate (v3.2.5-ota), hardened APK verification, safer chat/upload/call handling, and billing/promotion fixes.",
   "forceUpdate": false,
   "minSupportedVersionCode": 1
 }

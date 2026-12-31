@@ -273,67 +273,87 @@ router.put('/arrears', protect, authorize('SuperAdmin', 'Teacher'), async (req, 
       throw new Error('action must be one of: pay, waive, adjust');
     }
 
-    const ledger = await FeeLedger.findOne({ student_id: student_id.trim() });
-    if (!ledger) {
-      res.status(404);
-      throw new Error('Fee ledger not found for this student');
-    }
-
-    if (action === 'waive') {
-      ledger.arrears_status = 'Waived';
-      ledger.arrears_balance = 0;
-      ledger.arrears_paid = 0;
-      ledger.arrears_payment_date = new Date();
-      ledger.arrears_transaction_method = 'Waived by Admin';
-    } else if (action === 'adjust') {
-      const parsedAmount = Number(amount);
-      if (!Number.isFinite(parsedAmount) || parsedAmount < 0) {
-        res.status(400);
-        throw new Error('amount must be a non-negative finite number');
+    let updatedLedger = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const ledger = await FeeLedger.findOne({ student_id: student_id.trim() });
+      if (!ledger) {
+        res.status(404);
+        throw new Error('Fee ledger not found for this student');
       }
-      ledger.arrears_balance = parsedAmount;
-      const alreadyPaid = Number(ledger.arrears_paid) || 0;
-      if (parsedAmount === 0) {
-        ledger.arrears_status = 'None';
-        ledger.arrears_paid = 0;
+
+      const patch = {};
+      if (action === 'waive') {
+        patch.arrears_status = 'Waived';
+        patch.arrears_balance = 0;
+        patch.arrears_paid = 0;
+        patch.arrears_payment_date = new Date();
+        patch.arrears_transaction_method = 'Waived by Admin';
+      } else if (action === 'adjust') {
+        const parsedAmount = Number(amount);
+        if (!Number.isFinite(parsedAmount) || parsedAmount < 0) {
+          res.status(400);
+          throw new Error('amount must be a non-negative finite number');
+        }
+        patch.arrears_balance = parsedAmount;
+        const alreadyPaid = Number(ledger.arrears_paid) || 0;
+        if (parsedAmount === 0) {
+          patch.arrears_status = 'None';
+          patch.arrears_paid = 0;
+        } else {
+          patch.arrears_status = alreadyPaid >= parsedAmount ? 'Cleared' : 'Pending';
+        }
       } else {
-        ledger.arrears_status = alreadyPaid >= parsedAmount ? 'Cleared' : 'Pending';
-      }
-    } else {
-      const currentBalance = Number(ledger.arrears_balance) || 0;
-      const currentPaid = Number(ledger.arrears_paid) || 0;
-      const remaining = Math.max(0, currentBalance - currentPaid);
-      if (ledger.arrears_status !== 'Pending' || remaining <= 0) {
-        res.status(400);
-        throw new Error('No pending arrears balance to pay');
-      }
-      const parsedAmount = amount === undefined || amount === null || amount === ''
-        ? remaining
-        : Number(amount);
+        const currentBalance = Number(ledger.arrears_balance) || 0;
+        const currentPaid = Number(ledger.arrears_paid) || 0;
+        const remaining = Math.max(0, currentBalance - currentPaid);
+        if (ledger.arrears_status !== 'Pending' || remaining <= 0) {
+          res.status(400);
+          throw new Error('No pending arrears balance to pay');
+        }
+        const parsedAmount = amount === undefined || amount === null || amount === ''
+          ? remaining
+          : Number(amount);
 
-      if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
-        res.status(400);
-        throw new Error('Payment amount must be a positive finite number');
+        if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+          res.status(400);
+          throw new Error('Payment amount must be a positive finite number');
+        }
+
+        const nextPaid = Math.min(currentBalance, currentPaid + parsedAmount);
+        patch.arrears_paid = nextPaid;
+        patch.arrears_status = nextPaid >= currentBalance ? 'Cleared' : 'Pending';
+        patch.arrears_payment_date = new Date();
+        patch.arrears_receipt_id = receipt_id ? String(receipt_id).trim() : (ledger.arrears_receipt_id || generateReceiptId('ARR'));
+        patch.arrears_transaction_method = transaction_method ? String(transaction_method).trim() : (ledger.arrears_transaction_method || 'Manual Cash/Bank');
       }
 
-      const nextPaid = Math.min(currentBalance, currentPaid + parsedAmount);
-      ledger.arrears_paid = nextPaid;
-      ledger.arrears_status = nextPaid >= currentBalance ? 'Cleared' : 'Pending';
-      ledger.arrears_payment_date = new Date();
-      ledger.arrears_receipt_id = receipt_id ? String(receipt_id).trim() : (ledger.arrears_receipt_id || generateReceiptId('ARR'));
-      ledger.arrears_transaction_method = transaction_method ? String(transaction_method).trim() : (ledger.arrears_transaction_method || 'Manual Cash/Bank');
+      updatedLedger = await FeeLedger.findOneAndUpdate(
+        {
+          _id: ledger._id,
+          arrears_status: ledger.arrears_status,
+          arrears_balance: ledger.arrears_balance,
+          arrears_paid: ledger.arrears_paid
+        },
+        { $set: patch },
+        { new: true }
+      );
+      if (updatedLedger) break;
     }
 
-    await ledger.save();
+    if (!updatedLedger) {
+      res.status(409);
+      throw new Error('Concurrent arrears update detected. Please retry.');
+    }
+
     feeLog.info('Arrears updated', {
       studentId: student_id.trim(),
       action,
-      balance: ledger.arrears_balance,
-      paid: ledger.arrears_paid,
-      status: ledger.arrears_status,
+      balance: updatedLedger.arrears_balance,
+      paid: updatedLedger.arrears_paid,
+      status: updatedLedger.arrears_status,
       by: req.user?.email
     });
-    const populatedLedger = await FeeLedger.findById(ledger._id).populate('student_id');
+    const populatedLedger = await FeeLedger.findById(updatedLedger._id).populate('student_id');
     res.json({ success: true, data: populatedLedger });
   } catch (error) {
     next(error);

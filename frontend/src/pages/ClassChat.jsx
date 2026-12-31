@@ -567,14 +567,19 @@ const ClassChat = ({ setAppSidebarOpen }) => {
         const combined = [...classRooms, ...batchRooms];
         setRooms(combined);
 
+        const studentClass = user.role === 'Student' ? user.studentProfile?.class_level?.trim().toUpperCase() : null;
+        const isCurrentAuthorizedForStudent =
+          user.role !== 'Student' ||
+          currentRoom === studentClass ||
+          (currentRoom && currentRoom.startsWith('BATCH_') && metaMap[currentRoom]?.enrolled);
+
         if (targetRoomState) {
           setCurrentRoom(targetRoomState);
           setShowSidebarOnMobile(false);
         } else if (activeCall?.room && combined.includes(activeCall.room)) {
           setCurrentRoom(activeCall.room);
           setShowSidebarOnMobile(false);
-        } else if (!currentRoom || !combined.includes(currentRoom)) {
-          const studentClass = user.role === 'Student' ? user.studentProfile?.class_level : null;
+        } else if (!currentRoom || !combined.includes(currentRoom) || !isCurrentAuthorizedForStudent) {
           if (studentClass && combined.includes(studentClass)) {
             setCurrentRoom(studentClass);
             setShowSidebarOnMobile(false);

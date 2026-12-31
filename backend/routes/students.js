@@ -516,6 +516,12 @@ router.put('/:id', protect, authorize('SuperAdmin', 'Teacher'), async (req, res,
       const parsedJoin = new Date(joining_date);
       if (!isNaN(parsedJoin.getTime())) {
         updateFields.joining_date = parsedJoin;
+        const isUnpromoted = !Array.isArray(student.academic_history) || student.academic_history.length === 0;
+        const prevJoinMs = student.joining_date ? new Date(student.joining_date).getTime() : null;
+        const prevSessionMs = student.current_session_start ? new Date(student.current_session_start).getTime() : null;
+        if (isUnpromoted || (prevJoinMs !== null && prevSessionMs === prevJoinMs)) {
+          updateFields.current_session_start = parsedJoin;
+        }
       }
     }
 
@@ -1573,10 +1579,17 @@ router.post('/promote/preview', protect, authorize('SuperAdmin'), async (req, re
   }
 });
 
+// In-process lock preventing concurrent promotion / rollback double-execution
+let promotionLockActive = false;
+
 // @desc    Promote students to next class level (transactional top-down batch, checklist, or single)
 // @route   POST /api/students/promote
 // @access  Private (SuperAdmin only)
 router.post('/promote', protect, authorize('SuperAdmin'), async (req, res, next) => {
+  if (promotionLockActive) {
+    return res.status(409).json({ success: false, message: 'Another promotion or rollback is currently in progress. Please wait.' });
+  }
+  promotionLockActive = true;
   try {
     const body = req.body || {};
     const clearGraduatedBiometrics = body.clearGraduatedBiometrics !== false;
@@ -1682,7 +1695,7 @@ router.post('/promote', protect, authorize('SuperAdmin'), async (req, res, next)
 
       studentBulkOps.push({
         updateOne: {
-          filter: { _id: student._id },
+          filter: { _id: student._id, 'academic_history.promoted_to_year': { $ne: parsedYear } },
           update: {
             $set: studentSet,
             $push: { academic_history: archiveRecord }
@@ -1836,6 +1849,8 @@ router.post('/promote', protect, authorize('SuperAdmin'), async (req, res, next)
     });
   } catch (error) {
     next(error);
+  } finally {
+    promotionLockActive = false;
   }
 });
 
@@ -1843,6 +1858,10 @@ router.post('/promote', protect, authorize('SuperAdmin'), async (req, res, next)
 // @route   POST /api/students/promote/rollback
 // @access  Private (SuperAdmin only)
 router.post('/promote/rollback', protect, authorize('SuperAdmin'), async (req, res, next) => {
+  if (promotionLockActive) {
+    return res.status(409).json({ success: false, message: 'Another promotion or rollback is currently in progress. Please wait.' });
+  }
+  promotionLockActive = true;
   try {
     const { promotionBatchId, studentId, force = false } = req.body || {};
     const cleanBatchId = typeof promotionBatchId === 'string' ? promotionBatchId.trim() : '';
@@ -1907,16 +1926,29 @@ router.post('/promote/rollback', protect, authorize('SuperAdmin'), async (req, r
       }
 
       const currLedger = ledgerByStudentId.get(String(student._id));
-      const hasNewSessionPayments =
-        currLedger &&
-        Array.isArray(lastEntry.fee_ledger) &&
-        lastEntry.fee_ledger.length > 0 &&
-        (
-          (Array.isArray(currLedger.months) && currLedger.months.some(
-            m => (Number(m.amount_paid) || 0) > 0 || (Array.isArray(m.transactions) && m.transactions.length > 0)
-          )) ||
-          (Number(currLedger.arrears_paid) || 0) > (Number(lastEntry.previous_arrears_snapshot?.arrears_paid) || 0)
-        );
+      const isGraduatedEntry =
+        lastEntry.promotion_status === 'Graduated' ||
+        String(student.class_level || '').toUpperCase() === 'GRADUATED';
+      let hasNewSessionPayments = false;
+      if (currLedger && Array.isArray(lastEntry.fee_ledger) && lastEntry.fee_ledger.length > 0) {
+        if (isGraduatedEntry) {
+          // Graduated students retain their final-year months, so only flag NEW payments after graduation
+          const currMonthPaidSum = Array.isArray(currLedger.months)
+            ? currLedger.months.reduce((s, m) => s + (Number(m.amount_paid) || 0), 0)
+            : 0;
+          const snapMonthPaidSum = lastEntry.fee_ledger.reduce((s, m) => s + (Number(m.amount_paid) || 0), 0);
+          hasNewSessionPayments =
+            currMonthPaidSum > snapMonthPaidSum ||
+            (Number(currLedger.arrears_paid) || 0) > (Number(lastEntry.previous_arrears_snapshot?.arrears_paid) || 0);
+        } else {
+          // Non-graduated students had months cleared and arrears_paid reset to 0 on promotion
+          hasNewSessionPayments =
+            (Array.isArray(currLedger.months) && currLedger.months.some(
+              m => (Number(m.amount_paid) || 0) > 0 || (Array.isArray(m.transactions) && m.transactions.length > 0)
+            )) ||
+            (Number(currLedger.arrears_paid) || 0) > 0;
+        }
+      }
       if (hasNewSessionPayments && force !== true) {
         conflicts.push(`${student.name} already has recorded fee payments in the new session`);
         continue;
@@ -1966,9 +1998,18 @@ router.post('/promote/rollback', protect, authorize('SuperAdmin'), async (req, r
         studentSet.is_free_tier = Boolean(lastEntry.is_free_tier_snapshot);
       }
 
+      const historyLen = Array.isArray(student.academic_history) ? student.academic_history.length : 0;
+      const lastFilter = { _id: student._id, academic_history: { $size: historyLen } };
+      if (historyLen > 0) {
+        if (lastEntry.promotion_batch_id) {
+          lastFilter[`academic_history.${historyLen - 1}.promotion_batch_id`] = lastEntry.promotion_batch_id;
+        } else if (lastEntry.academic_year) {
+          lastFilter[`academic_history.${historyLen - 1}.academic_year`] = lastEntry.academic_year;
+        }
+      }
       studentBulkOps.push({
         updateOne: {
-          filter: { _id: student._id },
+          filter: lastFilter,
           update: {
             $set: studentSet,
             $pop: { academic_history: 1 }
@@ -2066,6 +2107,8 @@ router.post('/promote/rollback', protect, authorize('SuperAdmin'), async (req, r
     });
   } catch (error) {
     next(error);
+  } finally {
+    promotionLockActive = false;
   }
 });
 

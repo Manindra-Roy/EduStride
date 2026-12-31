@@ -25,6 +25,7 @@
 #include <time.h>
 #include <new>
 #include "esp_timer.h"
+#include <esp_system.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <Adafruit_Fingerprint.h>
@@ -32,7 +33,7 @@
 #include "config.h"
 
 #ifndef FIRMWARE_VERSION
-#define FIRMWARE_VERSION "3.2.0-ota"
+#define FIRMWARE_VERSION "3.2.5-ota"
 #endif
 #ifndef SERVER_FALLBACK_URL
 #define SERVER_FALLBACK_URL ""
@@ -118,12 +119,26 @@ WiFiClientSecure sharedSecureClient;
 bool tlsConfigured = false;
 String lastSecureBaseUrl = "";
 String lastPlainBaseUrl = "";
+unsigned long lastSecureActivityMs = 0;
+unsigned long lastPlainActivityMs = 0;
 bool usingFallbackServer = false;
 unsigned long lastPrimaryProbeMs = 0;
 const unsigned long PRIMARY_RECOVERY_INTERVAL_MS = 30000UL;
 bool wifiEventsRegistered = false;
 volatile bool wifiResetNeeded = false;
 volatile uint8_t lastWifiDisconnectReason = 0;
+volatile unsigned long wifiDisconnectedSinceMs = 0;
+volatile uint32_t wifiDisconnectCount = 0;
+volatile uint32_t wifiGotIpCount = 0;
+volatile bool wifiApplyTuningPending = false;
+volatile bool wifiZombieResetNeeded = false;
+unsigned long lastZombieWifiResetMs = 0;
+volatile int lastHttpCode = 0;
+volatile uint32_t httpFailureCount = 0;
+volatile uint32_t consecutiveHttpFailures = 0;
+volatile unsigned long lastSuccessfulHeartbeatMs = 0;
+bool plaintextFallbackWarned = false;
+esp_reset_reason_t bootResetReason = ESP_RST_UNKNOWN;
 
 // Cached Wi-Fi RSSI bars (volatile: written by sys_evt on Core 0, read by OLED on Core 1)
 volatile int cachedWifiBars = 0;
@@ -137,6 +152,7 @@ volatile bool devicePowerOn = true;
 bool prevDevicePowerObserved = true;
 bool deviceInStandby = false;
 bool standbyWaitingRetract = false;
+bool standbyPinchAlerted = false;
 volatile bool sensingEnabled = true;
 volatile bool prevSensingObserved = true;
 volatile bool firstHeartbeatSynced = false;
@@ -250,11 +266,13 @@ bool trayPendingAckOk = true;
 String trayPendingAckMsg = "";
 bool trayMotionBeepOnFinish = false;
 
-// 15ms debouncers for mouse microswitches (GPIO 26 CLOSED, GPIO 27 OPEN)
+// 15ms + 3-sample debouncers for mouse microswitches (GPIO 26 CLOSED, GPIO 27 OPEN)
 bool swClosedRawPrev = false;
 unsigned long swClosedChangeMs = 0;
+uint8_t swClosedStableCount = 0;
 bool swOpenRawPrev = false;
 unsigned long swOpenChangeMs = 0;
+uint8_t swOpenStableCount = 0;
 
 bool oledReady = false;
 bool sensorReady = false;
@@ -312,6 +330,27 @@ struct OfflineQueueDiskHeader {
   uint16_t reserved;
 };
 
+enum FaceMood {
+  FACE_IDLE,
+  FACE_SLEEPY,
+  FACE_HAPPY,
+  FACE_EXCITED,
+  FACE_WINK,
+  FACE_FOCUSED,
+  FACE_SCANNING,
+  FACE_CURIOUS,
+  FACE_SURPRISED,
+  FACE_CHEEKY,
+  FACE_ERROR
+};
+
+enum EnrollIconType {
+  ENROLL_ICON_SCAN,
+  ENROLL_ICON_LIFT,
+  ENROLL_ICON_OK,
+  ENROLL_ICON_WARN
+};
+
 void saveOfflineQueueToFlashLocked() {
   if (!littleFsReady || otaInProgress) return;
   const char* tmpPath = "/offline_q.tmp";
@@ -326,8 +365,11 @@ void saveOfflineQueueToFlashLocked() {
   f.flush();
   f.close();
   if (ok) {
-    LittleFS.remove(OFFLINE_QUEUE_FILE);
-    LittleFS.rename(tmpPath, OFFLINE_QUEUE_FILE);
+    // LittleFS rename atomically replaces an existing file — never remove() first!
+    if (!LittleFS.rename(tmpPath, OFFLINE_QUEUE_FILE)) {
+      LittleFS.remove(tmpPath);
+      Serial.println("[OFFLINE] Atomic LittleFS rename failed; keeping previous queue file intact.");
+    }
   } else {
     LittleFS.remove(tmpPath);
     Serial.println("[OFFLINE] Atomic LittleFS write failed; keeping previous queue file intact.");
@@ -335,7 +377,11 @@ void saveOfflineQueueToFlashLocked() {
 }
 
 void loadOfflineQueueFromFlash() {
-  if (!littleFsReady || !LittleFS.exists(OFFLINE_QUEUE_FILE)) return;
+  if (!littleFsReady) return;
+  if (!LittleFS.exists(OFFLINE_QUEUE_FILE) && LittleFS.exists("/offline_q.tmp")) {
+    LittleFS.rename("/offline_q.tmp", OFFLINE_QUEUE_FILE);
+  }
+  if (!LittleFS.exists(OFFLINE_QUEUE_FILE)) return;
   File f = LittleFS.open(OFFLINE_QUEUE_FILE, FILE_READ);
   if (!f) return;
   OfflineQueueDiskHeader hdr;
@@ -366,26 +412,7 @@ void loadOfflineQueueFromFlash() {
 // ============================================================================
 // VECTOR / EMO DESK-ROBOT EYE ENGINE v2.4 (30 FPS, Squash-Stretch, Dirty-Only)
 // ============================================================================
-enum FaceMood {
-  FACE_IDLE,
-  FACE_SLEEPY,
-  FACE_HAPPY,
-  FACE_EXCITED,
-  FACE_WINK,
-  FACE_FOCUSED,
-  FACE_SCANNING,
-  FACE_CURIOUS,
-  FACE_SURPRISED,
-  FACE_CHEEKY,
-  FACE_ERROR
-};
-
-enum EnrollIconType {
-  ENROLL_ICON_SCAN,
-  ENROLL_ICON_LIFT,
-  ENROLL_ICON_OK,
-  ENROLL_ICON_WARN
-};
+// (FaceMood and EnrollIconType enums declared above first function for Arduino prototype generator)
 
 // Wrap-safe millis() deadline helpers (immune to 49.7-day uint32 rollover)
 inline bool deadlineReached(unsigned long now, unsigned long deadline) {
@@ -1001,8 +1028,107 @@ void animateIdleFace(unsigned long now) {
 }
 
 // ============================================================================
+// DIAGNOSTIC HELPERS (Reset Reason & 802.11 Disconnect Reason)
+// ============================================================================
+const char* resetReasonToString(esp_reset_reason_t r) {
+  switch (r) {
+    case ESP_RST_POWERON:   return "POWERON";
+    case ESP_RST_EXT:       return "EXT_PIN";
+    case ESP_RST_SW:        return "SW_RESET";
+    case ESP_RST_PANIC:     return "PANIC";
+    case ESP_RST_INT_WDT:   return "INT_WDT";
+    case ESP_RST_TASK_WDT:  return "TASK_WDT";
+    case ESP_RST_WDT:       return "OTHER_WDT";
+    case ESP_RST_DEEPSLEEP: return "DEEPSLEEP";
+    case ESP_RST_BROWNOUT:  return "BROWNOUT";
+    case ESP_RST_SDIO:      return "SDIO";
+    default:                return "UNKNOWN";
+  }
+}
+
+const char* wifiDisconnectReasonToString(uint8_t r) {
+  switch (r) {
+    case 0:   return "NONE";
+    case 2:   return "AUTH_EXPIRE";
+    case 4:   return "ASSOC_EXPIRE";
+    case 8:   return "ASSOC_LEAVE";
+    case 15:  return "4WAY_HANDSHAKE_TIMEOUT";
+    case 23:  return "802_1X_AUTH_FAILED";
+    case 200: return "BEACON_TIMEOUT";
+    case 201: return "NO_AP_FOUND";
+    case 202: return "AUTH_FAIL";
+    case 203: return "ASSOC_FAIL";
+    case 204: return "HANDSHAKE_TIMEOUT";
+    case 205: return "CONNECTION_FAIL";
+    case 210: return "NO_AP_FOUND_W_COMPATIBLE_SECURITY";
+    default:  return "OTHER";
+  }
+}
+
+// ============================================================================
 // HTTP / HTTPS CLIENT (Thread-safe via netMutex + Strict Root CA Verification)
 // ============================================================================
+const unsigned long KEEP_ALIVE_MAX_IDLE_MS = 40000UL;
+
+// MUST be called while holding netMutex!
+void preparePersistentClientLocked(bool isHttps) {
+  unsigned long now = millis();
+  if (isHttps) {
+    if (!sharedSecureClient.connected()) {
+      sharedSecureClient.stop();
+      tlsConfigured = false;
+      lastSecureActivityMs = 0;
+      return;
+    }
+    if (lastSecureActivityMs > 0 && (unsigned long)(now - lastSecureActivityMs) >= KEEP_ALIVE_MAX_IDLE_MS) {
+      sharedSecureClient.stop();
+      tlsConfigured = false;
+      lastSecureActivityMs = 0;
+      return;
+    }
+    int drained = 0;
+    while (sharedSecureClient.available() > 0) {
+      int peeked = sharedSecureClient.peek();
+      if ((peeked == '\r' || peeked == '\n') && drained < 2) {
+        sharedSecureClient.read();
+        drained++;
+      } else {
+        Serial.printf("[HTTP] Discarding stale TLS socket (byte=%d, avail=%d)\n",
+                      peeked, sharedSecureClient.available());
+        sharedSecureClient.stop();
+        tlsConfigured = false;
+        lastSecureActivityMs = 0;
+        return;
+      }
+    }
+  } else {
+    if (!sharedPlainClient.connected()) {
+      sharedPlainClient.stop();
+      lastPlainActivityMs = 0;
+      return;
+    }
+    if (lastPlainActivityMs > 0 && (unsigned long)(now - lastPlainActivityMs) >= KEEP_ALIVE_MAX_IDLE_MS) {
+      sharedPlainClient.stop();
+      lastPlainActivityMs = 0;
+      return;
+    }
+    int drained = 0;
+    while (sharedPlainClient.available() > 0) {
+      int peeked = sharedPlainClient.peek();
+      if ((peeked == '\r' || peeked == '\n') && drained < 2) {
+        sharedPlainClient.read();
+        drained++;
+      } else {
+        Serial.printf("[HTTP] Discarding stale HTTP socket (byte=%d, avail=%d)\n",
+                      peeked, sharedPlainClient.available());
+        sharedPlainClient.stop();
+        lastPlainActivityMs = 0;
+        return;
+      }
+    }
+  }
+}
+
 // MUST be called while holding netMutex!
 void syncNtpClockLocked(bool force = false) {
   time_t nowSec = 0;
@@ -1043,19 +1169,34 @@ String normalizeBaseUrl(const char* rawUrl) {
   return baseUrl;
 }
 
-// Bounded Print adapter for HTTPClient::writeToStream() so chunked Transfer-Encoding is decoded natively
-class BoundedStringPrint : public Print {
+// Bounded Stream adapter for HTTPClient::writeToStream() so chunked Transfer-Encoding is decoded natively
+// and 0-byte read timeouts / excessive durations break immediately instead of stalling netMutex forever.
+class BoundedStringPrint : public Stream {
 public:
   String& target;
   size_t maxBytes;
   size_t written = 0;
   bool overflowed = false;
+  bool timedOut = false;
+  unsigned long startMs;
+  unsigned long timeoutMs;
 
-  BoundedStringPrint(String& out, size_t limit) : target(out), maxBytes(limit) {}
+  BoundedStringPrint(String& out, size_t limit, unsigned long maxDurationMs = 15000UL)
+    : target(out), maxBytes(limit), startMs(millis()), timeoutMs(maxDurationMs) {}
+
+  int available() override { return 0; }
+  int read() override { return -1; }
+  int peek() override { return -1; }
 
   size_t write(uint8_t b) override {
+    if ((unsigned long)(millis() - startMs) > timeoutMs) {
+      timedOut = true;
+      setWriteError(2);
+      return 0;
+    }
     if (written + 1 > maxBytes) {
       overflowed = true;
+      setWriteError(3);
       return 0;
     }
     target += (char)b;
@@ -1064,9 +1205,20 @@ public:
   }
 
   size_t write(const uint8_t* buf, size_t size) override {
-    if (!buf || size == 0) return 0;
+    if (!buf || size == 0) {
+      // HTTPClient::writeToStreamDataBlock() calls write(buf, 0) when readBytes() times out on a half-open socket
+      timedOut = true;
+      setWriteError(1);
+      return 0;
+    }
+    if ((unsigned long)(millis() - startMs) > timeoutMs) {
+      timedOut = true;
+      setWriteError(2);
+      return 0;
+    }
     if (written + size > maxBytes) {
       overflowed = true;
+      setWriteError(3);
       return 0;
     }
     target.concat((const char*)buf, (unsigned int)size);
@@ -1104,17 +1256,21 @@ int executeSingleServerRequest(
     if (lastSecureBaseUrl != baseUrl) {
       sharedSecureClient.stop();
       tlsConfigured = false;
+      lastSecureActivityMs = 0;
       lastSecureBaseUrl = baseUrl;
     }
   } else {
     if (lastPlainBaseUrl != baseUrl) {
       sharedPlainClient.stop();
+      lastPlainActivityMs = 0;
       lastPlainBaseUrl = baseUrl;
     }
   }
 
   // Up to maxNetAttempts: recovers transparently if a Render/Cloudflare Keep-Alive socket closed while idle
   for (int netAttempt = 0; netAttempt < maxNetAttempts; netAttempt++) {
+    preparePersistentClientLocked(isHttps);
+
     HTTPClient http;
     http.setTimeout(effectiveTimeoutMs);
     http.setConnectTimeout(connectTimeoutMs);
@@ -1157,10 +1313,12 @@ int executeSingleServerRequest(
           // Use writeToStream so HTTPClient decodes Transfer-Encoding: chunked and stops cleanly at 0-chunk
           responseOut = "";
           responseOut.reserve(contentLen > 0 ? (size_t)contentLen + 1 : 512);
-          BoundedStringPrint bounded(responseOut, MAX_HTTP_BODY_BYTES);
+          BoundedStringPrint bounded(responseOut, MAX_HTTP_BODY_BYTES, effectiveTimeoutMs + 2000UL);
           int streamRes = http.writeToStream(&bounded);
-          if (bounded.overflowed || streamRes < 0) {
-            if (bounded.overflowed) {
+          if (bounded.timedOut || bounded.overflowed || streamRes < 0) {
+            if (bounded.timedOut) {
+              Serial.println("[HTTP] Stream read timed out — resetting socket!");
+            } else if (bounded.overflowed) {
               Serial.printf("[HTTP] Response exceeded %u bytes — aborting!\n", (unsigned)MAX_HTTP_BODY_BYTES);
             } else {
               Serial.printf("[HTTP] Stream read failed (code=%d) — resetting socket!\n", streamRes);
@@ -1175,8 +1333,32 @@ int executeSingleServerRequest(
           if (isHttps) {
             sharedSecureClient.stop();
             tlsConfigured = false;
+            lastSecureActivityMs = 0;
           } else {
             sharedPlainClient.stop();
+            lastPlainActivityMs = 0;
+          }
+        } else {
+          unsigned long nowDone = millis();
+          if (isHttps) {
+            lastSecureActivityMs = nowDone;
+          } else {
+            lastPlainActivityMs = nowDone;
+          }
+          // ESP32 Core 3.3.12 writeToStream() breaks at the 0-chunk line without consuming trailing \r\n
+          if (contentLen < 0) {
+            Client& activeClient = isHttps ? static_cast<Client&>(sharedSecureClient)
+                                           : static_cast<Client&>(sharedPlainClient);
+            int drained = 0;
+            while (drained < 2 && activeClient.available() > 0) {
+              int peeked = activeClient.peek();
+              if (peeked == '\r' || peeked == '\n') {
+                activeClient.read();
+                drained++;
+              } else {
+                break;
+              }
+            }
           }
         }
         break;
@@ -1191,8 +1373,10 @@ int executeSingleServerRequest(
         if (isHttps) {
           sharedSecureClient.stop();
           tlsConfigured = false;
+          lastSecureActivityMs = 0;
         } else {
           sharedPlainClient.stop();
+          lastPlainActivityMs = 0;
         }
         if (netAttempt + 1 < maxNetAttempts) delay(120);
       }
@@ -1220,7 +1404,9 @@ int performHttpRequest(const String& method, const String& path, const String& j
     wifiResetNeeded = false;
     sharedSecureClient.stop();
     tlsConfigured = false;
+    lastSecureActivityMs = 0;
     sharedPlainClient.stop();
+    lastPlainActivityMs = 0;
     lastSecureBaseUrl = "";
     lastPlainBaseUrl = "";
   }
@@ -1233,6 +1419,16 @@ int performHttpRequest(const String& method, const String& path, const String& j
   String primaryBase = normalizeBaseUrl(SERVER_BASE_URL);
   String fallbackBase = normalizeBaseUrl(SERVER_FALLBACK_URL);
   bool hasFallback = (fallbackBase.length() > 0 && fallbackBase != primaryBase);
+#if !ALLOW_PLAINTEXT_HTTP_DEV
+  if (hasFallback && !fallbackBase.startsWith("https://") && !fallbackBase.startsWith("HTTPS://")) {
+    if (!plaintextFallbackWarned) {
+      plaintextFallbackWarned = true;
+      Serial.printf("[HTTP] Ignoring plaintext fallback %s (set ALLOW_PLAINTEXT_HTTP_DEV true for local dev)\n",
+                    fallbackBase.c_str());
+    }
+    hasFallback = false;
+  }
+#endif
 
   // Use single attempt for short override timeouts (e.g. 2s mid-enrollment cancel checks)
   bool isFastCheck = (timeoutOverrideMs > 0 && timeoutOverrideMs <= 3000UL);
@@ -1270,6 +1466,18 @@ int performHttpRequest(const String& method, const String& path, const String& j
       usingFallbackServer = false;
       Serial.printf("[HTTP] Fallback unreachable -> retrying PRIMARY server: %s\n", primaryBase.c_str());
       httpCode = executeSingleServerRequest(primaryBase, method, path, jsonBody, responseOut, effectiveTimeoutMs, maxNetAttempts);
+    }
+  }
+
+  lastHttpCode = httpCode;
+  if (httpCode > 0) {
+    consecutiveHttpFailures = 0;
+    wifiZombieResetNeeded = false;
+  } else if (httpCode != -1 && httpCode != -5) {
+    httpFailureCount++;
+    consecutiveHttpFailures++;
+    if (consecutiveHttpFailures >= 6 && WiFi.status() == WL_CONNECTED) {
+      wifiZombieResetNeeded = true;
     }
   }
 
@@ -1399,10 +1607,19 @@ void flushOfflineScans() {
     int code = performHttpRequest("POST", "/api/biometric/device/scan", payload, resp);
 
     // Pop terminal outcomes & non-retryable 4xx (prevents permanent Head-of-Line blocking of the queue)
+    // Verify HTTP 200/201 actually contains valid JSON {"success":true} so captive portals never drop scans!
     bool isPaused403 = false;
     bool parsed403Json = false;
-    bool shouldPop = (code == 200 || code == 201 || code == 400 || code == 404 || code == 409 || code == 422);
-    if (code == 403) {
+    bool shouldPop = (code == 400 || code == 404 || code == 409 || code == 422);
+    if (code == 200 || code == 201) {
+      JsonDocument okDoc;
+      if (!deserializeJson(okDoc, resp) && okDoc["success"] == true) {
+        shouldPop = true;
+      } else {
+        Serial.printf("[OFFLINE] HTTP %d returned non-JSON or unsuccessful body (captive portal?) — keeping Slot #%d\n",
+                      code, item.slotId);
+      }
+    } else if (code == 403) {
       JsonDocument errDoc;
       if (!deserializeJson(errDoc, resp)) {
         parsed403Json = true;
@@ -1860,7 +2077,8 @@ int readOccupiedHardwareSlots(uint16_t* outSlots, int maxSlots, const String& cm
 
   for (uint8_t page = 0; page < 4; page++) {
     bool pageOk = false;
-    Adafruit_Fingerprint_Packet respPkt(FINGERPRINT_COMMANDPACKET, 0, nullptr);
+    uint8_t dummy = 0;
+    Adafruit_Fingerprint_Packet respPkt(FINGERPRINT_COMMANDPACKET, 0, &dummy);
 
     for (int retry = 0; retry < 3; retry++) {
       if (retry > 0) {
@@ -1896,7 +2114,7 @@ int readOccupiedHardwareSlots(uint16_t* outSlots, int maxSlots, const String& cm
           uint16_t slot = (uint16_t)(page * 256 + byteIdx * 8 + bit);
           if (slot == 0) {
             slotZeroOccupied = true;
-          } else if (slot >= 1 && slot <= 1000 && count < maxSlots) {
+          } else if (slot >= 1 && slot <= 999 && count < maxSlots) {
             outSlots[count++] = slot;
           }
         }
@@ -2057,7 +2275,7 @@ void executeRemoteSyncSlots(const String& cmdId) {
 
   for (int i = 0; i < orphanTotal; i++) {
     int slotToErase = orphans[i] | 0;
-    if (slotToErase >= 1 && slotToErase <= 1000) {
+    if (slotToErase >= 1 && slotToErase <= 999) {
       int pct = 60 + ((i + 1) * 35) / max(1, orphanTotal);
       drawEnrollScreen("CLEANING ORPHAN", "Erasing Slot", "Slot #" + String(slotToErase), String(i + 1) + "/" + String(orphanTotal), pct, ENROLL_ICON_SCAN);
       if (finger.deleteModel(slotToErase) == FINGERPRINT_OK) {
@@ -2151,9 +2369,9 @@ String urlEncodeMini(const char* src) {
 // ============================================================================
 // CORE 0 BACKGROUND HEARTBEAT (Configurable interval + Offline Queue Flush)
 // ============================================================================
-void pollServerStatus() {
-  if (WiFi.status() != WL_CONNECTED) return;
-  if (otaInProgress || scanInProgress || commandInProgress || servoMoving) return;
+bool pollServerStatus() {
+  if (WiFi.status() != WL_CONNECTED) return false;
+  if (otaInProgress || scanInProgress || commandInProgress || servoMoving) return false;
 
   char swBits[3] = { swClosedPressed ? '1' : '0', swOpenPressed ? '1' : '0', '\0' };
   char faultCopy[96] = "";
@@ -2163,7 +2381,8 @@ void pollServerStatus() {
     xSemaphoreGive(stateMutex);
   }
 
-  String path = "/api/biometric/device/status?firmware=" + String(FIRMWARE_VERSION)
+  String fwTag = String(FIRMWARE_VERSION) + "-" + String(resetReasonToString(bootResetReason));
+  String path = "/api/biometric/device/status?firmware=" + fwTag
               + "&templates=" + String((int)cachedTemplateCount)
               + "&ip=" + WiFi.localIP().toString()
               + "&tray=" + String(trayStateToApiString(trayState))
@@ -2174,10 +2393,12 @@ void pollServerStatus() {
 
   String response;
   int code = performHttpRequest("GET", path, "", response);
-  if (code != 200) return;
+  if (code != 200) return false;
 
   JsonDocument doc;
-  if (deserializeJson(doc, response)) return;
+  if (deserializeJson(doc, response)) return false;
+
+  lastSuccessfulHeartbeatMs = millis();
 
   bool newPowerOn = doc["device_power_on"] | true;
   bool newSensing = doc["sensing_enabled"] | true;
@@ -2232,7 +2453,8 @@ void pollServerStatus() {
       strncpy(lastServerTime, newTime, sizeof(lastServerTime) - 1);
       lastServerTime[sizeof(lastServerTime) - 1] = '\0';
     }
-    if (cmdStatus == "PENDING" && cmdAction != "NONE" && !hasQueuedCommand) {
+    bool isUrgentCmd = (cmdAction == "TRAY_STOP" || cmdAction == "REBOOT");
+    if (cmdStatus == "PENDING" && cmdAction != "NONE" && (!hasQueuedCommand || isUrgentCmd)) {
       queuedCmdId = cmdId;
       queuedCmdAction = cmdAction;
       queuedCmdSlot = cmdSlot;
@@ -2241,19 +2463,68 @@ void pollServerStatus() {
     }
     xSemaphoreGive(stateMutex);
   }
+  return true;
+}
+
+void pollUrgentStopCommand() {
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (otaInProgress || scanInProgress) return;
+  String fwTag = String(FIRMWARE_VERSION) + "-" + String(resetReasonToString(bootResetReason));
+  String path = "/api/biometric/device/status?firmware=" + fwTag
+              + "&tray=" + String(trayStateToApiString(trayState));
+  String response;
+  int code = performHttpRequest("GET", path, "", response, 1800);
+  if (code != 200) return;
+
+  JsonDocument doc;
+  if (deserializeJson(doc, response)) return;
+
+  JsonObject cmdObj = doc["pending_command"].as<JsonObject>();
+  if (cmdObj.isNull()) return;
+  String cmdStatus = cmdObj["status"] | "IDLE";
+  String cmdAction = cmdObj["action"] | "NONE";
+  if (cmdStatus == "PENDING" && (cmdAction == "TRAY_STOP" || cmdAction == "REBOOT")) {
+    String cmdId = cmdObj["command_id"] | "";
+    if (stateMutex && xSemaphoreTake(stateMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+      queuedCmdId = cmdId;
+      queuedCmdAction = cmdAction;
+      queuedCmdSlot = 0;
+      queuedCmdStudent = "";
+      hasQueuedCommand = true;
+      xSemaphoreGive(stateMutex);
+    }
+  }
 }
 
 void heartbeatTask(void* param) {
   (void)param;
   const TickType_t activeDelayTicks = pdMS_TO_TICKS(max(2000, HEARTBEAT_INTERVAL_MS));
   const TickType_t standbyDelayTicks = pdMS_TO_TICKS(12000);
+  const TickType_t retryDelayTicks = pdMS_TO_TICKS(2500);
+  unsigned long lastUrgentStopPollMs = 0;
   for (;;) {
+    bool ok = true;
+    bool polled = false;
+    if (servoMoving && !otaInProgress && !scanInProgress && WiFi.status() == WL_CONNECTED) {
+      unsigned long now = millis();
+      if (now - lastUrgentStopPollMs >= 1500UL) {
+        lastUrgentStopPollMs = now;
+        pollUrgentStopCommand();
+      }
+      vTaskDelay(pdMS_TO_TICKS(250));
+      continue;
+    }
     if (!otaInProgress && !scanInProgress && !commandInProgress && !servoMoving && WiFi.status() == WL_CONNECTED) {
       if (!ntpSynced || ntpRequestPending) syncNtpClock(ntpRequestPending);
-      pollServerStatus();
-      if (devicePowerOn) flushOfflineScans();
+      polled = true;
+      ok = pollServerStatus();
+      if (ok) flushOfflineScans(); // Backend exempts offline_replay:true during Standby so 24h window never expires
     }
-    vTaskDelay(devicePowerOn ? activeDelayTicks : standbyDelayTicks);
+    if (polled && !ok && WiFi.status() == WL_CONNECTED && !otaInProgress && !scanInProgress && !commandInProgress && !servoMoving) {
+      vTaskDelay(retryDelayTicks);
+    } else {
+      vTaskDelay(devicePowerOn ? activeDelayTicks : standbyDelayTicks);
+    }
   }
 }
 
@@ -2485,14 +2756,18 @@ void pollTraySwitches() {
   if (rawC != swClosedRawPrev) {
     swClosedRawPrev = rawC;
     swClosedChangeMs = now;
-  } else if (now - swClosedChangeMs >= 15UL && swClosedPressed != rawC) {
-    swClosedPressed = rawC;
-    Serial.printf("[SWITCH] CLOSED (GPIO %d) = %s\n", SERVO_LIMIT_CLOSED_PIN, rawC ? "PRESSED" : "RELEASED");
-    // Smart passive self-healing: if idle and physically seated on CLOSED switch, sync state & clear stale fault
-    if (rawC && !swOpenPressed && !isTrayMoving() && trayState != TRAY_ST_CLOSED) {
-      persistTrayOpenState(false);
-      trayPosNorm = 0.0f;
-      Serial.println("[SERVO] Passive sync: CLOSED switch pressed while idle -> state=CLOSED");
+    swClosedStableCount = 1;
+  } else {
+    if (swClosedStableCount < 255) swClosedStableCount++;
+    if ((unsigned long)(now - swClosedChangeMs) >= 15UL && swClosedStableCount >= 3 && swClosedPressed != rawC) {
+      swClosedPressed = rawC;
+      Serial.printf("[SWITCH] CLOSED (GPIO %d) = %s\n", SERVO_LIMIT_CLOSED_PIN, rawC ? "PRESSED" : "RELEASED");
+      // Smart passive self-healing: if idle and physically seated on CLOSED switch, sync state & clear stale fault
+      if (rawC && !swOpenPressed && !isTrayMoving() && trayState != TRAY_ST_CLOSED) {
+        persistTrayOpenState(false);
+        trayPosNorm = 0.0f;
+        Serial.println("[SERVO] Passive sync: CLOSED switch pressed while idle -> state=CLOSED");
+      }
     }
   }
 
@@ -2500,14 +2775,18 @@ void pollTraySwitches() {
   if (rawO != swOpenRawPrev) {
     swOpenRawPrev = rawO;
     swOpenChangeMs = now;
-  } else if (now - swOpenChangeMs >= 15UL && swOpenPressed != rawO) {
-    swOpenPressed = rawO;
-    Serial.printf("[SWITCH] OPEN   (GPIO %d) = %s\n", SERVO_LIMIT_OPEN_PIN, rawO ? "PRESSED" : "RELEASED");
-    // Smart passive self-healing: if idle and physically seated on OPEN switch, sync state & clear stale fault
-    if (rawO && !swClosedPressed && !isTrayMoving() && trayState != TRAY_ST_OPEN) {
-      persistTrayOpenState(true);
-      trayPosNorm = 1.0f;
-      Serial.println("[SERVO] Passive sync: OPEN switch pressed while idle -> state=OPEN");
+    swOpenStableCount = 1;
+  } else {
+    if (swOpenStableCount < 255) swOpenStableCount++;
+    if ((unsigned long)(now - swOpenChangeMs) >= 15UL && swOpenStableCount >= 3 && swOpenPressed != rawO) {
+      swOpenPressed = rawO;
+      Serial.printf("[SWITCH] OPEN   (GPIO %d) = %s\n", SERVO_LIMIT_OPEN_PIN, rawO ? "PRESSED" : "RELEASED");
+      // Smart passive self-healing: if idle and physically seated on OPEN switch, sync state & clear stale fault
+      if (rawO && !swClosedPressed && !isTrayMoving() && trayState != TRAY_ST_OPEN) {
+        persistTrayOpenState(true);
+        trayPosNorm = 1.0f;
+        Serial.println("[SERVO] Passive sync: OPEN switch pressed while idle -> state=OPEN");
+      }
     }
   }
 #endif
@@ -2557,6 +2836,7 @@ int get360PulseForDirection(bool extend) {
 
 void saveLearnedTrayTimesToNvs() {
   if (trayPrefs.begin("edustride_tray", false)) {
+    trayPrefs.putUChar("learn_v", 2);
     trayPrefs.putInt("learn_open", trayLearnedOpenMs);
     trayPrefs.putInt("learn_close", trayLearnedCloseMs);
     trayPrefs.putInt("learn_spd", trayLearnedSpeedPct);
@@ -2584,7 +2864,7 @@ void recordLearnedTravelTime(bool isOpenDir, int elapsedMs) {
   int& slot = isOpenDir ? trayLearnedOpenMs : trayLearnedCloseMs;
   slot = (slot == 0) ? elapsedMs : ((slot * 7 + elapsedMs * 3) / 10);
   saveLearnedTrayTimesToNvs();
-  int smartCutoff = constrain(max(slot + 900, (slot * 17) / 10), 900, trayCfg.maxRunMs);
+  int smartCutoff = constrain(max(slot + 2000, (slot * 25) / 10), 1800, trayCfg.maxRunMs);
   Serial.printf("[SERVO] Smart learned %s time = %dms (jam cutoff=%dms @ %d%% spd)\n",
                 isOpenDir ? "OPEN" : "CLOSE", slot, smartCutoff, trayCfg.speedPct);
 }
@@ -2594,7 +2874,7 @@ unsigned long getSmartLimitTimeoutMs(bool extend, bool isHoming) {
   if (trayLearnedSpeedPct != trayCfg.speedPct) return (unsigned long)trayCfg.maxRunMs;
   int learned = extend ? trayLearnedOpenMs : trayLearnedCloseMs;
   if (learned < 250) return (unsigned long)trayCfg.maxRunMs;
-  int smartMs = constrain(max(learned + 900, (learned * 17) / 10), 900, trayCfg.maxRunMs);
+  int smartMs = constrain(max(learned + 2000, (learned * 25) / 10), 1800, trayCfg.maxRunMs);
   return (unsigned long)smartMs;
 }
 
@@ -2793,8 +3073,10 @@ void initServoTrayHardware() {
   delay(10);
   swClosedRawPrev = readRawSwitchClosed();
   swClosedPressed = swClosedRawPrev;
+  swClosedStableCount = 3;
   swOpenRawPrev = readRawSwitchOpen();
   swOpenPressed = swOpenRawPrev;
+  swOpenStableCount = 3;
 
   bool savedOpen = false;
   if (trayPrefs.begin("edustride_tray", true)) {
@@ -2812,10 +3094,11 @@ void initServoTrayHardware() {
     trayCfg.maxRunMs = constrain(trayPrefs.getInt("max_run_ms", SERVO_MAX_RUN_MS), 500, 15000);
     trayCfg.autoHomeOnBoot = trayPrefs.getBool("auto_home", SERVO_AUTO_HOME_ON_BOOT);
     savedOpen = trayPrefs.getBool("extended", false);
+    uint8_t learnVer = trayPrefs.getUChar("learn_v", 1);
     trayLearnedOpenMs = constrain(trayPrefs.getInt("learn_open", 0), 0, 15000);
     trayLearnedCloseMs = constrain(trayPrefs.getInt("learn_close", 0), 0, 15000);
     trayLearnedSpeedPct = trayPrefs.getInt("learn_spd", trayCfg.speedPct);
-    if (trayLearnedSpeedPct != trayCfg.speedPct) {
+    if (learnVer < 2 || trayLearnedSpeedPct != trayCfg.speedPct) {
       trayLearnedOpenMs = 0;
       trayLearnedCloseMs = 0;
       trayLearnedSpeedPct = trayCfg.speedPct;
@@ -2826,13 +3109,19 @@ void initServoTrayHardware() {
   // Real physical mouse switches override saved NVS state if pressed!
   if (swClosedPressed && !swOpenPressed) {
     trayState = TRAY_ST_CLOSED;
+    trayPosNorm = 0.0f;
   } else if (swOpenPressed && !swClosedPressed) {
     trayState = TRAY_ST_OPEN;
+    trayPosNorm = 1.0f;
+  } else if (trayCfg.mode == TRAY_MODE_LIMIT_360) {
+    // Physically mid-travel on boot — never pretend it's seated on a limit switch
+    trayState = TRAY_ST_STOPPED;
+    trayPosNorm = 0.5f;
   } else {
     trayState = savedOpen ? TRAY_ST_OPEN : TRAY_ST_CLOSED;
+    trayPosNorm = savedOpen ? 1.0f : 0.0f;
   }
   lastTrayDirAttempt = (trayState == TRAY_ST_OPEN) ? 1 : -1;
-  trayPosNorm = (trayState == TRAY_ST_OPEN) ? 1.0f : 0.0f;
   trayAngleCur = (trayState == TRAY_ST_OPEN) ? (float)trayCfg.openAngle : (float)trayCfg.closedAngle;
 
   Serial.printf("[SERVO] v3.2 Smart Ready (GPIO %d, mode=%s, state=%s, swC=%d swO=%d, learn=%d/%dms)\n",
@@ -2927,8 +3216,8 @@ void beginTrayDrive(TrayState motionState, int pulseUs, unsigned long durationMs
     trayLastWrittenPulseUs = startUs;
     servoWritePulseUs(startUs);
   } else if (is360Sweep) {
-    // Soft-start at ~50% of target speed (min 28% to clear deadband) and ramp smoothly in tickServoTray()
-    int startSpd = max(28, trayCfg.speedPct / 2);
+    // Soft-start at ~60% of target speed (min 35% to clear deadband) and ramp smoothly in tickServoTray()
+    int startSpd = min(trayCfg.speedPct, max(35, (trayCfg.speedPct * 60) / 100));
     int startUs = get360PulseForSpeed(motionState == TRAY_ST_EXTENDING, startSpd);
     trayLastWrittenPulseUs = startUs;
     servoWritePulseUs(startUs);
@@ -2976,7 +3265,8 @@ bool startTrayExtend(const char* subtitle = "Scanner Activated", bool forceMove 
       Serial.println("[SERVO] Already at OPEN mouse switch.");
       return false;
     }
-    bool fullSweep = (trayState == TRAY_ST_CLOSED || swClosedPressed || trayPosNorm <= 0.15f);
+    // Only learn OPEN travel time when the sweep genuinely started on the CLOSED switch!
+    bool fullSweep = swClosedPressed;
     unsigned long smartTimeoutMs = getSmartLimitTimeoutMs(true, false);
     beginTrayDrive(TRAY_ST_EXTENDING, get360PulseForDirection(true), smartTimeoutMs, subtitle, beepOnDone, fullSweep);
     return true;
@@ -3069,7 +3359,8 @@ bool startTrayRetract(const char* subtitle = "Scanner Paused", bool forceMove = 
 
   // LIMIT_360: seek CLOSED mouse switch with smart learned jam cutoff (full maxRunMs on explicit Home)
   if (trayCfg.mode == TRAY_MODE_LIMIT_360) {
-    bool fullSweep = !isHoming && (trayState == TRAY_ST_OPEN || swOpenPressed || trayPosNorm >= 0.85f);
+    // Only learn CLOSE travel time when the sweep genuinely started on the OPEN switch!
+    bool fullSweep = !isHoming && swOpenPressed;
     unsigned long smartTimeoutMs = getSmartLimitTimeoutMs(false, isHoming);
     beginTrayDrive(isHoming ? TRAY_ST_HOMING : TRAY_ST_RETRACTING, get360PulseForDirection(false), smartTimeoutMs, subtitle, beepOnDone, fullSweep);
     return true;
@@ -3092,7 +3383,8 @@ bool startTrayNudge(bool outward, int durationMs) {
   return false;
 #else
   if (trayCfg.mode == TRAY_MODE_ANGLE_180) {
-    float step = outward ? 10.0f : -10.0f;
+    float dirSign = (trayCfg.openAngle >= trayCfg.closedAngle) ? 1.0f : -1.0f;
+    float step = (outward ? 10.0f : -10.0f) * dirSign;
     float prevAngle = trayAngleCur;
     trayAngleCur = constrain(trayAngleCur + step, 0.0f, 180.0f);
     if (fabsf(trayAngleCur - prevAngle) < 0.1f) return false;
@@ -3103,6 +3395,9 @@ bool startTrayNudge(bool outward, int durationMs) {
     if (fabsf(span) > 1.0f) {
       trayPosNorm = constrain((trayAngleCur - (float)trayCfg.closedAngle) / span, 0.0f, 1.0f);
     }
+    if (trayPosNorm <= 0.02f) trayState = TRAY_ST_CLOSED;
+    else if (trayPosNorm >= 0.98f) trayState = TRAY_ST_OPEN;
+    else trayState = TRAY_ST_STOPPED;
     return false;
   }
   if (outward && swOpenPressed) return false;
@@ -3138,6 +3433,7 @@ void completeTrayMotion(TrayState finalState, bool ok, const String& ackMsg) {
     trayAngleCur = (float)trayCfg.openAngle;
   } else if (finalState == TRAY_ST_CLOSED) {
     persistTrayOpenState(false);
+    standbyPinchAlerted = false;
     trayAngleCur = (float)trayCfg.closedAngle;
   } else {
     trayState = finalState;
@@ -3229,10 +3525,13 @@ void tickServoTray() {
         // Real finger is still resting on the glass after 2.5s — abort retract safely to prevent pinching!
         String msg = "Anti-pinch: finger still on sensor after 2.5s — retract cancelled safely.";
         Serial.println("[SERVO] " + msg);
-        showOledStatus("RETRACT PAUSED", "Finger detected!", "Remove finger &", "retry close");
-        beepError();
-        setMessageHold(2800);
-        finishTrayCmdAck(false, msg);
+        if (!standbyWaitingRetract || !standbyPinchAlerted) {
+          showOledStatus("RETRACT PAUSED", "Finger detected!", "Remove finger &", "retry close");
+          beepError();
+          setMessageHold(2800);
+          finishTrayCmdAck(false, msg);
+          if (standbyWaitingRetract) standbyPinchAlerted = true;
+        }
       }
     }
     return;
@@ -3284,30 +3583,35 @@ void tickServoTray() {
   float deltaNorm = (float)elapsedMs / (float)max(200, refFullMs);
   trayPosNorm = constrain(movingOut ? (trayStartPosNorm + deltaNorm) : (trayStartPosNorm - deltaNorm), 0.0f, 1.0f);
 
-  // 4. Smart soft-start & soft-landing speed ramping for 360° servos (protects plastic gears & prevents switch bounce!)
+  // 4. Smart soft-start, soft-landing & anti-stall torque recovery for 360° servos
   bool is360Sweep = (trayCfg.mode != TRAY_MODE_ANGLE_180) &&
     (st == TRAY_ST_EXTENDING || st == TRAY_ST_RETRACTING || st == TRAY_ST_HOMING);
   if (is360Sweep) {
     int targetSpd = trayCfg.speedPct;
-    int startSpd = min(targetSpd, max(28, trayCfg.speedPct / 2));
-    int approachSpd = min(targetSpd, max(28, (trayCfg.speedPct * 55) / 100));
+    int startSpd = min(targetSpd, max(35, (targetSpd * 60) / 100));
+    int approachSpd = min(targetSpd, max(45, (targetSpd * 75) / 100));
     int desiredSpd = targetSpd;
 
-    // Soft-start over first 160ms
-    if (elapsedMs < 160L) {
-      desiredSpd = startSpd + (int)(((long)(targetSpd - startSpd) * elapsedMs) / 160L);
+    // Soft-start over first 140ms
+    if (elapsedMs < 140L) {
+      desiredSpd = startSpd + (int)(((long)(targetSpd - startSpd) * elapsedMs) / 140L);
     } else {
-      // Soft-landing deceleration over final 220ms before expected target
+      // Soft-landing deceleration over final 140ms before expected target
       long expectedMs = 0;
       if (trayCfg.mode == TRAY_MODE_TIMED_360) {
         expectedMs = (long)(trayMotionDurationUs / 1000LL);
       } else if (trayCfg.mode == TRAY_MODE_LIMIT_360 && trayLearnedSpeedPct == trayCfg.speedPct) {
         expectedMs = (st == TRAY_ST_EXTENDING) ? trayLearnedOpenMs : trayLearnedCloseMs;
       }
-      if (expectedMs >= 450L && elapsedMs >= (expectedMs - 220L)) {
-        long intoDecel = elapsedMs - (expectedMs - 220L);
-        long clampedDecel = min(220L, max(0L, intoDecel));
-        desiredSpd = targetSpd - (int)(((long)(targetSpd - approachSpd) * clampedDecel) / 220L);
+      if (expectedMs >= 550L) {
+        if (elapsedMs >= (expectedMs - 140L) && elapsedMs < (expectedMs + 150L)) {
+          long intoDecel = elapsedMs - (expectedMs - 140L);
+          long clampedDecel = min(140L, max(0L, intoDecel));
+          desiredSpd = targetSpd - (int)(((long)(targetSpd - approachSpd) * clampedDecel) / 140L);
+        } else if (trayCfg.mode == TRAY_MODE_LIMIT_360 && elapsedMs >= (expectedMs + 150L)) {
+          // Anti-stall torque recovery: switch didn't click during soft-landing, so push cleanly through
+          desiredSpd = (elapsedMs >= (expectedMs + 500L)) ? min(100, targetSpd + 20) : targetSpd;
+        }
       }
     }
 
@@ -3348,11 +3652,12 @@ void tickServoTray() {
       return;
     }
     if (trayCfg.mode == TRAY_MODE_LIMIT_360) {
-      // Smart jam / missed-switch cutoff
+      // Smart jam / missed-switch cutoff (clear learned baseline so one slow run never locks in a short cutoff)
       String side = (st == TRAY_ST_EXTENDING) ? "OPEN" : "CLOSED";
       long cutoffMs = (long)(trayMotionDurationUs / 1000LL);
       String errMsg = side + " switch not hit in " + String(cutoffMs) + "ms";
       Serial.printf("[SERVO] FAULT: %s\n", errMsg.c_str());
+      clearLearnedTrayTimes("cutoff timeout");
       completeTrayMotion(TRAY_ST_FAULT, false, errMsg);
       return;
     }
@@ -3403,6 +3708,41 @@ void printServoStatusToSerial() {
   Serial.println("----------------------------------------");
 }
 
+void printNetworkStatusToSerial() {
+  unsigned long now = millis();
+  bool connected = (WiFi.status() == WL_CONNECTED);
+  unsigned long lastHbAgeMs = (lastSuccessfulHeartbeatMs > 0) ? (unsigned long)(now - lastSuccessfulHeartbeatMs) : 0;
+  Serial.println("---------- NETWORK DIAGNOSTICS ----------");
+  Serial.printf("Reset Reason:   %s (%d)\n", resetReasonToString(bootResetReason), (int)bootResetReason);
+  Serial.printf("Uptime / Heap:  %lus | free=%u | min_free=%u bytes\n",
+                now / 1000UL, ESP.getFreeHeap(), ESP.getMinFreeHeap());
+  Serial.printf("Wi-Fi Status:   %s (code=%d) | SSID=%s\n",
+                connected ? "CONNECTED" : "DISCONNECTED", (int)WiFi.status(), WIFI_SSID);
+  if (connected) {
+    Serial.printf("IP / Gateway:   %s / %s | RSSI=%d dBm | Ch=%ld\n",
+                  WiFi.localIP().toString().c_str(),
+                  WiFi.gatewayIP().toString().c_str(),
+                  WiFi.RSSI(),
+                  (long)WiFi.channel());
+  }
+  Serial.printf("Modem Sleep:    %s\n", WiFi.getSleep() == WIFI_PS_NONE ? "OFF (WIFI_PS_NONE)" : "ON");
+  Serial.printf("Wi-Fi Events:   got_ip=%lu | disconnects=%lu | last_reason=%u (%s)\n",
+                (unsigned long)wifiGotIpCount,
+                (unsigned long)wifiDisconnectCount,
+                (unsigned)lastWifiDisconnectReason,
+                wifiDisconnectReasonToString(lastWifiDisconnectReason));
+  Serial.printf("Server / NTP:   active=%s | ntp_synced=%s | ota=%s\n",
+                usingFallbackServer ? "FALLBACK" : "PRIMARY",
+                ntpSynced ? "YES" : "NO",
+                otaInitialized ? "READY" : "OFF");
+  Serial.printf("HTTP Stats:     last_code=%d | failures=%lu | consec_fail=%lu | last_hb_ok=%s\n",
+                (int)lastHttpCode,
+                (unsigned long)httpFailureCount,
+                (unsigned long)consecutiveHttpFailures,
+                lastSuccessfulHeartbeatMs > 0 ? (String(lastHbAgeMs / 1000UL) + "s ago").c_str() : "never");
+  Serial.println("-----------------------------------------");
+}
+
 void processSerialCommand(String cmd) {
   cmd.trim();
   if (cmd.length() == 0) return;
@@ -3411,7 +3751,9 @@ void processSerialCommand(String cmd) {
   lower.toLowerCase();
 
   if (lower == "help" || lower == "?") {
-    Serial.println("EduStride Motorized Tray v3.2 Smart CLI (115200 baud):");
+    Serial.println("EduStride Motorized Tray v3.2 & Connectivity CLI (115200 baud):");
+    Serial.println("  net status | wifi status     -> Show Wi-Fi, HTTP, NTP, heap & reset diagnostics");
+    Serial.println("  wifi reconnect               -> Force non-blocking Wi-Fi STA reconnect");
     Serial.println("  servo status                 -> Show mode, state, position, learned times & switches");
     Serial.println("  servo open                   -> Extend tray (non-blocking soft-start)");
     Serial.println("  servo close                  -> Retract tray (non-blocking soft-start)");
@@ -3425,7 +3767,17 @@ void processSerialCommand(String cmd) {
     return;
   }
 
-  if (lower == "servo status") {
+  if (lower == "net status" || lower == "wifi status") {
+    printNetworkStatusToSerial();
+  } else if (lower == "wifi reconnect") {
+    Serial.println("[WIFI] Manual reconnect requested via Serial CLI...");
+    wifiReconnectFailures = 0;
+    consecutiveHttpFailures = 0;
+    WiFi.disconnect(false, false);
+    WiFi.setSleep(false);
+    WiFi.setTxPower(WIFI_POWER_17dBm);
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  } else if (lower == "servo status") {
     printServoStatusToSerial();
   } else if (lower == "servo resetlearn") {
     clearLearnedTrayTimes("Serial CLI");
@@ -3512,6 +3864,7 @@ void initOtaIfReady() {
 
   ArduinoOTA.setHostname(OTA_HOSTNAME);
   ArduinoOTA.setPort(OTA_PORT);
+  ArduinoOTA.setTimeout(5000); // Avoid mid-upload WinError 10054 drops from the 1000ms Core 3.3.12 default
   ArduinoOTA.setPassword(otaPass.c_str());
 
   ArduinoOTA.onStart([]() {
@@ -3519,12 +3872,19 @@ void initOtaIfReady() {
     otaLastPct = -1;
     servoEmergencyStop();
     buzzerOff();
-    // Strictly wait for Core 0 network tasks to release netMutex before touching SPI flash
+    // Wait for any in-flight LittleFS offline queue write (protected by stateMutex) to finish before flash erase/reboot
+    if (stateMutex && xSemaphoreTake(stateMutex, pdMS_TO_TICKS(1500)) == pdTRUE) {
+      xSemaphoreGive(stateMutex);
+    }
+    // Strictly wait for heartbeatTask to release netMutex before touching SPI flash
+    // (keep under espota.exe's 10s sock.accept() timeout)
     if (netMutex) {
-      if (xSemaphoreTake(netMutex, pdMS_TO_TICKS(10000)) == pdTRUE) {
+      if (xSemaphoreTake(netMutex, pdMS_TO_TICKS(4500)) == pdTRUE) {
         sharedSecureClient.stop();
         tlsConfigured = false;
+        lastSecureActivityMs = 0;
         sharedPlainClient.stop();
+        lastPlainActivityMs = 0;
         xSemaphoreGive(netMutex);
       } else {
         Serial.println("[OTA] ABORT: Core 0 network busy; refusing unsafe flash write!");
@@ -3566,15 +3926,27 @@ void onWifiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
   switch (event) {
     case ARDUINO_EVENT_WIFI_STA_GOT_IP:
       lastWifiDisconnectReason = 0;
+      wifiDisconnectedSinceMs = 0;
+      wifiGotIpCount++;
+      wifiApplyTuningPending = true;
       wifiResetNeeded = true;
       ntpRequestPending = true; // Handled synchronously under netMutex (never call configTime here!)
-      Serial.printf("[WIFI] Got IP: %s (RSSI %d dBm)\n", WiFi.localIP().toString().c_str(), WiFi.RSSI());
+      Serial.printf("[WIFI] Got IP: %s (RSSI %d dBm, ch=%ld, count=%lu)\n",
+                    WiFi.localIP().toString().c_str(), WiFi.RSSI(),
+                    (long)WiFi.channel(), (unsigned long)wifiGotIpCount);
       break;
     case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
       lastWifiDisconnectReason = info.wifi_sta_disconnected.reason;
+      wifiDisconnectCount++;
+      if (wifiDisconnectedSinceMs == 0) {
+        wifiDisconnectedSinceMs = millis();
+      }
       cachedWifiBars = 0;
       wifiResetNeeded = true;
-      Serial.printf("[WIFI] Disconnected (reason=%d)\n", lastWifiDisconnectReason);
+      Serial.printf("[WIFI] Disconnected (reason=%u %s, count=%lu)\n",
+                    (unsigned)lastWifiDisconnectReason,
+                    wifiDisconnectReasonToString(lastWifiDisconnectReason),
+                    (unsigned long)wifiDisconnectCount);
       break;
     default:
       break;
@@ -3596,10 +3968,12 @@ void ensureWifiConnected(bool isBoot = false) {
   // During normal loop(), NEVER block Core 1 or beep — keep offline scanning 100% responsive!
   if (!isBoot) {
     wifiReconnectFailures++;
-    if (wifiReconnectFailures >= 3) {
+    if (wifiReconnectFailures >= 2) {
       wifiReconnectFailures = 0;
       Serial.println("[WIFI] Reconnect stalled — performing full non-blocking WiFi.begin() reset...");
       WiFi.disconnect(false, false);
+      WiFi.setSleep(false);
+      WiFi.setTxPower(WIFI_POWER_17dBm);
       WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
     } else {
       Serial.println("[WIFI] Offline — issuing non-blocking WiFi.reconnect()...");
@@ -3614,12 +3988,15 @@ void ensureWifiConnected(bool isBoot = false) {
   // Clean ESP32 Core 3.x STA startup (prevents NVS flash wear, stale auth state & TX brownout spikes)
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false); // Disable modem sleep (WIFI_PS_NONE) to avoid router BEACON_TIMEOUT drops
   WiFi.setAutoReconnect(true);
   WiFi.setHostname(OTA_HOSTNAME);
   WiFi.disconnect(false, false);
   delay(120);
   WiFi.setTxPower(WIFI_POWER_17dBm); // Prevents AMS1117 3.3V brownout spikes during RF association
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  WiFi.setSleep(false);
+  WiFi.setTxPower(WIFI_POWER_17dBm);
 
   const unsigned long timeoutMs = 20000UL;
   unsigned long start = millis();
@@ -3660,7 +4037,7 @@ void ensureWifiConnected(bool isBoot = false) {
       delay(250);
     }
 
-    showOledStatus("WI-FI CONNECTED", "IP: " + WiFi.localIP().toString(), "OTA Ready (.local)", ntpSynced ? "Clock & TLS Ready" : "Syncing EduStride...");
+    showOledStatus("WI-FI CONNECTED", "IP: " + WiFi.localIP().toString(), "RSSI: " + String(WiFi.RSSI()) + " dBm", ntpSynced ? "Clock & TLS Ready" : "Syncing EduStride...");
     delay(500);
   } else {
     String errHint = "Check 2.4GHz SSID";
@@ -3697,12 +4074,13 @@ void enterDeviceStandbyNow() {
     display.display();
     display.ssd1306_command(SSD1306_DISPLAYOFF);
   }
-  WiFi.setSleep(true);
-  Serial.println("[POWER] Entered STANDBY (OLED OFF, tray closed, scanner disabled, low-power Wi-Fi).");
+  WiFi.setSleep(false); // Wall-powered: keep WIFI_PS_NONE in standby to prevent router BEACON_TIMEOUT drops
+  Serial.println("[POWER] Entered STANDBY (OLED OFF, tray closed, scanner disabled, Wi-Fi awake).");
 }
 
 void wakeDeviceFromStandby() {
   standbyWaitingRetract = false;
+  standbyPinchAlerted = false;
   deviceInStandby = false;
   // Stop any in-progress retract BEFORE blocking boot animation so servo never spins unchecked!
   if (isTrayMoving() && trayState != TRAY_ST_EXTENDING) {
@@ -3730,7 +4108,10 @@ void wakeDeviceFromStandby() {
 void setup() {
   Serial.begin(115200);
   delay(200);
+  bootResetReason = esp_reset_reason();
   Serial.printf("\n=== EduStride Gate Scanner %s ===\n", FIRMWARE_VERSION);
+  Serial.printf("[BOOT] Reset reason: %s (%d) | Free heap: %u bytes\n",
+                resetReasonToString(bootResetReason), (int)bootResetReason, ESP.getFreeHeap());
 
   // Persist monotonic boot counter in NVS so scan_id NEVER collides across power cycles
   {
@@ -3758,7 +4139,7 @@ void setup() {
   if (oledReady) {
     display.ssd1306_command(SSD1306_SETCONTRAST);
     display.ssd1306_command(0x55);
-    showOledStatus("EDUSTRIDE GATE", "FW " + String(FIRMWARE_VERSION), "Init R307S Sensor...", "");
+    showOledStatus("EDUSTRIDE GATE", "FW " + String(FIRMWARE_VERSION), "Reset: " + String(resetReasonToString(bootResetReason)), "Init R307S Sensor...");
   } else {
     Serial.println("[OLED] SSD1306 not detected on I2C — continuing headless.");
   }
@@ -3791,15 +4172,13 @@ void setup() {
   ensureWifiConnected(true);
   // Re-seed bootNonce now that Wi-Fi RF hardware RNG entropy is active
   bootNonce ^= esp_random();
-  pollServerStatus();
-  applyIncomingTrayConfigIfNeeded();
   prevSensingObserved = sensingEnabled;
   if (!firstHeartbeatSynced) {
     Serial.println("[SERVO] Waiting for first server heartbeat before moving tray.");
   }
 
-  // 16 KB stack on Core 0 matches Core 1 (SET_LOOP_TASK_STACK_SIZE) for safe mbedTLS Root CA verification
-  xTaskCreatePinnedToCore(heartbeatTask, "HeartbeatTask", 16384, nullptr, 1, nullptr, 0);
+  // Run heartbeatTask on Core 1 (16 KB stack) so TLS handshakes & HTTP loops NEVER starve Core 0 IDLE0/Wi-Fi/lwIP (fixes TASK_WDT!)
+  xTaskCreatePinnedToCore(heartbeatTask, "HeartbeatTask", 16384, nullptr, 1, nullptr, 1);
 
   nextBlinkMs = millis() + 2000;
   nextBehaviorMs = millis() + 3000;
@@ -3811,6 +4190,12 @@ void setup() {
 
 void loop() {
   if (WiFi.status() == WL_CONNECTED) {
+    if (wifiApplyTuningPending) {
+      wifiApplyTuningPending = false;
+      WiFi.setSleep(false);
+      WiFi.setTxPower(WIFI_POWER_17dBm);
+      wifiReconnectFailures = 0;
+    }
     initOtaIfReady();
     if (otaInitialized) ArduinoOTA.handle();
   }
@@ -3823,12 +4208,29 @@ void loop() {
 
   unsigned long now = millis();
 
-  if (WiFi.status() != WL_CONNECTED && now - lastWifiCheckMs >= 30000UL) {
-    lastWifiCheckMs = now;
-    ensureWifiConnected(false);
+  if (WiFi.status() == WL_CONNECTED) {
+    if (wifiZombieResetNeeded && !wifiBusy && (lastZombieWifiResetMs == 0 || (unsigned long)(now - lastZombieWifiResetMs) >= 60000UL)) {
+      wifiZombieResetNeeded = false;
+      lastZombieWifiResetMs = now;
+      consecutiveHttpFailures = 0;
+      Serial.println("[WIFI] Zombie link detected (6+ consecutive HTTP failures while STA connected) — cycling Wi-Fi...");
+      WiFi.disconnect(false, false);
+      WiFi.setSleep(false);
+      WiFi.setTxPower(WIFI_POWER_17dBm);
+      WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    }
+  } else {
+    if (wifiDisconnectedSinceMs == 0) {
+      wifiDisconnectedSinceMs = now;
+    }
+    if ((unsigned long)(now - wifiDisconnectedSinceMs) >= 5000UL &&
+        (unsigned long)(now - lastWifiCheckMs) >= 8000UL) {
+      lastWifiCheckMs = now;
+      ensureWifiConnected(false);
+    }
   }
 
-  if (!sensorReady && now - lastSensorRetryMs >= 5000UL) {
+  if (!sensorReady && !deviceInStandby && !isTrayMoving() && !otaInProgress && now - lastSensorRetryMs >= 15000UL) {
     lastSensorRetryMs = now;
     if (initR307Sensor() && !isTrayMoving()) {
       sensorHealthMisses = 0;
@@ -3915,13 +4317,18 @@ void loop() {
     } else if (!trayPendingRetractAfterLift) {
 #if FP_USE_TOUCH_PIN
       if (touchPinTriggered()) {
-        // Keep waiting safely for hand to clear before retrying retract
-        trayPendingRetractAfterLift = true;
-        trayFingerWaitStartMs = millis();
+        // After first anti-pinch alert in Standby, wait silently until finger clears
+        if (!standbyPinchAlerted) {
+          trayPendingRetractAfterLift = true;
+          trayFingerWaitStartMs = millis();
+        }
       } else
 #endif
-      if (!startTrayRetract("Standby Retry", false, false, false)) {
-        enterDeviceStandbyNow();
+      {
+        standbyPinchAlerted = false;
+        if (!startTrayRetract("Standby Retry", false, false, false)) {
+          enterDeviceStandbyNow();
+        }
       }
     }
   } else if (!deviceInStandby && !standbyWaitingRetract && !isTrayMoving() && prevSensingObserved != sensingEnabled) {
@@ -3954,8 +4361,8 @@ void loop() {
   }
 
   if (runAction != "NONE") {
+    commandInProgress = true;
     if (runAction == "REBOOT") {
-      commandInProgress = true;
       servoEmergencyStop("Remote Reboot");
       if (oledReady) display.ssd1306_command(SSD1306_DISPLAYON);
       showOledStatus("REBOOTING...", "Remote restart", "Back online in", "~15 seconds");
@@ -3965,14 +4372,42 @@ void loop() {
       ESP.restart();
     } else if (runAction == "TRAY_STOP") {
       servoEmergencyStop("Remote App STOP");
+      commandInProgress = true;
       sendCommandAck("TRAY_STOP", "COMPLETED", 0, "Emergency STOP executed on ESP32.", runCmdId, "DONE", 100);
       if (!deviceInStandby) {
         showOledStatus("TRAY STOPPED", "Emergency Halt", "Motor idle", "");
         beepNotice();
         setMessageHold(1800);
       }
+      commandInProgress = false;
+    } else if ((deviceInStandby || !devicePowerOn) && runAction == "DELETE" && runSlot >= 1 && runSlot <= 999 && sensorReady) {
+      // Execute flash-maintenance DELETE silently during Standby so DB & R307S never diverge
+      sendCommandAck("DELETE", "IN_PROGRESS", runSlot, "Erasing Slot #" + String(runSlot) + " silently in Standby...", runCmdId, "DELETING", 40);
+      uint8_t delErr = finger.deleteModel(runSlot);
+      if (finger.getTemplateCount() == FINGERPRINT_OK) {
+        cachedTemplateCount = finger.templateCount;
+      }
+      if (delErr == FINGERPRINT_OK || delErr == FINGERPRINT_BADLOCATION) {
+        sendCommandAck("DELETE", "COMPLETED", runSlot, "Slot #" + String(runSlot) + " erased silently during Standby.", runCmdId, "DONE", 100);
+      } else {
+        sendCommandAck("DELETE", "FAILED", runSlot, "Standby delete failed (code 0x" + String(delErr, HEX) + ").", runCmdId, "FAILED", 0);
+      }
+      commandInProgress = false;
+    } else if ((deviceInStandby || !devicePowerOn) && runAction == "CLEAR_ALL" && sensorReady) {
+      sendCommandAck("CLEAR_ALL", "IN_PROGRESS", 0, "Clearing all stored templates silently in Standby...", runCmdId, "CLEARING", 40);
+      uint8_t clrErr = finger.emptyDatabase();
+      if (finger.getTemplateCount() == FINGERPRINT_OK) {
+        cachedTemplateCount = finger.templateCount;
+      }
+      if (clrErr == FINGERPRINT_OK) {
+        sendCommandAck("CLEAR_ALL", "COMPLETED", 0, "Sensor memory cleared silently during Standby.", runCmdId, "DONE", 100);
+      } else {
+        sendCommandAck("CLEAR_ALL", "FAILED", 0, "Standby clear failed (code 0x" + String(clrErr, HEX) + ").", runCmdId, "FAILED", 0);
+      }
+      commandInProgress = false;
     } else if (deviceInStandby || !devicePowerOn) {
       sendCommandAck(runAction, "FAILED", runSlot, "Device is Powered OFF (Standby). Wake device in app first.", runCmdId, "STANDBY", 0);
+      commandInProgress = false;
     } else if (runAction == "TRAY_OPEN") {
       commandInProgress = true;
       trayActiveCmdId = runCmdId;
@@ -4030,20 +4465,32 @@ void loop() {
       // Never silently drop a fingerprint command when R307S is disconnected — report FAILED immediately!
       sendCommandAck(runAction, "FAILED", runSlot, "R307S fingerprint sensor not detected on ESP32! Check 5V/GND/TXD/RXD wiring.", runCmdId, "FAILED", 0);
       beepError();
-    } else if (runAction == "ENROLL" && runSlot >= 1 && runSlot <= 1000) {
+      commandInProgress = false;
+    } else if (runAction == "ENROLL" && runSlot >= 1 && runSlot <= 999) {
       bool autoRetractAfterEnroll = (trayState != TRAY_ST_OPEN) && !sensingEnabled;
       if (trayState != TRAY_ST_OPEN && trayCfg.enabled) {
+        unsigned long waitMs = max((unsigned long)trayCfg.maxRunMs, (unsigned long)trayCfg.openMs) + 2000UL;
+        if (trayCfg.mode == TRAY_MODE_ANGLE_180) {
+          float span = fabsf((float)(trayCfg.openAngle - trayCfg.closedAngle));
+          float dps = (float)max(20, (int)trayCfg.sweepSpeedDps);
+          unsigned long sweepMs = (unsigned long)(span * 1000.0f / dps) + 2500UL;
+          waitMs = max(waitMs, sweepMs);
+        }
         startTrayExtend("Remote Enrollment", false, false);
-        waitTrayMotionComplete(max((unsigned long)trayCfg.maxRunMs, (unsigned long)trayCfg.openMs) + 2000UL);
-        if (trayState == TRAY_ST_FAULT) {
+        waitTrayMotionComplete(waitMs);
+        if (trayState != TRAY_ST_OPEN) {
           char faultSnapshot[64] = "";
           if (stateMutex && xSemaphoreTake(stateMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
             strncpy(faultSnapshot, trayFaultMsg, sizeof(faultSnapshot) - 1);
             faultSnapshot[sizeof(faultSnapshot) - 1] = '\0';
             xSemaphoreGive(stateMutex);
           }
-          sendCommandAck("ENROLL", "FAILED", runSlot, String("Cannot enroll: tray fault (") + faultSnapshot + ")", runCmdId, "FAILED", 0);
+          String reason = (trayState == TRAY_ST_FAULT && faultSnapshot[0] != '\0')
+            ? String("tray fault (") + faultSnapshot + ")"
+            : String("tray did not reach OPEN (state=") + trayStateToApiString(trayState) + ")";
+          sendCommandAck("ENROLL", "FAILED", runSlot, "Cannot enroll: " + reason, runCmdId, "FAILED", 0);
           beepError();
+          commandInProgress = false;
           return;
         }
       }
@@ -4052,7 +4499,7 @@ void loop() {
         waitForFingerLiftAfterScan(2500);
         startTrayRetract("Enroll Complete", false, false, false);
       }
-    } else if (runAction == "DELETE" && runSlot >= 1 && runSlot <= 1000) {
+    } else if (runAction == "DELETE" && runSlot >= 1 && runSlot <= 999) {
       executeRemoteDelete(runSlot, runStudent, runCmdId);
     } else if (runAction == "SYNC_SLOTS") {
       executeRemoteSyncSlots(runCmdId);
@@ -4077,8 +4524,9 @@ void loop() {
       commandInProgress = false;
     } else {
       Serial.printf("[CMD] Rejected invalid command action=%s slot=%d\n", runAction.c_str(), runSlot);
-      sendCommandAck(runAction, "FAILED", runSlot, "Unsupported command or out-of-range slot #" + String(runSlot) + " (valid: 1..1000).", runCmdId, "FAILED", 0);
+      sendCommandAck(runAction, "FAILED", runSlot, "Unsupported command or out-of-range slot #" + String(runSlot) + " (valid: 1..999).", runCmdId, "FAILED", 0);
       beepError();
+      commandInProgress = false;
     }
   }
 

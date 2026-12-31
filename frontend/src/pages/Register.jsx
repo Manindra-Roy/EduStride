@@ -144,7 +144,9 @@ const Register = () => {
       const res = await axios.delete(`/api/classes/${encodeURIComponent(className)}`);
       if (res.data.success) {
         setSuccess(`Class ${className} deleted successfully!`);
+        setSelectedClassFilter(prev => (prev === className ? 'All' : prev));
         fetchClasses();
+        fetchStudents();
         window.dispatchEvent(new Event('classesUpdated'));
       }
     } catch (err) {
@@ -163,10 +165,13 @@ const Register = () => {
     try {
       const res = await axios.put(`/api/classes/${encodeURIComponent(editingClassName)}`, { newName: editNewName.trim() });
       if (res.data.success) {
-        setSuccess(`Successfully renamed Class ${editingClassName} to ${editNewName.trim().toUpperCase()}`);
+        const renamedTo = editNewName.trim().toUpperCase();
+        setSuccess(`Successfully renamed Class ${editingClassName} to ${renamedTo}`);
+        setSelectedClassFilter(prev => (prev === editingClassName ? renamedTo : prev));
         setEditingClassName(null);
         setEditNewName('');
         fetchClasses();
+        fetchStudents();
         window.dispatchEvent(new Event('classesUpdated'));
       }
     } catch (err) {

@@ -397,18 +397,43 @@ const LmsDownload = () => {
                   </div>
 
                   <div className="flex gap-2">
-                    {/* Download Action */}
+                    {/* Download Action (uses authenticated blob fetch for local draft handouts) */}
                     {resolveAssetUrl(material.file_url) && (
-                      <a
-                        href={resolveAssetUrl(material.file_url)}
-                        download={material.file_name}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="p-2 rounded-lg bg-dark-900 border border-dark-850 text-primary-400 hover:text-primary-300 hover:bg-dark-800 transition"
-                        title="Download document"
-                      >
-                        <FileDown size={14} />
-                      </a>
+                      material.status === 'Drafting' && String(material.file_url || '').startsWith('/uploads/') ? (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              const blobRes = await axios.get(resolveAssetUrl(material.file_url), { responseType: 'blob' });
+                              const blobUrl = URL.createObjectURL(blobRes.data);
+                              const link = document.createElement('a');
+                              link.href = blobUrl;
+                              link.download = material.file_name || 'handout';
+                              document.body.appendChild(link);
+                              link.click();
+                              link.remove();
+                              setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
+                            } catch (err) {
+                              setError(err.response?.data?.message || 'Failed to download draft handout');
+                            }
+                          }}
+                          className="p-2 rounded-lg bg-dark-900 border border-dark-850 text-primary-400 hover:text-primary-300 hover:bg-dark-800 transition cursor-pointer"
+                          title="Download draft document"
+                        >
+                          <FileDown size={14} />
+                        </button>
+                      ) : (
+                        <a
+                          href={resolveAssetUrl(material.file_url)}
+                          download={material.file_name}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="p-2 rounded-lg bg-dark-900 border border-dark-850 text-primary-400 hover:text-primary-300 hover:bg-dark-800 transition"
+                          title="Download document"
+                        >
+                          <FileDown size={14} />
+                        </a>
+                      )
                     )}
 
                     {/* Delete Action (Admin/Teacher only) */}

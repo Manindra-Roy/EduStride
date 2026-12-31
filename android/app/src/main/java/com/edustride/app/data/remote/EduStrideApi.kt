@@ -1,6 +1,7 @@
 package com.edustride.app.data.remote
 
 import com.edustride.app.data.model.*
+import com.google.gson.JsonObject
 import okhttp3.MultipartBody
 import okhttp3.RequestBody
 import retrofit2.http.*
@@ -30,7 +31,7 @@ interface EduStrideApi {
     suspend fun uploadProfilePic(@Part avatar: MultipartBody.Part): ProfilePicResponse
 
     @PUT("api/auth/theme")
-    suspend fun updateUserTheme(@Body body: Map<String, @JvmSuppressWildcards Any?>): ThemeResponse
+    suspend fun updateUserTheme(@Body body: JsonObject): ThemeResponse
 
     @PUT("api/auth/change-password")
     suspend fun changePassword(@Body body: Map<String, @JvmSuppressWildcards Any?>): ChangePasswordResponse

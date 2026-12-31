@@ -148,14 +148,14 @@ class MainActivity : ComponentActivity() {
         appViewModel.consumeDeepLink(mapped)
     }
 
-    override fun onResume() {
-        super.onResume()
+    override fun onStart() {
+        super.onStart()
         isAppInForeground = true
         BackgroundSocketService.onAppForegroundChanged(true)
     }
 
-    override fun onPause() {
-        super.onPause()
+    override fun onStop() {
+        super.onStop()
         isAppInForeground = false
         appViewModel.ensureBackgroundServiceIfLoggedIn()
         BackgroundSocketService.onAppForegroundChanged(false)

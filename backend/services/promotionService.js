@@ -2,7 +2,8 @@ import { getISTParts } from './attendanceSync.js';
 import {
   MONTH_NAMES,
   hasStudentCompletedMonth,
-  resolveLedgerMonthYear
+  resolveLedgerMonthYear,
+  resolveEffectiveBillingMode
 } from './billingService.js';
 
 const ROMAN_ORDER = {
@@ -40,11 +41,17 @@ export const computeOutgoingFeeArrears = (student, ledger, istParts = getISTPart
       if (!m || m.status === 'Paid') continue;
       const paid = Number(m.amount_paid) || 0;
 
-      if (hasEnrollmentDate && hasLedgerYear && paid === 0) {
+      if (hasLedgerYear && paid === 0) {
         const mIdx = MONTH_NAMES.indexOf(m.month_name);
         if (mIdx >= 0) {
           const mYear = resolveLedgerMonthYear(mIdx, ledger.year, currentYear, currentMonthIdx);
-          if (!hasStudentCompletedMonth(student, mYear, mIdx)) {
+          const isFuture = mYear > currentYear || (mYear === currentYear && mIdx > currentMonthIdx);
+          const isCurrent = mYear === currentYear && mIdx === currentMonthIdx;
+          const isPostpaidStudent = resolveEffectiveBillingMode(student, 'prepaid') === 'postpaid';
+          if (isFuture || (isPostpaidStudent && isCurrent)) {
+            continue;
+          }
+          if (hasEnrollmentDate && !hasStudentCompletedMonth(student, mYear, mIdx)) {
             continue;
           }
         }

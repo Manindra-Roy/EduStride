@@ -73,7 +73,7 @@ export const uploadToCloud = async (localFilePath, folderName = 'general') => {
  * Deletes a file from Cloudinary (or local filesystem if fallback).
  * @param {string} fileUrl - The URL of the file to delete
  */
-export const deleteFromCloud = async (fileUrl) => {
+export const deleteFromCloud = async (fileUrl, { allowedLocalSubdir = '' } = {}) => {
   if (!fileUrl || typeof fileUrl !== 'string') return;
 
   let parsedUrl = null;
@@ -118,12 +118,15 @@ export const deleteFromCloud = async (fileUrl) => {
       cloudLog.error('Failed to delete cloud asset', { err: error });
     }
   } else if (!parsedUrl) {
-    // Local delete — restrict strictly inside backend/uploads
-    const uploadsDir = path.resolve(__dirname, '..', 'uploads');
+    // Local delete — restrict strictly inside backend/uploads (or specific subdir if provided)
+    const uploadsBase = path.resolve(__dirname, '..', 'uploads');
+    const uploadsDir = allowedLocalSubdir
+      ? path.resolve(uploadsBase, allowedLocalSubdir)
+      : uploadsBase;
     const relativePath = fileUrl.replace(/^[/\\]+/, '');
     const filePath = path.resolve(__dirname, '..', relativePath);
     if (!filePath.startsWith(uploadsDir + path.sep)) {
-      cloudLog.warn('Blocked local file deletion outside uploads directory', { fileUrl });
+      cloudLog.warn('Blocked local file deletion outside allowed uploads directory', { fileUrl, allowedLocalSubdir });
       return;
     }
     if (fs.existsSync(filePath)) {

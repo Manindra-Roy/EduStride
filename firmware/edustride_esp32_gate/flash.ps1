@@ -64,12 +64,16 @@ function Run-Setup($cli) {
     & $cli config init 2>$null | Out-Null
   }
   & $cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+  if ($LASTEXITCODE -ne 0) { throw "Failed to add ESP32 board manager URL." }
   & $cli core update-index
+  if ($LASTEXITCODE -ne 0) { throw "Failed to update arduino-cli core index." }
 
   $coreList = & $cli core list | Out-String
+  if ($LASTEXITCODE -ne 0) { throw "Failed to list installed arduino-cli cores." }
   if ($coreList -notmatch "esp32:esp32") {
     Write-Host "Installing esp32:esp32 board core (this takes ~1-3 minutes on first run)..." -ForegroundColor Yellow
     & $cli core install esp32:esp32
+    if ($LASTEXITCODE -ne 0) { throw "Failed to install esp32:esp32 board core." }
   } else {
     Write-Host "esp32:esp32 core already installed." -ForegroundColor Green
   }
@@ -83,6 +87,7 @@ function Run-Setup($cli) {
   foreach ($lib in $libs) {
     Write-Host "Ensuring library: $lib" -ForegroundColor Yellow
     & $cli lib install $lib
+    if ($LASTEXITCODE -ne 0) { throw "Failed to install library: $lib" }
   }
   Write-Host "=== Toolchain Setup Complete! ===" -ForegroundColor Green
 }
@@ -154,12 +159,6 @@ if ($Setup) {
   Run-Setup $cli
 }
 
-if ($Monitor) {
-  Write-Host "=== Opening Serial Monitor on $Monitor (115200 baud, Ctrl+C to exit) ===" -ForegroundColor Cyan
-  & $cli monitor -p $Monitor -c baudrate=115200
-  exit $LASTEXITCODE
-}
-
 if ($Build -or $UsbPort -or $OtaIp) {
   # Auto-install core/libs if esp32 core not present yet
   $installed = & $cli core list 2>$null | Out-String
@@ -181,7 +180,11 @@ if ($OtaIp) {
   $binPath = Join-Path $BuildDir "edustride_esp32_gate.ino.bin"
   if (-not (Test-Path $binPath)) { throw "Compiled binary not found at $binPath" }
 
-  $pass = if ($OtaPassword) { $OtaPassword } else { Read-ConfigDefine "OTA_PASSWORD" }
+  $rawPass = if ($OtaPassword) { $OtaPassword } else { Read-ConfigDefine "OTA_PASSWORD" }
+  $pass = "$rawPass".Trim()
+  if (-not $pass -or $pass.Length -lt 12 -or $pass -match "^CHANGE_ME" -or $pass -eq "edustride-ota-2026") {
+    throw "Refusing Wi-Fi OTA upload: OTA_PASSWORD must be at least 12 characters and must not be a placeholder or the legacy default."
+  }
   $otaPort = Read-ConfigDefine "OTA_PORT"
   if (-not $otaPort) { $otaPort = "3232" }
 
@@ -195,19 +198,23 @@ if ($OtaIp) {
     Select-Object -First 1 -ExpandProperty FullName
 
   if ($espotaExe) {
-    $otaArgs = @("-i", $OtaIp, "-p", $otaPort, "-f", $binPath, "-r")
-    if ($pass) { $otaArgs += @("--auth=$pass") }
+    $otaArgs = @("-i", $OtaIp, "-p", $otaPort, "-f", $binPath, "-r", "--auth=$pass")
     & $espotaExe @otaArgs
     if ($LASTEXITCODE -ne 0) { throw "Wi-Fi OTA upload failed! Verify ESP32 is powered on, on the same Wi-Fi, and OTA_PASSWORD matches." }
   } else {
     # Fallback to arduino-cli network upload
-    $uploadArgs = @("upload", "--fqbn", $Fqbn, "--protocol", "network", "-p", $OtaIp, "--input-dir", $BuildDir, $SketchDir)
-    if ($pass) { $uploadArgs += @("--upload-field", "password=$pass") }
+    $uploadArgs = @("upload", "--fqbn", $Fqbn, "--protocol", "network", "-p", $OtaIp, "--upload-field", "port=$otaPort", "--upload-field", "password=$pass", "--input-dir", $BuildDir, $SketchDir)
     & $cli @uploadArgs
     if ($LASTEXITCODE -ne 0) { throw "Wi-Fi OTA upload failed!" }
   }
 
   Write-Host "Wireless Wi-Fi OTA Flash Complete! ESP32 is rebooting with new firmware." -ForegroundColor Green
+}
+
+if ($Monitor) {
+  Write-Host "=== Opening Serial Monitor on $Monitor (115200 baud, Ctrl+C to exit) ===" -ForegroundColor Cyan
+  & $cli monitor -p $Monitor -c baudrate=115200
+  exit $LASTEXITCODE
 }
 
 if (-not $Setup -and -not $Build -and -not $UsbPort -and -not $OtaIp -and -not $Monitor) {

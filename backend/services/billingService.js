@@ -185,5 +185,6 @@ export const classifyLedgerMonthBillingState = (
   }
 
   if (isFuture) return 'Upcoming';
+  if (!hasStudentCompletedMonth(student, mYear, mIdx)) return 'Not Applicable';
   return 'Due';
 };

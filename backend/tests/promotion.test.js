@@ -79,6 +79,37 @@ test('computeOutgoingFeeArrears sums unpaid/partial months plus pending prior ar
     ]
   };
   assert.equal(computeOutgoingFeeArrears(augustJoiner, midYearLedger, { dateStr: '2026-12-15' }), 1000);
+
+  // Feb joiner promoted on March 31 must NOT be billed for future Apr-Dec months
+  const febJoiner = {
+    is_free_tier: false,
+    monthly_fee: 1000,
+    fee_billing_mode: 'prepaid',
+    joining_date: new Date('2026-02-05T00:00:00.000Z')
+  };
+  const sameYearLedger = {
+    year: 2026,
+    months: [
+      { month_name: 'January', status: 'Unpaid', amount_paid: 0 },
+      { month_name: 'February', status: 'Paid', amount_paid: 1000 },
+      { month_name: 'March', status: 'Paid', amount_paid: 1000 },
+      { month_name: 'April', status: 'Unpaid', amount_paid: 0 },
+      { month_name: 'December', status: 'Unpaid', amount_paid: 0 }
+    ]
+  };
+  assert.equal(computeOutgoingFeeArrears(febJoiner, sameYearLedger, { dateStr: '2026-03-31' }), 0);
+
+  // Postpaid student promoted on March 31 skips running March as well as future months
+  const febPostpaid = { ...febJoiner, fee_billing_mode: 'postpaid' };
+  const postpaidLedger = {
+    year: 2026,
+    months: [
+      { month_name: 'February', status: 'Paid', amount_paid: 1000 },
+      { month_name: 'March', status: 'Unpaid', amount_paid: 0 },
+      { month_name: 'April', status: 'Unpaid', amount_paid: 0 }
+    ]
+  };
+  assert.equal(computeOutgoingFeeArrears(febPostpaid, postpaidLedger, { dateStr: '2026-03-31' }), 0);
 });
 
 test('isAlreadyPromotedForYear enforces exact promoted_to_year idempotency and legacy fallback', () => {

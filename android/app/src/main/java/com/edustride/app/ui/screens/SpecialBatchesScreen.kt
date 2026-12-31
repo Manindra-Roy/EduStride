@@ -513,7 +513,15 @@ fun SpecialBatchesScreen(
                 Button(onClick = {
                     scope.launch {
                         val existingSlots = selected.schedule.map {
-                            mapOf("day" to it.day, "period_name" to it.periodName, "subject" to it.subject, "start_time" to it.startTime, "end_time" to it.endTime, "room" to it.room)
+                            mapOf(
+                                "day" to it.day,
+                                "period_name" to it.periodName,
+                                "subject" to it.subject,
+                                "instructor_name" to it.instructorName,
+                                "start_time" to it.startTime,
+                                "end_time" to it.endTime,
+                                "room" to it.room
+                            )
                         }
                         val added = mapOf("day" to day, "period_name" to period, "subject" to subj, "start_time" to start, "end_time" to end, "room" to room)
                         safeApiCall("Failed") { api.updateSpecialBatch(selected.id, mapOf("schedule" to (existingSlots + added))) }
@@ -569,7 +577,16 @@ private fun BatchAttendanceRegisterCard(
 
     var date by remember { mutableStateOf(IstTime.todayIso()) }
     var session by remember { mutableStateOf("Session 1") }
-    var statusMap by remember(batch.id, enrolledIds) { mutableStateOf(enrolled.associate { it.id to "Present" }) }
+    var statusMap by remember(batch.id, enrolledIds, date, session) {
+        val existingRecord = batch.attendanceRecords.firstOrNull { rec ->
+            rec.date.take(10) == date.trim().take(10) &&
+                rec.sessionName.equals(session.trim(), ignoreCase = true)
+        }
+        val savedByStudent = existingRecord?.records
+            ?.associate { it.studentId() to it.status.ifBlank { "Present" } }
+            ?: emptyMap()
+        mutableStateOf(enrolled.associate { st -> st.id to (savedByStudent[st.id] ?: "Present") })
+    }
     var saving by remember { mutableStateOf(false) }
 
     EduCard {

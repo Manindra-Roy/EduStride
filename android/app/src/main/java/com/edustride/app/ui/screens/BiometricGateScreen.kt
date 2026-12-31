@@ -223,6 +223,11 @@ private fun StaffGateConsoleView(session: AppSessionState, user: UserDto) {
                     )
                     if (ev.action == "ENROLL") {
                         enrollWizardCmd = updatedCmd
+                    } else if (enrollWizardCmd != null &&
+                        ev.deviceId == selectedDeviceId &&
+                        (ev.action == "NONE" || ev.status == "FAILED" || ev.status == "IDLE")
+                    ) {
+                        enrollWizardCmd = updatedCmd
                     }
                     if (ev.status == "COMPLETED" || ev.status == "FAILED") {
                         loadAll()

@@ -133,10 +133,10 @@ const AutomationsPanel = () => {
 
   useEffect(() => {
     if (classes.length > 0) {
-      if (!emailClassLevel) setEmailClassLevel(classes[0]);
-      if (!reportClassLevel) setReportClassLevel(classes[0]);
-      if (!promoSourceClass) setPromoSourceClass(classes[0]);
-      if (!promoTargetClass) setPromoTargetClass(classes[1] || 'GRADUATED');
+      setEmailClassLevel(prev => (prev && classes.includes(prev) ? prev : classes[0]));
+      setReportClassLevel(prev => (prev && classes.includes(prev) ? prev : classes[0]));
+      setPromoSourceClass(prev => (prev && classes.includes(prev) ? prev : classes[0]));
+      setPromoTargetClass(prev => (prev && (prev === 'GRADUATED' || classes.includes(prev)) ? prev : (classes[1] || 'GRADUATED')));
 
       // Auto-build top-down campus mappings (highest class -> GRADUATED, each lower -> next higher)
       const topDown = [...classes].reverse().map((cls) => {
@@ -159,9 +159,9 @@ const AutomationsPanel = () => {
 
   useEffect(() => {
     if (studentsList.length > 0) {
-      if (!emailStudentId) setEmailStudentId(studentsList[0]._id);
-      if (!reportStudentId) setReportStudentId(studentsList[0]._id);
-      if (!promoStudentId) setPromoStudentId(studentsList[0]._id);
+      setEmailStudentId(prev => (prev && studentsList.some(s => s._id === prev) ? prev : studentsList[0]._id));
+      setReportStudentId(prev => (prev && studentsList.some(s => s._id === prev) ? prev : studentsList[0]._id));
+      setPromoStudentId(prev => (prev && studentsList.some(s => s._id === prev) ? prev : studentsList[0]._id));
     }
   }, [studentsList]);
 
@@ -527,6 +527,8 @@ const AutomationsPanel = () => {
 
   // Fetch study materials to calculate curriculum progress
   useEffect(() => {
+    const controller = new AbortController();
+    let cancelled = false;
     const calculateProgress = async () => {
       setLoading(true);
       try {
@@ -536,9 +538,10 @@ const AutomationsPanel = () => {
         }
         // Fetch subjects and study materials scoped to the selected class
         const [subjectsRes, res] = await Promise.all([
-          axios.get('/api/subjects', { params: { class_level: syllabusClass } }),
-          axios.get('/api/study-materials', { params: { class_level: syllabusClass } })
+          axios.get('/api/subjects', { params: { class_level: syllabusClass }, signal: controller.signal }),
+          axios.get('/api/study-materials', { params: { class_level: syllabusClass }, signal: controller.signal })
         ]);
+        if (cancelled) return;
         const subjectsData = subjectsRes.data.success && Array.isArray(subjectsRes.data.data)
           ? subjectsRes.data.data
           : [];
@@ -585,15 +588,21 @@ const AutomationsPanel = () => {
             });
           });
 
-          setProgressData(formatted);
+          if (!cancelled) setProgressData(formatted);
         }
       } catch (err) {
-        console.error('Failed to load syllabus analytics:', err);
+        if (err?.name !== 'CanceledError' && err?.code !== 'ERR_CANCELED') {
+          console.error('Failed to load syllabus analytics:', err);
+        }
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     };
     calculateProgress();
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
   }, [syllabusClass]);
 
   return (

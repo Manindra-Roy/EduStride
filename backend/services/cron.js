@@ -80,6 +80,11 @@ export const completeCronLease = async (jobName, windowKey, model = SystemSettin
   );
 };
 
+export const releaseCronLease = async (jobName, windowKey, model = SystemSetting) => {
+  const leaseKey = `cron_lease_${jobName}_${windowKey}`;
+  await model.deleteOne({ key: leaseKey });
+};
+
 export const shouldRunCatchUp = (ist = getISTParts()) => {
   const dayOfMonth = Number(String(ist?.dateStr || '').slice(8, 10)) || 0;
   const hours24 = Number(ist?.hours24) || 0;
@@ -111,6 +116,7 @@ export const runFeeNaggingJob = async (ist = getISTParts()) => {
     const ledgerByStudentId = new Map(ledgers.map(l => [String(l.student_id), l]));
 
     let sent = 0;
+    let failed = 0;
     for (const student of activeStudents) {
       const ledger = ledgerByStudentId.get(String(student._id)) || null;
       if (!ledger) continue;
@@ -150,12 +156,18 @@ export const runFeeNaggingJob = async (ist = getISTParts()) => {
         sent++;
         cronLog.debug('Fee nag sent', { student: student.name, to: parentEmail, month: billingMonthName });
       } catch (mailErr) {
+        failed++;
         cronLog.error('Fee nag send failed', { student: student.name, to: parentEmail, err: mailErr });
       }
     }
+    if (failed > 0 && sent === 0) {
+      await releaseCronLease('fee_nag', ist.monthStr).catch(() => {});
+      cronLog.warn('Fee nagging job had 100% send failures — lease released for retry', { month: ist.monthStr, failed });
+      return { skipped: false, sent, failed, retryable: true };
+    }
     await completeCronLease('fee_nag', ist.monthStr).catch(() => {});
-    cronLog.info('Fee nagging job completed', { month: ist.monthStr, sent });
-    return { skipped: false, sent };
+    cronLog.info('Fee nagging job completed', { month: ist.monthStr, sent, failed });
+    return { skipped: false, sent, failed };
   } catch (error) {
     cronLog.error('Fee nagging job failed', { err: error });
     return { skipped: false, sent: 0, error: error.message };
@@ -186,6 +198,7 @@ export const runLowAttendanceJob = async (ist = getISTParts()) => {
     const userEmails = await batchFetchUserEmails(lowAttendanceStudents.map(item => item.student._id));
 
     let sent = 0;
+    let failed = 0;
     for (const { student, rate } of lowAttendanceStudents) {
       const parentEmail = resolveRecipientEmail(student, userEmails);
       if (!parentEmail) {
@@ -205,12 +218,18 @@ export const runLowAttendanceJob = async (ist = getISTParts()) => {
         sent++;
         cronLog.debug('Attendance alert sent', { student: student.name, to: parentEmail, rate: `${rate.toFixed(1)}%` });
       } catch (mailErr) {
+        failed++;
         cronLog.error('Attendance alert send failed', { student: student.name, to: parentEmail, err: mailErr });
       }
     }
+    if (failed > 0 && sent === 0) {
+      await releaseCronLease('low_attendance', ist.dateStr).catch(() => {});
+      cronLog.warn('Low attendance scanner had 100% send failures — lease released for retry', { date: ist.dateStr, failed });
+      return { skipped: false, sent, failed, retryable: true };
+    }
     await completeCronLease('low_attendance', ist.dateStr).catch(() => {});
-    cronLog.info('Low attendance scanner completed', { date: ist.dateStr, sent });
-    return { skipped: false, sent };
+    cronLog.info('Low attendance scanner completed', { date: ist.dateStr, sent, failed });
+    return { skipped: false, sent, failed };
   } catch (error) {
     cronLog.error('Low attendance scanner failed', { err: error });
     return { skipped: false, sent: 0, error: error.message };

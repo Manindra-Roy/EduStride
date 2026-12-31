@@ -129,7 +129,11 @@ fun AutomationsScreen(
                     val origIdx = session.classes.indexOf(src)
                     val defaultTarget = session.classes.getOrNull(origIdx + 1) ?: "GRADUATED"
                     val target = customCampusTargets[src] ?: defaultTarget
-                    val status = if (target == "GRADUATED") "Graduated" else "Promoted"
+                    val status = when {
+                        target == "GRADUATED" -> "Graduated"
+                        target.equals(src, ignoreCase = true) -> "Retained"
+                        else -> "Promoted"
+                    }
                     val feeOverride = customCampusFees[src]?.trim()?.toDoubleOrNull() ?: sharedFee
                     buildMap<String, Any?> {
                         put("sourceClass", src)
@@ -399,7 +403,12 @@ fun AutomationsScreen(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text("Class $src → $currentTarget", style = MaterialTheme.typography.labelLarge, color = c.textPrimary)
-                                    StatusPill(if (currentTarget == "GRADUATED") "Graduated" else "Promoted", c.accent, c.accentSoft)
+                                    val chipStatus = when {
+                                        currentTarget == "GRADUATED" -> "Graduated"
+                                        currentTarget.equals(src, ignoreCase = true) -> "Retained"
+                                        else -> "Promoted"
+                                    }
+                                    StatusPill(chipStatus, c.accent, c.accentSoft)
                                 }
                                 FilterChipRow(
                                     items = targetOptions,

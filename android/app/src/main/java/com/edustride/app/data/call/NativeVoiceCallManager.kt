@@ -101,6 +101,7 @@ class NativeVoiceCallManager(
     private var activeRoom: String = ""
     private var isCallActiveInternal: Boolean = false
     private var isCallHostInternal: Boolean = false
+    private var optimisticallyCreatedRoom: String? = null
 
     // Audio focus / previous audio mode state
     private var previousAudioMode: Int = AudioManager.MODE_NORMAL
@@ -230,8 +231,10 @@ class NativeVoiceCallManager(
                 isCallActiveInternal = true
                 isCallHostInternal = shouldBeHost
 
-                if (shouldBeHost) {
+                val shouldCreateNewCall = existingRoomCall == null && shouldBeHost
+                if (shouldCreateNewCall) {
                     val callerName = currentUserName.ifBlank { "Teacher" }
+                    optimisticallyCreatedRoom = normalizedRoom
                     socketManager.emitStartCall(
                         room = normalizedRoom,
                         callerName = callerName,
@@ -250,6 +253,7 @@ class NativeVoiceCallManager(
                         )
                     }
                 } else {
+                    optimisticallyCreatedRoom = null
                     socketManager.emitJoinCall(normalizedRoom)
                     _state.update { it.copy(isConnecting = false) }
                 }
@@ -329,6 +333,16 @@ class NativeVoiceCallManager(
                     }
                     is RealtimeEvent.CallError -> {
                         webrtcExecutor.execute {
+                            val optRoom = optimisticallyCreatedRoom
+                            optimisticallyCreatedRoom = null
+                            if (!optRoom.isNullOrBlank()) {
+                                _state.update { st ->
+                                    st.copy(
+                                        activeRoomCalls = st.activeRoomCalls - optRoom,
+                                        incomingBanner = if (st.incomingBanner?.room == optRoom) null else st.incomingBanner
+                                    )
+                                }
+                            }
                             if (isCallActiveInternal) {
                                 teardownCallLocked(notifyServer = false, terminateForAll = false)
                             }

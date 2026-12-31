@@ -441,6 +441,8 @@ export const CallProvider = ({ children }) => {
 
     if (!userId) {
       handleEndCall(false);
+      activeCallsMapRef.current.clear();
+      roomLabelsRef.current.clear();
       setIncomingCall(null);
       setActiveRoomCall(null);
       setCurrentRoom('');
@@ -580,12 +582,15 @@ export const CallProvider = ({ children }) => {
       if (!activeCallRef.current || !data || !Array.isArray(data.peers)) return;
       const room = data.class_level || activeCallRoomRef.current || currentRoomRef.current;
       for (const peer of data.peers) {
+        if (!activeCallRef.current) break;
         const targetId = peer?.socketId;
         if (!targetId || targetId === socket.id) continue;
         try {
           const pc = createPeerConnection(targetId, peer, room);
           const offer = await pc.createOffer();
+          if (!activeCallRef.current || peerConnectionsRef.current.get(targetId) !== pc) continue;
           await pc.setLocalDescription(offer);
+          if (!activeCallRef.current || peerConnectionsRef.current.get(targetId) !== pc) continue;
           socket.emit('webrtc_offer', {
             class_level: room,
             targetSocketId: targetId,
@@ -615,15 +620,19 @@ export const CallProvider = ({ children }) => {
           room
         );
         await pc.setRemoteDescription(new RTCSessionDescription(data.offer));
+        if (!activeCallRef.current || peerConnectionsRef.current.get(data.fromSocketId) !== pc) return;
 
         const queued = pendingIceCandidatesRef.current.get(data.fromSocketId) || [];
         for (const cand of queued) {
           await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
         }
+        if (!activeCallRef.current || peerConnectionsRef.current.get(data.fromSocketId) !== pc) return;
         pendingIceCandidatesRef.current.delete(data.fromSocketId);
 
         const answer = await pc.createAnswer();
+        if (!activeCallRef.current || peerConnectionsRef.current.get(data.fromSocketId) !== pc) return;
         await pc.setLocalDescription(answer);
+        if (!activeCallRef.current || peerConnectionsRef.current.get(data.fromSocketId) !== pc) return;
         socket.emit('webrtc_answer', {
           class_level: room,
           targetSocketId: data.fromSocketId,
@@ -635,15 +644,17 @@ export const CallProvider = ({ children }) => {
     };
 
     const handleWebRtcAnswer = async (data) => {
-      if (!data?.fromSocketId || !data?.answer) return;
+      if (!activeCallRef.current || !data?.fromSocketId || !data?.answer) return;
       const pc = peerConnectionsRef.current.get(data.fromSocketId);
-      if (!pc) return;
+      if (!pc || pc.signalingState !== 'have-local-offer') return;
       try {
         await pc.setRemoteDescription(new RTCSessionDescription(data.answer));
+        if (!activeCallRef.current || peerConnectionsRef.current.get(data.fromSocketId) !== pc) return;
         const queued = pendingIceCandidatesRef.current.get(data.fromSocketId) || [];
         for (const cand of queued) {
           await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
         }
+        if (!activeCallRef.current || peerConnectionsRef.current.get(data.fromSocketId) !== pc) return;
         pendingIceCandidatesRef.current.delete(data.fromSocketId);
       } catch (err) {
         console.error('Failed to handle WebRTC answer:', err);
@@ -816,6 +827,9 @@ export const CallProvider = ({ children }) => {
 
     const handleDisconnect = (reason) => {
       console.warn('Global Socket disconnected:', reason);
+      activeCallsMapRef.current.clear();
+      setIncomingCall(null);
+      setActiveRoomCall(null);
       if (activeCallRef.current) {
         handleEndCall(false);
         addToast({

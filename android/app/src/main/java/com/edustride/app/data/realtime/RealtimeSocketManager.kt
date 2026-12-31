@@ -103,6 +103,12 @@ class RealtimeSocketManager(
         private const val TAG = "RealtimeSocket"
     }
 
+    private fun JSONObject.optCleanString(key: String, fallback: String = ""): String {
+        if (!has(key) || isNull(key)) return fallback
+        val v = optString(key, fallback)
+        return if (v == "null") fallback else v
+    }
+
     private val lock = Any()
     private var socket: Socket? = null
     private var currentToken: String = ""
@@ -509,11 +515,11 @@ class RealtimeSocketManager(
                     step = obj.optString("step"),
                     progress = obj.optInt("progress", 0),
                     message = obj.optString("message"),
-                    studentId = obj.optString("student_id").takeIf { it.isNotBlank() },
-                    studentName = obj.optString("student_name"),
+                    studentId = obj.optCleanString("student_id").takeIf { it.isNotBlank() },
+                    studentName = obj.optCleanString("student_name"),
                     fingerIndex = obj.optInt("finger_index", 1),
-                    fingerLabel = obj.optString("finger_label"),
-                    duplicateStudentName = obj.optString("duplicate_student_name"),
+                    fingerLabel = obj.optCleanString("finger_label"),
+                    duplicateStudentName = obj.optCleanString("duplicate_student_name"),
                     enrolledCount = if (obj.has("enrolled_count") && !obj.isNull("enrolled_count")) obj.optInt("enrolled_count") else null,
                     queueLength = obj.optInt("queue_length", 0)
                 )
@@ -524,10 +530,10 @@ class RealtimeSocketManager(
             val obj = args.firstOrNull() as? JSONObject ?: return@on
             _events.tryEmit(
                 RealtimeEvent.IncomingCall(
-                    room = obj.optString("class_level"),
-                    callerName = obj.optString("caller_name").ifBlank { "Someone" },
-                    hostEmail = obj.optString("hostEmail"),
-                    hostSocketId = obj.optString("hostSocketId"),
+                    room = obj.optCleanString("class_level"),
+                    callerName = obj.optCleanString("caller_name").ifBlank { "Someone" },
+                    hostEmail = obj.optCleanString("hostEmail"),
+                    hostSocketId = obj.optCleanString("hostSocketId"),
                     startTime = obj.optLong("startTime", System.currentTimeMillis())
                 )
             )
@@ -676,7 +682,7 @@ class RealtimeSocketManager(
                             fromName = obj.optString("fromName").ifBlank { "Participant" },
                             fromRole = obj.optString("fromRole"),
                             candidate = candidate,
-                            sdpMid = candObj.optString("sdpMid"),
+                            sdpMid = candObj.optCleanString("sdpMid"),
                             sdpMLineIndex = candObj.optInt("sdpMLineIndex", 0)
                         )
                     )

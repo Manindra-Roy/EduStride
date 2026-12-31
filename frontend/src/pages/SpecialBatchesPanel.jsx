@@ -184,6 +184,14 @@ const SpecialBatchesPanel = () => {
   });
 
   const canManage = user?.role === 'SuperAdmin' || user?.role === 'Teacher';
+  const canEditBatch = (batch) => {
+    if (user?.role === 'SuperAdmin') return true;
+    if (user?.role !== 'Teacher' || !batch) return false;
+    const ownerId = batch.instructor?._id || batch.instructor;
+    const myId = user?.id || user?._id;
+    return Boolean(ownerId && myId && String(ownerId) === String(myId));
+  };
+  const canEditSelectedBatch = canEditBatch(selectedBatchDetails);
   const isStudent = user?.role === 'Student';
   const currentStudentId = user?.studentProfile?._id;
 
@@ -245,7 +253,7 @@ const SpecialBatchesPanel = () => {
   const fetchStudents = async () => {
     if (!canManage) return;
     try {
-      const res = await axios.get('/api/students?limit=1000');
+      const res = await axios.get('/api/students?limit=1000&status=Active');
       if (res.data.success) {
         setStudentsList(res.data.data);
       }
@@ -556,6 +564,7 @@ const SpecialBatchesPanel = () => {
       }
     } catch (err) {
       console.error('Failed to delete lesson:', err);
+      setError(err.response?.data?.message || 'Failed to delete study material handout');
     }
   };
 
@@ -659,6 +668,7 @@ const SpecialBatchesPanel = () => {
       if (res.data.success) fetchBatchDetails(selectedBatchDetails._id);
     } catch (err) {
       console.error('Failed to delete test score:', err);
+      setError(err.response?.data?.message || 'Failed to remove test score record');
     }
   };
 
@@ -993,7 +1003,7 @@ const SpecialBatchesPanel = () => {
                           </p>
                         </div>
 
-                        {canManage && (
+                        {canEditBatch(b) && (
                           <div className="flex items-center gap-1 opacity-80 group-hover:opacity-100">
                             <button
                               onClick={(e) => { e.stopPropagation(); handleOpenCreateModal(b); }}
@@ -1079,7 +1089,7 @@ const SpecialBatchesPanel = () => {
                       <span>Live Chat & Lounge</span>
                     </button>
 
-                    {canManage && (
+                    {canEditSelectedBatch && (
                       <button
                         onClick={handleTriggerBatchProgressReport}
                         disabled={sendingReports}
@@ -1296,7 +1306,7 @@ const SpecialBatchesPanel = () => {
                         Enrolled Students ({selectedBatchDetails.students?.length || 0})
                       </h3>
 
-                      {canManage && (
+                      {canEditSelectedBatch && (
                         <button
                           onClick={() => setShowManageStudentsModal(true)}
                           className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-primary-600 hover:bg-primary-500 text-white font-bold text-xs transition cursor-pointer"
@@ -1317,7 +1327,7 @@ const SpecialBatchesPanel = () => {
                             <th className="p-3">Roll No.</th>
                             <th className="p-3">Attendance %</th>
                             <th className="p-3">Exam Avg %</th>
-                            {canManage && <th className="p-3 text-right">Actions</th>}
+                            {canEditSelectedBatch && <th className="p-3 text-right">Actions</th>}
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-dark-850/60">
@@ -1338,7 +1348,7 @@ const SpecialBatchesPanel = () => {
                                 <td className="p-3 font-mono text-slate-400">#{std.roll_number}</td>
                                 <td className="p-3 font-mono font-bold text-emerald-400">{std.batch_attendance_pct}%</td>
                                 <td className="p-3 font-mono font-bold text-indigo-400">{std.batch_test_avg_pct}%</td>
-                                {canManage && (
+                                {canEditSelectedBatch && (
                                   <td className="p-3 text-right">
                                     <button
                                       onClick={() => handleToggleStudentEnrollment(std._id)}
@@ -1454,7 +1464,7 @@ const SpecialBatchesPanel = () => {
                             </div>
                           </div>
 
-                          {canManage && (
+                          {canEditSelectedBatch && (
                             <div className="flex items-center gap-2">
                               <button
                                 onClick={() => {
@@ -1517,7 +1527,7 @@ const SpecialBatchesPanel = () => {
                                             return (
                                               <button
                                                 key={st}
-                                                disabled={!canManage}
+                                                disabled={!canEditSelectedBatch}
                                                 onClick={() => setAttendanceMap(prev => ({ ...prev, [std._id]: st }))}
                                                 className={`px-2.5 py-1 rounded-lg text-[10px] transition cursor-pointer border ${
                                                   isSelected
@@ -1534,7 +1544,7 @@ const SpecialBatchesPanel = () => {
                                       <td className="p-3">
                                         <input
                                           type="text"
-                                          disabled={!canManage}
+                                          disabled={!canEditSelectedBatch}
                                           placeholder="Optional remarks..."
                                           value={attendanceRemarksMap[std._id] || ''}
                                           onChange={(e) => setAttendanceRemarksMap(prev => ({ ...prev, [std._id]: e.target.value }))}
@@ -1562,7 +1572,7 @@ const SpecialBatchesPanel = () => {
                         Exam Test Score History ({selectedBatchDetails.test_scores?.length || 0})
                       </h3>
 
-                      {canManage && (
+                      {canEditSelectedBatch && (
                         <button
                           onClick={() => setShowAddTestModal(true)}
                           className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-primary-600 hover:bg-primary-500 text-white font-bold text-xs transition cursor-pointer"
@@ -1606,7 +1616,7 @@ const SpecialBatchesPanel = () => {
                                     Class Avg: {classAvgPct}%
                                   </span>
 
-                                  {canManage && (
+                                  {canEditSelectedBatch && (
                                     <button
                                       onClick={() => handleDeleteTestRecord(ts._id)}
                                       className="p-1.5 rounded-lg hover:bg-rose-500/20 text-slate-400 hover:text-rose-400 transition cursor-pointer"
@@ -1667,7 +1677,7 @@ const SpecialBatchesPanel = () => {
                         Weekly 7-Day Timetable Grid
                       </h3>
 
-                      {canManage && (
+                      {canEditSelectedBatch && (
                         <button
                           onClick={() => {
                             setScheduleForm({
@@ -1713,7 +1723,7 @@ const SpecialBatchesPanel = () => {
                                       <span className="text-[10px] text-emerald-400 font-mono px-1.5 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/20">
                                         {st.start_time} - {st.end_time}
                                       </span>
-                                      {canManage && (
+                                      {canEditSelectedBatch && (
                                         <button
                                           type="button"
                                           onClick={(e) => handleRemoveScheduleSlot(st, e)}
@@ -1750,7 +1760,7 @@ const SpecialBatchesPanel = () => {
                         Curriculum LMS Study Materials ({selectedBatchDetails.extra_lessons?.length || 0})
                       </h3>
 
-                      {canManage && (
+                      {canEditSelectedBatch && (
                         <button
                           onClick={() => setShowAddLessonModal(true)}
                           className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-primary-600 hover:bg-primary-500 text-white font-bold text-xs transition cursor-pointer"
@@ -1785,18 +1795,43 @@ const SpecialBatchesPanel = () => {
 
                             <div className="flex items-center gap-2 shrink-0">
                               {resolveAssetUrl(les.file_url) && (
-                                <a
-                                  href={resolveAssetUrl(les.file_url)}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="px-3 py-1.5 rounded-xl bg-dark-950 border border-dark-800 text-xs font-bold text-primary-400 hover:text-white transition flex items-center gap-1.5"
-                                >
-                                  <ExternalLink size={13} />
-                                  <span>Download</span>
-                                </a>
+                                les.workflow_stage === 'Drafting' && String(les.file_url || '').startsWith('/uploads/') ? (
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      try {
+                                        const blobRes = await axios.get(resolveAssetUrl(les.file_url), { responseType: 'blob' });
+                                        const blobUrl = URL.createObjectURL(blobRes.data);
+                                        const link = document.createElement('a');
+                                        link.href = blobUrl;
+                                        link.download = les.title || 'handout';
+                                        document.body.appendChild(link);
+                                        link.click();
+                                        link.remove();
+                                        setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
+                                      } catch (err) {
+                                        setError(err.response?.data?.message || 'Failed to download draft handout');
+                                      }
+                                    }}
+                                    className="px-3 py-1.5 rounded-xl bg-dark-950 border border-dark-800 text-xs font-bold text-primary-400 hover:text-white transition flex items-center gap-1.5 cursor-pointer"
+                                  >
+                                    <ExternalLink size={13} />
+                                    <span>Download</span>
+                                  </button>
+                                ) : (
+                                  <a
+                                    href={resolveAssetUrl(les.file_url)}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="px-3 py-1.5 rounded-xl bg-dark-950 border border-dark-800 text-xs font-bold text-primary-400 hover:text-white transition flex items-center gap-1.5"
+                                  >
+                                    <ExternalLink size={13} />
+                                    <span>Download</span>
+                                  </a>
+                                )
                               )}
 
-                              {canManage && (
+                              {canEditSelectedBatch && (
                                 <button
                                   onClick={() => handleDeleteLesson(les._id)}
                                   className="p-1.5 rounded-lg hover:bg-rose-500/20 text-slate-400 hover:text-rose-400 transition cursor-pointer"

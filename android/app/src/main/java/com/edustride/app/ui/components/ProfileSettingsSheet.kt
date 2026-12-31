@@ -199,6 +199,7 @@ fun ProfileSettingsDialog(
                             scope.launch {
                                 appViewModel.updateUserAccent(null)
                                     .onSuccess { statusMsg = true to "Inheriting campus default accent" }
+                                    .onFailure { statusMsg = false to (it.message ?: "Failed to reset accent") }
                             }
                         }
                     )

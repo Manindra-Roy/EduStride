@@ -43,12 +43,20 @@ export const installAxiosDedup = (axiosInstance) => {
     return `${uri}||${auth}`;
   };
 
+  let cacheEpoch = 0;
+
   axiosInstance.defaults.adapter = async (config) => {
     const method = String(config.method || 'get').toLowerCase();
 
     if (method !== 'get') {
+      cacheEpoch++;
       recentCache.clear();
-      return baseAdapter(config);
+      try {
+        return await baseAdapter(config);
+      } finally {
+        cacheEpoch++;
+        recentCache.clear();
+      }
     }
 
     const bypass =
@@ -61,6 +69,7 @@ export const installAxiosDedup = (axiosInstance) => {
     }
 
     const key = buildKey(config);
+    const startEpoch = cacheEpoch;
     const now = Date.now();
     const cached = recentCache.get(key);
     if (cached) {
@@ -71,15 +80,15 @@ export const installAxiosDedup = (axiosInstance) => {
     }
 
     const pending = inFlight.get(key);
-    if (pending) {
-      const res = await pending;
+    if (pending && pending.epoch === startEpoch) {
+      const res = await pending.promise;
       return { ...res, config, _deduped: true };
     }
 
     const promise = Promise.resolve()
       .then(() => baseAdapter(config))
       .then((res) => {
-        if (res && res.status >= 200 && res.status < 400) {
+        if (startEpoch === cacheEpoch && res && res.status >= 200 && res.status < 400) {
           const ts = Date.now();
           pruneCache(ts);
           recentCache.set(key, {
@@ -90,10 +99,13 @@ export const installAxiosDedup = (axiosInstance) => {
         return res;
       })
       .finally(() => {
-        inFlight.delete(key);
+        const entry = inFlight.get(key);
+        if (entry && entry.promise === promise) {
+          inFlight.delete(key);
+        }
       });
 
-    inFlight.set(key, promise);
+    inFlight.set(key, { epoch: startEpoch, promise });
     return promise;
   };
 };

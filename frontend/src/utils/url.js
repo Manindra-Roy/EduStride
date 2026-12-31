@@ -14,7 +14,7 @@ export const resolveAssetUrl = (rawUrl) => {
     return API_BASE ? `${API_BASE}${trimmed}` : trimmed;
   }
 
-  if (trimmed.startsWith('/')) {
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
     return trimmed;
   }
 

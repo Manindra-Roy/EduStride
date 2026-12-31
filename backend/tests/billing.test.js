@@ -171,3 +171,21 @@ test('resolveLedgerMonthYear and classifyLedgerMonthBillingState handle Jan-Mar 
     'Due'
   );
 });
+
+test('classifyLedgerMonthBillingState marks pre-enrollment months Not Applicable in prepaid mode', () => {
+  const octIst = { dateStr: '2026-10-12' };
+  const augJoiner = { joining_date: new Date('2026-08-05T00:00:00.000Z') };
+
+  assert.equal(
+    classifyLedgerMonthBillingState('July', { status: 'Unpaid' }, 'prepaid', 2026, augJoiner, octIst),
+    'Not Applicable'
+  );
+  assert.equal(
+    classifyLedgerMonthBillingState('August', { status: 'Unpaid' }, 'prepaid', 2026, augJoiner, octIst),
+    'Due'
+  );
+  assert.equal(
+    classifyLedgerMonthBillingState('November', { status: 'Unpaid' }, 'prepaid', 2026, augJoiner, octIst),
+    'Upcoming'
+  );
+});

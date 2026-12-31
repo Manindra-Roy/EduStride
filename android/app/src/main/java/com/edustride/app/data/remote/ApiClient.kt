@@ -62,7 +62,8 @@ class ApiClient(
         if (response.code == 401 &&
             !path.endsWith("/api/auth/login") &&
             !path.endsWith("/api/auth/change-password") &&
-            token.isNotEmpty()
+            token.isNotEmpty() &&
+            token == SecureTokenStore.readToken(context)
         ) {
             _unauthorizedEvents.tryEmit(Unit)
         }

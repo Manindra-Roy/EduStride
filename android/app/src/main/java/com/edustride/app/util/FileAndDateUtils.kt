@@ -8,13 +8,20 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Environment
 import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
 import android.widget.Toast
+import com.edustride.app.BuildConfig
+import com.edustride.app.EduStrideApp
 import com.edustride.app.SecureTokenStore
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.MultipartBody
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.time.Instant
 import java.time.LocalDate
@@ -119,13 +126,13 @@ object FileUtils {
     fun String.toPlainRequestBody(): RequestBody =
         this.toRequestBody("text/plain".toMediaTypeOrNull())
 
-    fun uriToMultipart(
+    suspend fun uriToMultipart(
         context: Context,
         uri: Uri,
         fieldName: String,
         maxBytes: Long
-    ): Result<MultipartBody.Part> {
-        return try {
+    ): Result<MultipartBody.Part> = withContext(Dispatchers.IO) {
+        try {
             val resolver = context.contentResolver
             val mimeType = resolver.getType(uri) ?: "application/octet-stream"
             var fileName = "upload_${System.currentTimeMillis()}"
@@ -139,17 +146,37 @@ object FileUtils {
                     if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
                         val size = cursor.getLong(sizeIdx)
                         if (size > maxBytes) {
-                            return Result.failure(Exception("File exceeds ${maxBytes / (1024 * 1024)} MB limit"))
+                            return@withContext Result.failure(Exception("File exceeds ${maxBytes / (1024 * 1024)} MB limit"))
                         }
                     }
                 }
             }
-            val bytes = resolver.openInputStream(uri)?.use { it.readBytes() }
-                ?: return Result.failure(Exception("Unable to read selected file"))
-            if (bytes.size > maxBytes) {
-                return Result.failure(Exception("File exceeds ${maxBytes / (1024 * 1024)} MB limit"))
+            val out = ByteArrayOutputStream()
+            val input = resolver.openInputStream(uri)
+                ?: return@withContext Result.failure(Exception("Unable to read selected file"))
+            input.use { stream ->
+                val buf = ByteArray(16 * 1024)
+                var totalRead = 0L
+                while (true) {
+                    val read = stream.read(buf)
+                    if (read == -1) break
+                    totalRead += read
+                    if (totalRead > maxBytes) {
+                        return@withContext Result.failure(Exception("File exceeds ${maxBytes / (1024 * 1024)} MB limit"))
+                    }
+                    out.write(buf, 0, read)
+                }
             }
-            val safeName = fileName.replace(Regex("""[^\w.\- ]"""), "_")
+            val bytes = out.toByteArray()
+            var safeName = fileName.replace(Regex("""[^\w.\- ]"""), "_").trim()
+            if (safeName.isEmpty()) safeName = "upload_${System.currentTimeMillis()}"
+            val hasExt = safeName.contains('.') && safeName.substringAfterLast('.').isNotBlank()
+            if (!hasExt) {
+                val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType)
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                if (ext != null) safeName = "$safeName.$ext"
+            }
             val reqBody = bytes.toRequestBody(mimeType.toMediaTypeOrNull())
             Result.success(MultipartBody.Part.createFormData(fieldName, safeName, reqBody))
         } catch (e: Exception) {
@@ -175,7 +202,15 @@ object FileUtils {
                 setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
                 setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, safeName)
                 val token = SecureTokenStore.readToken(context)
-                if (token.isNotEmpty() && !clean.contains("cloudinary.com", ignoreCase = true)) {
+                val targetHttpUrl = clean.toHttpUrlOrNull()
+                val apiBaseUrl = EduStrideApp.instance.prefs.getApiBaseUrl().toHttpUrlOrNull()
+                val isSameApiOrigin = targetHttpUrl != null &&
+                    apiBaseUrl != null &&
+                    targetHttpUrl.host.equals(apiBaseUrl.host, ignoreCase = true) &&
+                    targetHttpUrl.port == apiBaseUrl.port &&
+                    (targetHttpUrl.scheme.equals("https", ignoreCase = true) ||
+                        (BuildConfig.DEBUG && targetHttpUrl.scheme.equals("http", ignoreCase = true)))
+                if (token.isNotEmpty() && isSameApiOrigin) {
                     addRequestHeader("Authorization", "Bearer $token")
                 }
             }
