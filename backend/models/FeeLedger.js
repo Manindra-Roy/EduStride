@@ -45,8 +45,7 @@ const feeLedgerSchema = new mongoose.Schema({
   student_id: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'Student',
-    required: true,
-    unique: true
+    required: true
   },
   year: {
     type: Number,
