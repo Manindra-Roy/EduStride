@@ -253,7 +253,7 @@ if (Test-Path $apkSource) {
   "minSupportedVersionCode": 1
 }
 "@
-            Set-Content -Path $manifestDest -Value $manifestJson -Encoding UTF8
+            [System.IO.File]::WriteAllText($manifestDest, $manifestJson, (New-Object System.Text.UTF8Encoding($false)))
         }
 
         if (Test-Path (Split-Path -Parent $appVersionJs)) {
@@ -265,7 +265,7 @@ export const APP_VERSION_CODE = $versionCode;
 export const APK_FILENAME = ``EduStride-v`${APP_VERSION}.apk``;
 export const APK_DOWNLOAD_URL = ``/`${APK_FILENAME}``;
 "@
-            Set-Content -Path $appVersionJs -Value $versionJsContent -Encoding UTF8
+            [System.IO.File]::WriteAllText($appVersionJs, $versionJsContent, (New-Object System.Text.UTF8Encoding($false)))
         }
 
         Write-Host "Success! Saved RELEASE (signed) versioned APK:" -ForegroundColor Green

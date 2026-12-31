@@ -52,6 +52,7 @@ object AppUpdateManager {
 
     private val ALLOWED_UPDATE_HOSTS = setOf(
         "edustride.in",
+        "www.edustride.in",
         "api.edustride.in",
         "github.com",
         "objects.githubusercontent.com",
@@ -147,7 +148,7 @@ object AppUpdateManager {
                     .build()
                 client.newCall(ghReq).execute().use { resp ->
                     if (resp.isSuccessful) {
-                        val body = resp.body?.string().orEmpty().trim()
+                        val body = resp.body?.string().orEmpty().trimStart('\uFEFF').trim()
                         if (body.startsWith("{")) {
                             val obj = JSONObject(body)
                             val tag = obj.optString("tag_name").trim().removePrefix("v").removePrefix("V")
@@ -218,7 +219,7 @@ object AppUpdateManager {
                         lastError = Exception("HTTP ${resp.code} from $url")
                         return@use
                     }
-                    val body = resp.body?.string().orEmpty().trim()
+                    val body = resp.body?.string().orEmpty().trimStart('\uFEFF').trim()
                     if (!body.startsWith("{")) {
                         lastError = Exception("Invalid JSON manifest from $url")
                         return@use

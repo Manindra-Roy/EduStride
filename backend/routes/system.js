@@ -28,7 +28,7 @@ router.get('/app-version', async (req, res, next) => {
   try {
     const manifestPath = path.resolve(__dirname, '../../frontend/public/app-version.json');
     if (await fileExists(manifestPath)) {
-      const raw = await fs.readFile(manifestPath, 'utf8');
+      const raw = (await fs.readFile(manifestPath, 'utf8')).replace(/^\uFEFF/, '');
       const parsed = JSON.parse(raw);
       res.setHeader('Cache-Control', 'no-cache');
       return res.json({ success: true, ...parsed });
