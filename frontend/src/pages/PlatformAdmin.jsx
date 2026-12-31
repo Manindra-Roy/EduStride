@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
@@ -60,11 +60,15 @@ const PlatformAdmin = () => {
   const { user, logout, enterInstitution, activeInstitutionId, exitInstitution } = useAuth();
   const navigate = useNavigate();
 
+  const enteringCampusRef = useRef(false);
+  const initialActiveInstRef = useRef(activeInstitutionId);
+
   useEffect(() => {
-    if (activeInstitutionId) {
+    if (initialActiveInstRef.current && !enteringCampusRef.current) {
+      initialActiveInstRef.current = null;
       exitInstitution();
     }
-  }, [activeInstitutionId, exitInstitution]);
+  }, [exitInstitution]);
 
   const [overview, setOverview] = useState(null);
   const [institutions, setInstitutions] = useState([]);
@@ -138,6 +142,7 @@ const PlatformAdmin = () => {
   }, [institutions, search, statusFilter]);
 
   const handleEnterCampus = (inst) => {
+    enteringCampusRef.current = true;
     enterInstitution(inst);
     navigate('/');
   };
