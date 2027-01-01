@@ -138,9 +138,9 @@ const Login = () => {
         <ThemeToggle variant="corner" />
       </div>
       {/* Background Ambient Glow Nodes */}
-      <div className="absolute -top-48 -left-48 w-[500px] h-[500px] rounded-full bg-primary-600/10 blur-[150px] pointer-events-none z-0 animate-pulse-slow" />
-      <div className="absolute -bottom-48 -right-48 w-[500px] h-[500px] rounded-full bg-indigo-600/10 blur-[150px] pointer-events-none z-0 animate-pulse-slow" />
-      <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[350px] h-[350px] bg-primary-500/5 rounded-full blur-[100px] pointer-events-none z-0" />
+      <div className="absolute -top-48 -left-48 w-[500px] h-[500px] rounded-full bg-orb-primary pointer-events-none z-0" aria-hidden="true" />
+      <div className="absolute -bottom-48 -right-48 w-[500px] h-[500px] rounded-full bg-orb-secondary pointer-events-none z-0" aria-hidden="true" />
+      <div className="absolute top-1/2 left-1/2 w-[380px] h-[380px] rounded-full bg-orb-center pointer-events-none z-0" aria-hidden="true" />
 
       {/* Central Content Panel */}
       <div className="w-full max-w-[420px] space-y-6 relative z-10">

@@ -691,18 +691,22 @@ private fun EduStrideNativeRoot(appViewModel: AppViewModel) {
                             showSpotlight = true
                         },
                         shape = RoundedCornerShape(50),
-                        color = Color(0xF50B1120),
-                        border = BorderStroke(
-                            1.dp,
-                            androidx.compose.ui.graphics.Brush.horizontalGradient(
-                                listOf(
-                                    c.accent.copy(alpha = 0.65f),
-                                    Color(0x34FFFFFF),
-                                    c.accent.copy(alpha = 0.35f)
+                        color = if (c.isDark) Color(0xF50B1120) else c.surface.copy(alpha = 0.96f),
+                        border = if (c.isDark) {
+                            BorderStroke(
+                                1.dp,
+                                androidx.compose.ui.graphics.Brush.horizontalGradient(
+                                    listOf(
+                                        c.accent.copy(alpha = 0.65f),
+                                        Color(0x34FFFFFF),
+                                        c.accent.copy(alpha = 0.35f)
+                                    )
                                 )
                             )
-                        ),
-                        shadowElevation = 10.dp,
+                        } else {
+                            BorderStroke(1.dp, c.borderStrong)
+                        },
+                        shadowElevation = if (c.isDark) 10.dp else 4.dp,
                         modifier = Modifier
                             .weight(1f)
                             .padding(horizontal = 10.dp)
@@ -724,7 +728,7 @@ private fun EduStrideNativeRoot(appViewModel: AppViewModel) {
                                 Text(
                                     title,
                                     style = MaterialTheme.typography.titleSmall,
-                                    color = Color.White,
+                                    color = if (c.isDark) Color.White else c.textPrimary,
                                     fontWeight = FontWeight.ExtraBold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
@@ -733,7 +737,7 @@ private fun EduStrideNativeRoot(appViewModel: AppViewModel) {
                             Icon(
                                 Icons.Default.Search,
                                 contentDescription = "Command Spotlight",
-                                tint = c.accentSpec.primary400,
+                                tint = if (c.isDark) c.accentSpec.primary400 else c.accent,
                                 modifier = Modifier.size(16.dp)
                             )
                         }
@@ -815,18 +819,22 @@ private fun EduStrideNativeRoot(appViewModel: AppViewModel) {
                         Surface(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(32.dp),
-                            color = Color(0xF50B101E),
-                            border = BorderStroke(
-                                1.dp,
-                                androidx.compose.ui.graphics.Brush.verticalGradient(
-                                    listOf(
-                                        Color(0x45FFFFFF),
-                                        c.accent.copy(alpha = 0.25f),
-                                        Color(0x14FFFFFF)
+                            color = if (c.isDark) Color(0xF50B101E) else c.surface.copy(alpha = 0.97f),
+                            border = if (c.isDark) {
+                                BorderStroke(
+                                    1.dp,
+                                    androidx.compose.ui.graphics.Brush.verticalGradient(
+                                        listOf(
+                                            Color(0x45FFFFFF),
+                                            c.accent.copy(alpha = 0.25f),
+                                            Color(0x14FFFFFF)
+                                        )
                                     )
                                 )
-                            ),
-                            shadowElevation = 18.dp
+                            } else {
+                                BorderStroke(1.dp, c.borderStrong)
+                            },
+                            shadowElevation = if (c.isDark) 18.dp else 8.dp
                         ) {
                             Row(
                                 modifier = Modifier
@@ -877,7 +885,7 @@ private fun EduStrideNativeRoot(appViewModel: AppViewModel) {
                                             Icon(
                                                 tab.icon,
                                                 contentDescription = tab.label,
-                                                tint = if (isSelected) Color.White else Color(0xFFB4C0D3),
+                                                tint = if (isSelected) Color.White else if (c.isDark) Color(0xFFB4C0D3) else c.textSecondary,
                                                 modifier = Modifier.size(21.dp).scale(iconScale)
                                             )
                                             if (isSelected) {

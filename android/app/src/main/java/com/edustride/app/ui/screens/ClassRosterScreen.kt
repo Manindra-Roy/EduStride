@@ -241,16 +241,18 @@ fun ClassRosterScreen(
                 EduCard(onClick = { selectedStudent = st }, contentPadding = 14.dp) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         val (rankBg, rankText, rankLabel) = when (st.rollNumber.trim()) {
-                            "01", "1" -> Triple(Color(0x2AF59E0B), Color(0xFFF59E0B), "👑01")
-                            "02", "2" -> Triple(Color(0x2A94A3B8), Color(0xFF94A3B8), "🥈02")
-                            "03", "3" -> Triple(Color(0x2AD97706), Color(0xFFD97706), "🥉03")
+                            "01", "1" -> Triple(Color(0x2AF59E0B), if (c.isDark) Color(0xFFF59E0B) else Color(0xFFB45309), "👑 01")
+                            "02", "2" -> Triple(Color(0x2A94A3B8), if (c.isDark) Color(0xFF94A3B8) else Color(0xFF475569), "🥈 02")
+                            "03", "3" -> Triple(Color(0x2AD97706), if (c.isDark) Color(0xFFD97706) else Color(0xFF92400E), "🥉 03")
                             else -> Triple(c.accentSoft, c.accent, "#${st.rollNumber.ifBlank { "--" }}")
                         }
                         Box(
                             modifier = Modifier
-                                .size(46.dp)
+                                .widthIn(min = 56.dp)
+                                .height(46.dp)
                                 .clip(RoundedCornerShape(14.dp))
-                                .background(rankBg),
+                                .background(rankBg)
+                                .padding(horizontal = 8.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
@@ -258,7 +260,8 @@ fun ClassRosterScreen(
                                 style = MaterialTheme.typography.labelLarge,
                                 color = rankText,
                                 fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.ExtraBold
+                                fontWeight = FontWeight.ExtraBold,
+                                maxLines = 1
                             )
                         }
                         Spacer(Modifier.width(12.dp))

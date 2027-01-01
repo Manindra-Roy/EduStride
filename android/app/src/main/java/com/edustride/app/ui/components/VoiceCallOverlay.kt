@@ -60,6 +60,7 @@ fun IncomingVoiceCallBanner(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val c = LocalEduColors.current
     val haptic = LocalHapticFeedback.current
     val pulse = rememberInfiniteTransition(label = "incomingCallPulse")
     val ringScale by pulse.animateFloat(
@@ -68,6 +69,15 @@ fun IncomingVoiceCallBanner(
         animationSpec = infiniteRepeatable(tween(900, easing = FastOutSlowInEasing), RepeatMode.Reverse),
         label = "ringScale"
     )
+    val bannerSurface = if (c.isDark) Color(0xFA0B1120) else Color(0xFAFFFFFF)
+    val bannerAccent = if (c.isDark) Color(0xFF34D399) else c.success
+    val bannerDot = if (c.isDark) Color(0xFF10B981) else c.success
+    val bannerBorder = bannerDot.copy(alpha = if (c.isDark) 0.65f else 0.45f)
+    val badgeBg = if (c.isDark) Color(0x2810B981) else Color(0x1E10B981)
+    val titleColor = if (c.isDark) Color.White else c.textPrimary
+    val subtitleColor = if (c.isDark) Color(0xFF94A3B8) else c.textSecondary
+    val dismissBg = if (c.isDark) Color(0x22FFFFFF) else c.surfaceMuted
+    val dismissTint = if (c.isDark) Color(0xFFCBD5E1) else c.textSecondary
 
     AnimatedVisibility(
         visible = callInfo != null,
@@ -84,9 +94,9 @@ fun IncomingVoiceCallBanner(
 
             Surface(
                 shape = RoundedCornerShape(22.dp),
-                color = Color(0xFA0B1120),
-                border = BorderStroke(1.2.dp, Color(0xFF10B981).copy(alpha = 0.65f)),
-                shadowElevation = 14.dp,
+                color = bannerSurface,
+                border = BorderStroke(1.2.dp, bannerBorder),
+                shadowElevation = if (c.isDark) 14.dp else 10.dp,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
@@ -100,14 +110,14 @@ fun IncomingVoiceCallBanner(
                             .size(44.dp)
                             .scale(ringScale)
                             .clip(CircleShape)
-                            .background(Color(0x2810B981))
-                            .border(1.2.dp, Color(0xFF34D399).copy(alpha = 0.7f), CircleShape),
+                            .background(badgeBg)
+                            .border(1.2.dp, bannerAccent.copy(alpha = 0.7f), CircleShape),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
                             Icons.Default.Call,
                             contentDescription = "Incoming Voice Call",
-                            tint = Color(0xFF34D399),
+                            tint = bannerAccent,
                             modifier = Modifier.size(21.dp)
                         )
                     }
@@ -116,11 +126,11 @@ fun IncomingVoiceCallBanner(
 
                     Column(modifier = Modifier.weight(1f)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Box(Modifier.size(7.dp).clip(CircleShape).background(Color(0xFF10B981)))
+                            Box(Modifier.size(7.dp).clip(CircleShape).background(bannerDot))
                             Text(
                                 "LIVE VOICE CALL",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = Color(0xFF34D399),
+                                color = bannerAccent,
                                 letterSpacing = 1.sp,
                                 fontWeight = FontWeight.ExtraBold
                             )
@@ -129,7 +139,7 @@ fun IncomingVoiceCallBanner(
                         Text(
                             info.callerName,
                             style = MaterialTheme.typography.titleSmall,
-                            color = Color.White,
+                            color = titleColor,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -137,7 +147,7 @@ fun IncomingVoiceCallBanner(
                         Text(
                             roomDisplay,
                             style = MaterialTheme.typography.bodySmall,
-                            color = Color(0xFF94A3B8),
+                            color = subtitleColor,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -150,14 +160,14 @@ fun IncomingVoiceCallBanner(
                             modifier = Modifier
                                 .size(36.dp)
                                 .clip(CircleShape)
-                                .background(Color(0x22FFFFFF))
+                                .background(dismissBg)
                                 .clickable {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     onDismiss()
                                 },
                             contentAlignment = Alignment.Center
                         ) {
-                            Icon(Icons.Default.Close, contentDescription = "Dismiss", tint = Color(0xFFCBD5E1), modifier = Modifier.size(17.dp))
+                            Icon(Icons.Default.Close, contentDescription = "Dismiss", tint = dismissTint, modifier = Modifier.size(17.dp))
                         }
 
                         Button(
@@ -192,6 +202,7 @@ fun FloatingActiveCallPill(
     onEndCall: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val c = LocalEduColors.current
     val haptic = LocalHapticFeedback.current
     val pulse = rememberInfiniteTransition(label = "activeCallDot")
     val dotAlpha by pulse.animateFloat(
@@ -200,6 +211,26 @@ fun FloatingActiveCallPill(
         animationSpec = infiniteRepeatable(tween(750, easing = FastOutSlowInEasing), RepeatMode.Reverse),
         label = "dotAlpha"
     )
+    val pillSurface = if (c.isDark) Color(0xFA0B1120) else Color(0xFAFFFFFF)
+    val pillAccent = if (c.isDark) Color(0xFF34D399) else c.success
+    val pillDot = if (c.isDark) Color(0xFF10B981) else c.success
+    val pillBorder = pillDot.copy(alpha = if (c.isDark) 0.65f else 0.45f)
+    val pillTitle = if (c.isDark) Color.White else c.textPrimary
+    val muteBg = when {
+        callState.isMuted -> if (c.isDark) Color(0x3DF43F5E) else Color(0x1EE11D48)
+        c.isDark -> Color(0x24FFFFFF)
+        else -> c.surfaceMuted
+    }
+    val muteBorder = when {
+        callState.isMuted -> if (c.isDark) Color(0x88FB7185) else c.danger.copy(alpha = 0.45f)
+        c.isDark -> Color(0x33FFFFFF)
+        else -> c.borderStrong
+    }
+    val muteTint = when {
+        callState.isMuted -> if (c.isDark) Color(0xFFFB7185) else c.danger
+        c.isDark -> Color.White
+        else -> c.textPrimary
+    }
 
     AnimatedVisibility(
         visible = callState.isInCall && !callState.isExpanded,
@@ -213,9 +244,9 @@ fun FloatingActiveCallPill(
                 onExpand()
             },
             shape = RoundedCornerShape(50),
-            color = Color(0xFA0B1120),
-            border = BorderStroke(1.1.dp, Color(0xFF10B981).copy(alpha = 0.65f)),
-            shadowElevation = 14.dp,
+            color = pillSurface,
+            border = BorderStroke(1.1.dp, pillBorder),
+            shadowElevation = if (c.isDark) 14.dp else 10.dp,
             modifier = Modifier.fillMaxWidth()
         ) {
             Row(
@@ -228,14 +259,14 @@ fun FloatingActiveCallPill(
                     modifier = Modifier
                         .size(34.dp)
                         .clip(CircleShape)
-                        .background(Color(0x2A10B981)),
+                        .background(if (c.isDark) Color(0x2A10B981) else Color(0x1E10B981)),
                     contentAlignment = Alignment.Center
                 ) {
                     Box(
                         Modifier
                             .size(10.dp)
                             .clip(CircleShape)
-                            .background(Color(0xFF10B981).copy(alpha = dotAlpha))
+                            .background(pillDot.copy(alpha = dotAlpha))
                     )
                 }
 
@@ -245,7 +276,7 @@ fun FloatingActiveCallPill(
                     Text(
                         callState.roomLabel.ifBlank { "Live Voice Call" },
                         style = MaterialTheme.typography.labelLarge,
-                        color = Color.White,
+                        color = pillTitle,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -254,7 +285,7 @@ fun FloatingActiveCallPill(
                     Text(
                         "${formatVoiceCallDuration(callState.durationSec)} • $peerCount in call • Tap to open",
                         style = MaterialTheme.typography.labelSmall,
-                        color = Color(0xFF34D399),
+                        color = pillAccent,
                         fontFamily = FontFamily.Monospace,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -267,12 +298,8 @@ fun FloatingActiveCallPill(
                     modifier = Modifier
                         .size(36.dp)
                         .clip(CircleShape)
-                        .background(if (callState.isMuted) Color(0x3DF43F5E) else Color(0x24FFFFFF))
-                        .border(
-                            0.75.dp,
-                            if (callState.isMuted) Color(0x88FB7185) else Color(0x33FFFFFF),
-                            CircleShape
-                        )
+                        .background(muteBg)
+                        .border(0.75.dp, muteBorder, CircleShape)
                         .clickable {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             onToggleMute()
@@ -282,7 +309,7 @@ fun FloatingActiveCallPill(
                     Icon(
                         if (callState.isMuted) Icons.Default.MicOff else Icons.Default.Mic,
                         contentDescription = if (callState.isMuted) "Unmute" else "Mute",
-                        tint = if (callState.isMuted) Color(0xFFFB7185) else Color.White,
+                        tint = muteTint,
                         modifier = Modifier.size(18.dp)
                     )
                 }

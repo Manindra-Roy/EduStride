@@ -365,7 +365,7 @@ fun ProvisionScreen(
                                     if (isSuperAdmin) {
                                         KpiCard("Teachers", teachers.size.toString(), icon = Icons.Default.School, tint = c.info, modifier = Modifier.weight(1f))
                                     }
-                                    KpiCard("Student Logins", studentAccounts.size.toString(), icon = Icons.Default.People, tint = c.success, modifier = Modifier.weight(1f))
+                                    KpiCard("Logins", studentAccounts.size.toString(), icon = Icons.Default.People, tint = c.success, modifier = Modifier.weight(1f))
                                 }
                             }
                         }

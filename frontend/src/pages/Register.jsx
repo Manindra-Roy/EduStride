@@ -448,7 +448,7 @@ const Register = () => {
         <div className="fixed top-4 right-4 z-30">
           <ThemeToggle variant="corner" />
         </div>
-        <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[600px] h-[600px] rounded-full bg-primary-600/5 blur-[150px] pointer-events-none" />
+        <div className="absolute top-1/2 left-1/2 w-[600px] h-[600px] rounded-full bg-orb-center pointer-events-none z-0" aria-hidden="true" />
         <div className="w-full max-w-md z-10 text-center space-y-6">
           <div className="bg-primary-600/10 p-2 rounded-2xl border border-primary-500/20 glow-indigo mb-3 w-fit mx-auto animate-pulse">
             <Logo size={56} className="bg-dark-900/30 rounded-xl" />
@@ -539,7 +539,7 @@ const Register = () => {
         </div>
       )}
       {!user && (
-        <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[600px] h-[600px] rounded-full bg-primary-600/10 blur-[150px] pointer-events-none" />
+        <div className="absolute top-1/2 left-1/2 w-[600px] h-[600px] rounded-full bg-orb-center pointer-events-none z-0" aria-hidden="true" />
       )}
 
       <div className={`w-full ${user && isCampusStaff ? 'max-w-5xl' : 'max-w-md'} z-10 mx-auto transition-all duration-300`}>

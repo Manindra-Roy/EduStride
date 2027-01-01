@@ -123,10 +123,11 @@ fun TimetableScreen(session: AppSessionState) {
                     tint = if (liveSlot != null) c.success else c.textMuted,
                     modifier = Modifier.weight(1f)
                 )
+                val scheduledCount = activeDayObj?.slots?.size ?: 0
                 KpiCard(
                     title = "Scheduled",
-                    value = "${activeDayObj?.slots?.size ?: 0} Classes",
-                    subtitle = "$uniqueTeachers Educators on $selectedDay",
+                    value = "$scheduledCount ${if (scheduledCount == 1) "Class" else "Classes"}",
+                    subtitle = "$uniqueTeachers ${if (uniqueTeachers == 1) "Educator" else "Educators"} on $selectedDay",
                     icon = Icons.Default.Schedule,
                     tint = c.accent,
                     modifier = Modifier.weight(1f)

@@ -2,6 +2,7 @@ package com.edustride.app.ui.components
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.*
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -196,7 +197,19 @@ fun HeroGradientCard(
                 val orb2X = size.width * (0.88f - 0.18f * drift)
                 drawCircle(
                     brush = Brush.radialGradient(
-                        colors = listOf(c.accentSpec.primary500.copy(alpha = if (c.isDark) 0.24f else 0.16f), Color.Transparent),
+                        colorStops = if (c.isDark) {
+                            arrayOf(
+                                0f to c.accentSpec.primary500.copy(alpha = 0.24f),
+                                0.48f to c.accentSpec.primary500.copy(alpha = 0.08f),
+                                1f to Color.Transparent
+                            )
+                        } else {
+                            arrayOf(
+                                0f to c.accentSpec.primary400.copy(alpha = 0.20f),
+                                0.48f to c.accentSpec.primary400.copy(alpha = 0.07f),
+                                1f to Color.Transparent
+                            )
+                        },
                         center = Offset(orb1X, size.height * 0.1f),
                         radius = size.width * 0.58f
                     ),
@@ -205,7 +218,19 @@ fun HeroGradientCard(
                 )
                 drawCircle(
                     brush = Brush.radialGradient(
-                        colors = listOf(Color(0xFF10B981).copy(alpha = if (c.isDark) 0.14f else 0.10f), Color.Transparent),
+                        colorStops = if (c.isDark) {
+                            arrayOf(
+                                0f to Color(0xFF10B981).copy(alpha = 0.14f),
+                                0.5f to Color(0xFF10B981).copy(alpha = 0.05f),
+                                1f to Color.Transparent
+                            )
+                        } else {
+                            arrayOf(
+                                0f to Color(0xFF10B981).copy(alpha = 0.12f),
+                                0.5f to Color(0xFF10B981).copy(alpha = 0.04f),
+                                1f to Color.Transparent
+                            )
+                        },
                         center = Offset(orb2X, size.height * 0.92f),
                         radius = size.width * 0.50f
                     ),
@@ -213,16 +238,25 @@ fun HeroGradientCard(
                     center = Offset(orb2X, size.height * 0.92f)
                 )
                 if (holographicSheen) {
-                    val sx = size.width * sheenProgress
+                    val w = size.width
+                    val h = size.height
+                    val sheenTint = if (c.isDark) Color.White else c.accentSpec.primary400
+                    val peakAlpha = if (c.isDark) 0.06f else 0.13f
+                    val sx = w * sheenProgress
+                    val cy = h * 0.5f
+                    val halfX = w * 0.24f
+                    val halfY = h * 0.34f
                     drawRect(
                         brush = Brush.linearGradient(
-                            colors = listOf(
-                                Color.Transparent,
-                                Color.White.copy(alpha = if (c.isDark) 0.055f else 0.22f),
-                                Color.Transparent
+                            colorStops = arrayOf(
+                                0f to Color.Transparent,
+                                0.30f to sheenTint.copy(alpha = peakAlpha * 0.25f),
+                                0.50f to sheenTint.copy(alpha = peakAlpha),
+                                0.70f to sheenTint.copy(alpha = peakAlpha * 0.25f),
+                                1f to Color.Transparent
                             ),
-                            start = Offset(sx - size.width * 0.22f, 0f),
-                            end = Offset(sx + size.width * 0.22f, size.height)
+                            start = Offset(sx - halfX, cy - halfY),
+                            end = Offset(sx + halfX, cy + halfY)
                         )
                     )
                 }
@@ -466,12 +500,21 @@ fun TypingIndicatorBubble(label: String, modifier: Modifier = Modifier) {
                 ),
                 label = "dot$idx"
             )
+            val dotAlpha by inf.animateFloat(
+                initialValue = 0.55f,
+                targetValue = 1f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 420, delayMillis = idx * 140, easing = FastOutSlowInEasing),
+                    repeatMode = RepeatMode.Reverse
+                ),
+                label = "dotAlpha$idx"
+            )
             Box(
                 modifier = Modifier
                     .offset(y = offsetY.dp)
                     .size(6.dp)
                     .clip(CircleShape)
-                    .background(c.accent)
+                    .background(c.accent.copy(alpha = dotAlpha))
             )
         }
         Spacer(Modifier.width(4.dp))
@@ -705,6 +748,7 @@ fun PulsingRadarIcon(
     isActive: Boolean,
     size: Dp = 64.dp
 ) {
+    val c = LocalEduColors.current
     val inf = rememberInfiniteTransition(label = "radar")
     val ringScale by inf.animateFloat(
         initialValue = 0.85f,
@@ -725,14 +769,19 @@ fun PulsingRadarIcon(
                     .size(size)
                     .scale(ringScale)
                     .clip(CircleShape)
-                    .background(tint.copy(alpha = ringAlpha))
+                    .background(tint.copy(alpha = if (c.isDark) ringAlpha else ringAlpha * 0.6f))
+                    .border(
+                        1.5.dp,
+                        tint.copy(alpha = (ringAlpha * (if (c.isDark) 1.25f else 1.45f)).coerceAtMost(0.85f)),
+                        CircleShape
+                    )
             )
         }
         Box(
             modifier = Modifier
                 .size(size)
                 .clip(CircleShape)
-                .background(tint.copy(alpha = 0.16f))
+                .background(tint.copy(alpha = if (c.isDark) 0.16f else 0.12f))
                 .border(1.5.dp, tint.copy(alpha = 0.55f), CircleShape),
             contentAlignment = Alignment.Center
         ) {
@@ -1040,68 +1089,108 @@ fun ThemeTogglePill(
 ) {
     val c = LocalEduColors.current
     val haptic = LocalHapticFeedback.current
-    Row(
+    val lightSelected = !isDark
+    val lightTint by animateColorAsState(
+        targetValue = if (lightSelected) Color.White else c.textMuted,
+        animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+        label = "toggleLightTint"
+    )
+    val darkTint by animateColorAsState(
+        targetValue = if (isDark) Color.White else c.textMuted,
+        animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+        label = "toggleDarkTint"
+    )
+
+    BoxWithConstraints(
         modifier = modifier
             .clip(RoundedCornerShape(14.dp))
             .background(c.surfaceMuted)
             .border(1.dp, c.border, RoundedCornerShape(14.dp))
-            .padding(3.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp)
+            .padding(3.dp)
     ) {
-        val lightSelected = !isDark
-        Row(
+        val segmentWidth = (maxWidth - 4.dp) / 2f
+        val indicatorOffset by animateDpAsState(
+            targetValue = if (isDark) segmentWidth + 4.dp else 0.dp,
+            animationSpec = spring(dampingRatio = 0.78f, stiffness = 420f),
+            label = "themePillSlide"
+        )
+
+        Box(
             modifier = Modifier
-                .weight(1f)
-                .clip(RoundedCornerShape(11.dp))
-                .background(if (lightSelected) MaterialTheme.colorScheme.primary else Color.Transparent)
-                .clickable {
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    onToggle(false)
-                }
-                .padding(vertical = 8.dp, horizontal = 10.dp),
-            horizontalArrangement = Arrangement.Center,
-            verticalAlignment = Alignment.CenterVertically
+                .matchParentSize()
         ) {
-            Icon(
-                Icons.Default.LightMode,
-                contentDescription = "Light",
-                tint = if (lightSelected) Color.White else c.textMuted,
-                modifier = Modifier.size(15.dp)
-            )
-            Spacer(Modifier.width(5.dp))
-            Text(
-                "Light",
-                style = MaterialTheme.typography.labelMedium,
-                color = if (lightSelected) Color.White else c.textMuted,
-                fontWeight = FontWeight.Bold
+            Box(
+                modifier = Modifier
+                    .offset(x = indicatorOffset)
+                    .width(segmentWidth)
+                    .fillMaxHeight()
+                    .clip(RoundedCornerShape(11.dp))
+                    .background(MaterialTheme.colorScheme.primary)
             )
         }
+
         Row(
-            modifier = Modifier
-                .weight(1f)
-                .clip(RoundedCornerShape(11.dp))
-                .background(if (isDark) MaterialTheme.colorScheme.primary else Color.Transparent)
-                .clickable {
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    onToggle(true)
-                }
-                .padding(vertical = 8.dp, horizontal = 10.dp),
-            horizontalArrangement = Arrangement.Center,
-            verticalAlignment = Alignment.CenterVertically
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            Icon(
-                Icons.Default.DarkMode,
-                contentDescription = "Dark",
-                tint = if (isDark) Color.White else c.textMuted,
-                modifier = Modifier.size(15.dp)
-            )
-            Spacer(Modifier.width(5.dp))
-            Text(
-                "Dark",
-                style = MaterialTheme.typography.labelMedium,
-                color = if (isDark) Color.White else c.textMuted,
-                fontWeight = FontWeight.Bold
-            )
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(11.dp))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onToggle(false)
+                    }
+                    .padding(vertical = 8.dp, horizontal = 10.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    Icons.Default.LightMode,
+                    contentDescription = "Light",
+                    tint = lightTint,
+                    modifier = Modifier.size(15.dp)
+                )
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    "Light",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = lightTint,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(11.dp))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onToggle(true)
+                    }
+                    .padding(vertical = 8.dp, horizontal = 10.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    Icons.Default.DarkMode,
+                    contentDescription = "Dark",
+                    tint = darkTint,
+                    modifier = Modifier.size(15.dp)
+                )
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    "Dark",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = darkTint,
+                    fontWeight = FontWeight.Bold
+                )
+            }
         }
     }
 }
@@ -1203,26 +1292,28 @@ fun ShimmerBox(
 ) {
     val c = LocalEduColors.current
     val transition = rememberInfiniteTransition(label = "shimmer")
-    val translateX by transition.animateFloat(
-        initialValue = -300f,
-        targetValue = 900f,
+    val fraction by transition.animateFloat(
+        initialValue = -0.45f,
+        targetValue = 1.45f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1150, easing = LinearEasing),
+            animation = tween(durationMillis = 1200, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
-        label = "shimmerX"
+        label = "shimmerFrac"
     )
-    Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(cornerRadius))
-            .background(
-                Brush.linearGradient(
-                    colors = listOf(c.shimmerBase, c.shimmerHighlight, c.shimmerBase),
-                    start = Offset(translateX, 0f),
-                    end = Offset(translateX + 260f, 120f)
-                )
+    Canvas(modifier = modifier.clip(RoundedCornerShape(cornerRadius))) {
+        val w = size.width.coerceAtLeast(1f)
+        val h = size.height.coerceAtLeast(1f)
+        val startX = w * fraction
+        val bandW = (w * 0.42f).coerceAtLeast(80f)
+        drawRect(
+            brush = Brush.linearGradient(
+                colors = listOf(c.shimmerBase, c.shimmerHighlight, c.shimmerBase),
+                start = Offset(startX - bandW * 0.5f, 0f),
+                end = Offset(startX + bandW * 0.5f, h * 0.65f)
             )
-    )
+        )
+    }
 }
 
 @Composable
@@ -1692,44 +1783,77 @@ fun SimpleBarChart(
 fun AmbientMeshBackdrop(modifier: Modifier = Modifier) {
     val c = LocalEduColors.current
     val inf = rememberInfiniteTransition(label = "ambientMesh")
-    val drift by inf.animateFloat(
+    val drift1 by inf.animateFloat(
         initialValue = 0f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 11000, easing = FastOutSlowInEasing),
+            animation = tween(durationMillis = 13000, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Reverse
         ),
-        label = "meshDrift"
+        label = "meshDrift1"
+    )
+    val drift2 by inf.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 17000, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "meshDrift2"
     )
     Canvas(modifier = modifier.fillMaxSize()) {
         val w = size.width
         val h = size.height
         if (w <= 0f || h <= 0f) return@Canvas
+        val scale1 = 0.95f + 0.10f * drift1
+        val scale2 = 0.95f + 0.10f * drift2
         // Top-right soft accent aura
+        val topRightCenter = Offset(w * (0.88f - 0.10f * drift1), h * (0.08f + 0.04f * drift1))
+        val topRightRadius = w * (if (c.isDark) 0.78f else 0.80f) * scale1
         drawCircle(
             brush = Brush.radialGradient(
-                colors = listOf(
-                    c.accentSpec.primary500.copy(alpha = if (c.isDark) 0.13f else 0.08f),
-                    Color.Transparent
-                ),
-                center = Offset(w * (0.88f - 0.10f * drift), h * (0.08f + 0.04f * drift)),
-                radius = w * 0.72f
+                colorStops = if (c.isDark) {
+                    arrayOf(
+                        0f to c.accentSpec.primary500.copy(alpha = 0.16f),
+                        0.48f to c.accentSpec.primary500.copy(alpha = 0.06f),
+                        1f to Color.Transparent
+                    )
+                } else {
+                    arrayOf(
+                        0f to c.accentSpec.primary400.copy(alpha = 0.22f),
+                        0.48f to c.accentSpec.primary400.copy(alpha = 0.09f),
+                        1f to Color.Transparent
+                    )
+                },
+                center = topRightCenter,
+                radius = topRightRadius
             ),
-            radius = w * 0.72f,
-            center = Offset(w * (0.88f - 0.10f * drift), h * (0.08f + 0.04f * drift))
+            radius = topRightRadius,
+            center = topRightCenter
         )
         // Bottom-left complementary depth aura
+        val bottomLeftCenter = Offset(w * (0.12f + 0.12f * drift2), h * (0.86f - 0.06f * drift2))
+        val bottomLeftRadius = w * (if (c.isDark) 0.72f else 0.74f) * scale2
         drawCircle(
             brush = Brush.radialGradient(
-                colors = listOf(
-                    c.accentSpec.primary600.copy(alpha = if (c.isDark) 0.09f else 0.055f),
-                    Color.Transparent
-                ),
-                center = Offset(w * (0.12f + 0.12f * drift), h * (0.86f - 0.06f * drift)),
-                radius = w * 0.68f
+                colorStops = if (c.isDark) {
+                    arrayOf(
+                        0f to c.accentSpec.primary600.copy(alpha = 0.11f),
+                        0.48f to c.accentSpec.primary600.copy(alpha = 0.04f),
+                        1f to Color.Transparent
+                    )
+                } else {
+                    arrayOf(
+                        0f to Color(0xFF38BDF8).copy(alpha = 0.15f),
+                        0.48f to Color(0xFF38BDF8).copy(alpha = 0.06f),
+                        1f to Color.Transparent
+                    )
+                },
+                center = bottomLeftCenter,
+                radius = bottomLeftRadius
             ),
-            radius = w * 0.68f,
-            center = Offset(w * (0.12f + 0.12f * drift), h * (0.86f - 0.06f * drift))
+            radius = bottomLeftRadius,
+            center = bottomLeftCenter
         )
     }
 }
@@ -1857,7 +1981,7 @@ fun DigitalStudentIdCard(
     val c = LocalEduColors.current
     val inf = rememberInfiniteTransition(label = "idCardFoil")
     val sheen by inf.animateFloat(
-        initialValue = -0.35f,
+        initialValue = -0.45f,
         targetValue = 1.45f,
         animationSpec = infiniteRepeatable(
             animation = tween(durationMillis = 4800, easing = FastOutSlowInEasing),
@@ -1906,13 +2030,24 @@ fun DigitalStudentIdCard(
             Canvas(modifier = Modifier.matchParentSize()) {
                 val w = size.width
                 val h = size.height
-                drawLine(
+                if (w <= 0f || h <= 0f) return@Canvas
+                val peakAlpha = 0.12f
+                val cx = w * sheen
+                val cy = h * 0.5f
+                val halfX = w * 0.24f
+                val halfY = h * 0.34f
+                drawRect(
                     brush = Brush.linearGradient(
-                        listOf(Color.Transparent, Color.White.copy(alpha = 0.14f), Color.Transparent)
-                    ),
-                    start = Offset(w * (sheen - 0.18f), 0f),
-                    end = Offset(w * (sheen + 0.12f), h),
-                    strokeWidth = w * 0.22f
+                        colorStops = arrayOf(
+                            0f to Color.Transparent,
+                            0.30f to Color.White.copy(alpha = peakAlpha * 0.25f),
+                            0.50f to Color.White.copy(alpha = peakAlpha),
+                            0.70f to Color.White.copy(alpha = peakAlpha * 0.25f),
+                            1f to Color.Transparent
+                        ),
+                        start = Offset(cx - halfX, cy - halfY),
+                        end = Offset(cx + halfX, cy + halfY)
+                    )
                 )
             }
 
@@ -2252,14 +2387,15 @@ fun topOverlayPadding(): Dp {
 fun OrbitalConstellationCanvas(
     accentColor: Color,
     modifier: Modifier = Modifier,
-    ringAlpha: Float = 0.14f
+    ringAlpha: Float = 0.14f,
+    darkSurface: Boolean = LocalEduColors.current.isDark
 ) {
     val inf = rememberInfiniteTransition(label = "orbital")
     val angle by inf.animateFloat(
         initialValue = 0f,
         targetValue = 360f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 24000, easing = LinearEasing),
+            animation = tween(durationMillis = 28000, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
         label = "orbAngle"
@@ -2268,12 +2404,19 @@ fun OrbitalConstellationCanvas(
         val cx = size.width * 0.86f
         val cy = size.height * 0.18f
         val baseR = size.minDimension * 0.34f
-        val dash = PathEffect.dashPathEffect(floatArrayOf(6.dp.toPx(), 6.dp.toPx()), 0f)
+        val dash = PathEffect.dashPathEffect(floatArrayOf(6.dp.toPx(), 7.dp.toPx()), 0f)
 
         listOf(1.0f, 1.48f, 1.98f).forEachIndexed { i, mult ->
             val r = baseR * mult
+            val strokeColor = if (darkSurface) {
+                if (i == 1) accentColor.copy(alpha = (ringAlpha * 1.15f).coerceAtMost(0.24f))
+                else Color.White.copy(alpha = ringAlpha * (1f - i * 0.22f))
+            } else {
+                if (i == 1) Color(0xFF0F172A).copy(alpha = (ringAlpha * 0.65f).coerceAtMost(0.11f))
+                else accentColor.copy(alpha = (ringAlpha * 1.35f).coerceAtMost(0.24f) * (1f - i * 0.20f))
+            }
             drawCircle(
-                color = Color.White.copy(alpha = ringAlpha * (1f - i * 0.25f)),
+                color = strokeColor,
                 radius = r,
                 center = Offset(cx, cy),
                 style = Stroke(width = 1.dp.toPx(), pathEffect = if (i == 1) dash else null)
@@ -2281,8 +2424,9 @@ fun OrbitalConstellationCanvas(
             val rad = Math.toRadians((angle * (if (i % 2 == 0) 1f else -0.7f) + i * 115f).toDouble())
             val nx = cx + (cos(rad) * r).toFloat()
             val ny = cy + (sin(rad) * r).toFloat()
-            drawCircle(color = accentColor.copy(alpha = 0.20f), radius = 6.dp.toPx(), center = Offset(nx, ny))
-            drawCircle(color = accentColor.copy(alpha = 0.82f), radius = 2.4.dp.toPx(), center = Offset(nx, ny))
+            drawCircle(color = accentColor.copy(alpha = if (darkSurface) 0.22f else 0.18f), radius = 7.dp.toPx(), center = Offset(nx, ny))
+            drawCircle(color = accentColor.copy(alpha = if (darkSurface) 0.88f else 0.78f), radius = 2.8.dp.toPx(), center = Offset(nx, ny))
+            drawCircle(color = Color.White.copy(alpha = 0.92f), radius = 1.1.dp.toPx(), center = Offset(nx, ny))
         }
     }
 }
@@ -2297,8 +2441,8 @@ fun AtelierVaultCard(
     val shape = RoundedCornerShape(28.dp)
     val inf = rememberInfiniteTransition(label = "vaultSheen")
     val sheen by inf.animateFloat(
-        initialValue = -0.35f,
-        targetValue = 1.55f,
+        initialValue = -0.45f,
+        targetValue = 1.45f,
         animationSpec = infiniteRepeatable(
             animation = tween(durationMillis = 5600, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Restart
@@ -2319,7 +2463,7 @@ fun AtelierVaultCard(
                 )
             )
         ),
-        shadowElevation = 14.dp
+        shadowElevation = if (c.isDark) 10.dp else 16.dp
     ) {
         Box(
             modifier = Modifier
@@ -2355,18 +2499,31 @@ fun AtelierVaultCard(
                     radius = size.width * 0.48f,
                     center = Offset(size.width * 0.10f, size.height * 0.92f)
                 )
-                drawLine(
+                val w = size.width
+                val h = size.height
+                val peakAlpha = if (c.isDark) 0.085f else 0.11f
+                val cx = w * sheen
+                val cy = h * 0.5f
+                val halfX = w * 0.24f
+                val halfY = h * 0.34f
+                drawRect(
                     brush = Brush.linearGradient(
-                        listOf(Color.Transparent, Color.White.copy(alpha = 0.09f), Color.Transparent)
-                    ),
-                    start = Offset(size.width * (sheen - 0.18f), 0f),
-                    end = Offset(size.width * (sheen + 0.12f), size.height),
-                    strokeWidth = size.width * 0.18f
+                        colorStops = arrayOf(
+                            0f to Color.Transparent,
+                            0.30f to Color.White.copy(alpha = peakAlpha * 0.25f),
+                            0.50f to Color.White.copy(alpha = peakAlpha),
+                            0.70f to Color.White.copy(alpha = peakAlpha * 0.25f),
+                            1f to Color.Transparent
+                        ),
+                        start = Offset(cx - halfX, cy - halfY),
+                        end = Offset(cx + halfX, cy + halfY)
+                    )
                 )
             }
             OrbitalConstellationCanvas(
                 accentColor = c.accentSpec.primary400,
                 ringAlpha = 0.12f,
+                darkSurface = true,
                 modifier = Modifier.matchParentSize()
             )
             Column(modifier = Modifier.padding(contentPadding), content = content)

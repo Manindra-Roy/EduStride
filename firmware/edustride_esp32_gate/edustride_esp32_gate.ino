@@ -286,6 +286,7 @@ int touchIdleLevel = HIGH;
 // Fixed char buffer protected by stateMutex (zero cross-core String heap races!)
 char lastServerTime[16] = "--:--";
 bool messageHolding = false;
+bool messageHoldIsFace = false;
 unsigned long messageHoldUntilMs = 0;
 unsigned long lastWifiCheckMs = 0;
 unsigned long lastSensorRetryMs = 0;
@@ -426,6 +427,7 @@ inline void setMessageHold(unsigned long durationMs) {
 
 inline void clearMessageHold() {
   messageHolding = false;
+  messageHoldIsFace = false;
   messageHoldUntilMs = 0;
 }
 
@@ -585,9 +587,20 @@ void drawSparkle(int cx, int cy, int r) {
   }
 }
 
+String fitOledText(const String& text, size_t maxChars) {
+  if (text.length() <= maxChars) return text;
+  if (maxChars <= 2) return text.substring(0, maxChars);
+  size_t cut = maxChars - 2;
+  int lastSpace = text.lastIndexOf(' ', (int)cut);
+  if (lastSpace >= (int)(maxChars / 2)) {
+    return text.substring(0, lastSpace) + "..";
+  }
+  return text.substring(0, cut) + "..";
+}
+
 void drawCenteredFooter(const String& footerText) {
   if (footerText.length() == 0) return;
-  String clean = footerText.substring(0, 21);
+  String clean = fitOledText(footerText, 21);
   int16_t textWidth = clean.length() * 6;
   int16_t x = max(0, (SCREEN_WIDTH - textWidth) / 2);
   display.fillRect(0, 53, SCREEN_WIDTH, 11, SSD1306_BLACK);
@@ -603,7 +616,7 @@ void renderRoboEyes(FaceMood mood, const String& caption, unsigned long now) {
   drawTopStatusStrip(now);
 
   bool hasCaption = caption.length() > 0;
-  int baseCenterY = hasCaption ? 29 : 35;
+  int baseCenterY = hasCaption ? 34 : 38;
 
   int lW = max(18, (int)roundf(eyeLeftW));
   int rW = max(18, (int)roundf(eyeRightW));
@@ -661,7 +674,7 @@ void renderRoboEyes(FaceMood mood, const String& caption, unsigned long now) {
       break;
 
     case FACE_SLEEPY: {
-      int sY = hasCaption ? 30 : 36;
+      int sY = hasCaption ? 36 : 39;
       // Gentle breathing pulse on sleepy closed lids
       int breath = ((now / 900) % 2 == 0) ? 0 : 1;
       display.fillRoundRect(22, sY - 5 + breath, 34, 12, 6, SSD1306_WHITE);
@@ -671,39 +684,39 @@ void renderRoboEyes(FaceMood mood, const String& caption, unsigned long now) {
       display.setTextColor(SSD1306_WHITE);
       display.setTextSize(1);
       int zOff = (sleepZFrame % 4) * 2;
-      display.setCursor(96, 20 - zOff); display.print("z");
-      display.setCursor(107, 12 - zOff); display.print("Z");
+      display.setCursor(107, 26 - zOff); display.print("z");
+      display.setCursor(116, 22 - zOff); display.print("Z");
       break;
     }
 
     case FACE_HAPPY:
     case FACE_EXCITED: {
-      int hW = 34, hH = 28;
+      int hW = 34, hH = 26;
       int hlX = 64 - 7 - hW, hrX = 64 + 7;
       int hY = lCy - (hH / 2);
       display.fillRoundRect(hlX, hY, hW, hH, 11, SSD1306_WHITE);
       display.fillRoundRect(hrX, hY, hW, hH, 11, SSD1306_WHITE);
-      display.fillCircle(hlX + hW / 2, hY + hH + 6, 20, SSD1306_BLACK);
-      display.fillCircle(hrX + hW / 2, hY + hH + 6, 20, SSD1306_BLACK);
+      display.fillCircle(hlX + hW / 2, hY + hH + 7, 20, SSD1306_BLACK);
+      display.fillCircle(hrX + hW / 2, hY + hH + 7, 20, SSD1306_BLACK);
       if (mood == FACE_EXCITED) {
-        // Twinkling celebration sparkles around happy eyes
+        // Twinkling celebration sparkles kept strictly inside Cyan zone (y >= 16)
         bool phase = ((now / 150) % 2 == 0);
-        drawSparkle(10, phase ? 18 : 22, phase ? 3 : 2);
-        drawSparkle(117, phase ? 24 : 18, phase ? 2 : 3);
-        drawSparkle(64, phase ? 13 : 15, phase ? 3 : 2);
+        drawSparkle(10, phase ? 22 : 26, phase ? 3 : 2);
+        drawSparkle(117, phase ? 28 : 22, phase ? 2 : 3);
+        drawSparkle(64, phase ? 19 : 21, phase ? 3 : 2);
       }
       break;
     }
 
     case FACE_WINK: {
-      int hW = 34, hH = 28;
+      int hW = 34, hH = 26;
       int hlX = 64 - 7 - hW, hrX = 64 + 7;
       int hY = lCy - (hH / 2);
       display.fillRoundRect(hlX, hY, hW, hH, 11, SSD1306_WHITE);
-      display.fillCircle(hlX + hW / 2, hY + hH + 6, 20, SSD1306_BLACK);
+      display.fillCircle(hlX + hW / 2, hY + hH + 7, 20, SSD1306_BLACK);
       display.fillRoundRect(hrX, hY - 2, hW, hH + 4, 9, SSD1306_WHITE);
       // Small farewell sparkle near winking eye
-      if ((now / 220) % 2 == 0) drawSparkle(12, 20, 2);
+      if ((now / 220) % 2 == 0) drawSparkle(12, 23, 2);
       break;
     }
 
@@ -714,33 +727,33 @@ void renderRoboEyes(FaceMood mood, const String& caption, unsigned long now) {
 
     case FACE_SCANNING: {
       // Focused attentive eyes + smooth sweeping laser scan bar below
-      int fH = 22;
-      int fY = baseCenterY - (fH / 2) - 2;
+      int fH = 20;
+      int fY = baseCenterY - (fH / 2) - 4;
       display.fillRoundRect(lX, fY, lW, fH, 7, SSD1306_WHITE);
       display.fillRoundRect(rX, fY, rW, fH, 7, SSD1306_WHITE);
       // Sweeping biometric scan line across the eye visor
-      int sweepPos = (int)((now / 28) % 36);
-      int scanY = (sweepPos < 18) ? (fY + 2 + sweepPos) : (fY + 2 + (36 - sweepPos));
+      int sweepPos = (int)((now / 28) % 32);
+      int scanY = (sweepPos < 16) ? (fY + 2 + sweepPos) : (fY + 2 + (32 - sweepPos));
       display.drawFastHLine(lX + 2, scanY, lW - 4, SSD1306_BLACK);
       display.drawFastHLine(rX + 2, scanY, rW - 4, SSD1306_BLACK);
       // Animated activity dots above caption
       int activeDot = (int)((now / 140) % 3);
       for (int d = 0; d < 3; d++) {
         int dx = 54 + d * 10;
-        if (d == activeDot) display.fillCircle(dx, 48, 2, SSD1306_WHITE);
-        else                display.drawCircle(dx, 48, 1, SSD1306_WHITE);
+        if (d == activeDot) display.fillCircle(dx, 46, 2, SSD1306_WHITE);
+        else                display.drawCircle(dx, 46, 1, SSD1306_WHITE);
       }
       break;
     }
 
     case FACE_CURIOUS:
-      display.fillRoundRect(lX, lY - 3, lW, lH + 5, 9, SSD1306_WHITE);
+      display.fillRoundRect(lX, lY - 2, lW, lH + 4, 9, SSD1306_WHITE);
       display.fillRoundRect(rX, lY + 4, rW, max(14, rH - 7), 7, SSD1306_WHITE);
       break;
 
     case FACE_SURPRISED:
-      display.fillRoundRect(lX - 2, lY - 4, lW + 4, lH + 7, 11, SSD1306_WHITE);
-      display.fillRoundRect(rX - 2, rY - 4, rW + 4, rH + 7, 11, SSD1306_WHITE);
+      display.fillRoundRect(lX - 2, lY - 1, lW + 4, lH + 2, 11, SSD1306_WHITE);
+      display.fillRoundRect(rX - 2, rY - 1, rW + 4, rH + 2, 11, SSD1306_WHITE);
       break;
 
     case FACE_CHEEKY:
@@ -767,6 +780,7 @@ void renderRoboEyes(FaceMood mood, const String& caption, unsigned long now) {
 }
 
 void drawCuteFace(FaceMood mood, const String& caption) {
+  messageHoldIsFace = true;
   activeEventMood = mood;
   activeEventCaption = caption;
   eyeCurX = 0; eyeTargetX = 0;
@@ -797,16 +811,17 @@ void playBootAnimation() {
 // Graphical enrollment screen with animated fingerprint/arrow icon & live countdown bar
 void drawEnrollScreen(const String& header, const String& studentName, const String& prompt1, const String& prompt2, int progressPct, EnrollIconType iconType) {
   if (!oledReady) return;
+  messageHoldIsFace = false;
   lastDrawnX = 999;
   unsigned long now = millis();
   display.clearDisplay();
 
-  // Inverted top header bar
-  display.fillRect(0, 0, SCREEN_WIDTH, 13, SSD1306_WHITE);
+  // Inverted top header bar (15px fills Yellow band cleanly with 1px dark seam at y=15)
+  display.fillRect(0, 0, SCREEN_WIDTH, 15, SSD1306_WHITE);
   display.setTextColor(SSD1306_BLACK);
   display.setTextSize(1);
-  display.setCursor(3, 3);
-  display.print(header.substring(0, 20));
+  display.setCursor(4, 4);
+  display.print(fitOledText(header, 20));
 
   // Left animated icon box (x: 2..30, y: 17..49)
   const int icX = 16, icY = 33;
@@ -842,12 +857,12 @@ void drawEnrollScreen(const String& header, const String& studentName, const Str
   display.setTextColor(SSD1306_WHITE);
   display.setTextSize(1);
   display.setCursor(34, 17);
-  display.print(studentName.substring(0, 15));
+  display.print(fitOledText(studentName, 15));
   display.drawFastHLine(34, 27, 92, SSD1306_WHITE);
   display.setCursor(34, 31);
-  display.print(prompt1.substring(0, 15));
+  display.print(fitOledText(prompt1, 15));
   display.setCursor(34, 42);
-  display.print(prompt2.substring(0, 15));
+  display.print(fitOledText(prompt2, 15));
 
   // Bottom live progress / countdown bar (y: 55..62)
   int clamped = max(0, min(100, progressPct));
@@ -862,19 +877,20 @@ void drawEnrollScreen(const String& header, const String& studentName, const Str
 
 void showOledStatus(const String& header, const String& line1, const String& line2 = "", const String& line3 = "") {
   if (!oledReady) return;
+  messageHoldIsFace = false;
   lastDrawnX = 999;
   display.clearDisplay();
-  display.fillRect(0, 0, SCREEN_WIDTH, 14, SSD1306_WHITE);
+  display.fillRect(0, 0, SCREEN_WIDTH, 15, SSD1306_WHITE);
   display.setTextColor(SSD1306_BLACK);
   display.setTextSize(1);
-  display.setCursor(4, 3);
-  display.print(header.substring(0, 20));
+  display.setCursor(4, 4);
+  display.print(fitOledText(header, 20));
 
   display.setTextColor(SSD1306_WHITE);
   display.setCursor(0, 20);
-  display.println(line1.substring(0, 21));
-  if (line2.length() > 0) { display.setCursor(0, 34); display.println(line2.substring(0, 21)); }
-  if (line3.length() > 0) { display.setCursor(0, 48); display.println(line3.substring(0, 21)); }
+  display.println(fitOledText(line1, 21));
+  if (line2.length() > 0) { display.setCursor(0, 34); display.println(fitOledText(line2, 21)); }
+  if (line3.length() > 0) { display.setCursor(0, 48); display.println(fitOledText(line3, 21)); }
   display.display();
 }
 
@@ -901,7 +917,7 @@ void animateIdleFace(unsigned long now) {
   if (!oledReady || otaInProgress || !sensorReady) return;
 
   if (messageHolding) {
-    if (now - lastFrameMs >= 70) {
+    if (messageHoldIsFace && now - lastFrameMs >= 70) {
       lastFrameMs = now;
       renderRoboEyes(activeEventMood, activeEventCaption, now);
     }
@@ -1746,6 +1762,21 @@ String describeFpError(uint8_t code) {
   }
 }
 
+String describeFpErrorShort(uint8_t code) {
+  switch (code) {
+    case FINGERPRINT_NOFINGER:       return "Timed out";
+    case FINGERPRINT_IMAGEFAIL:      return "Wipe glass";
+    case FINGERPRINT_IMAGEMESS:      return "Blurry print";
+    case FINGERPRINT_FEATUREFAIL:    return "Press flatter";
+    case FINGERPRINT_ENROLLMISMATCH: return "No match";
+    case FINGERPRINT_BADLOCATION:    return "Bad slot ID";
+    case FINGERPRINT_FLASHERR:       return "Flash error";
+    case FINGERPRINT_PACKETRECIEVEERR:
+    case FINGERPRINT_BADPACKET:      return "Sensor UART err";
+    default:                         return "Err 0x" + String(code, HEX);
+  }
+}
+
 bool checkRemoteEnrollCancelled(const String& cmdId) {
   if (cmdId.length() == 0 || WiFi.status() != WL_CONNECTED) return false;
   String response;
@@ -1872,7 +1903,7 @@ void executeRemoteEnroll(int slotId, const String& studentName, const String& cm
   }
   if (err1 != FINGERPRINT_OK) {
     String reason = describeFpError(err1);
-    drawEnrollScreen("STEP 1 FAILED", studentName, reason.substring(0, 15), "Retry from App", 0, ENROLL_ICON_WARN);
+    drawEnrollScreen("STEP 1 FAILED", studentName, describeFpErrorShort(err1), "Retry from App", 0, ENROLL_ICON_WARN);
     beepError();
     sendCommandAck("ENROLL", "FAILED", slotId, "Step 1 failed: " + reason + " (0x" + String(err1, HEX) + ").", cmdId, "FAILED", 0);
     setMessageHold(3000);
@@ -1976,7 +2007,7 @@ void executeRemoteEnroll(int slotId, const String& studentName, const String& cm
 
   if (!matched) {
     String reason = describeFpError(lastErr);
-    drawEnrollScreen("NO MATCH", studentName, reason.substring(0, 15), "Retry in App", 0, ENROLL_ICON_WARN);
+    drawEnrollScreen("NO MATCH", studentName, describeFpErrorShort(lastErr), "Retry in App", 0, ENROLL_ICON_WARN);
     beepError();
     sendCommandAck("ENROLL", "FAILED", slotId, "Enrollment failed after 3 attempts: " + reason + " (0x" + String(lastErr, HEX) + ").", cmdId, "FAILED", 0);
     setMessageHold(3500);
@@ -1988,7 +2019,7 @@ void executeRemoteEnroll(int slotId, const String& studentName, const String& cm
   uint8_t storeErr = finger.storeModel(slotId);
   if (storeErr != FINGERPRINT_OK) {
     String reason = describeFpError(storeErr);
-    drawEnrollScreen("SAVE ERROR", studentName, "Slot #" + String(slotId), reason.substring(0, 15), 0, ENROLL_ICON_WARN);
+    drawEnrollScreen("SAVE ERROR", studentName, "Slot #" + String(slotId), describeFpErrorShort(storeErr), 0, ENROLL_ICON_WARN);
     beepError();
     sendCommandAck("ENROLL", "FAILED", slotId, "Failed saving template to R307S flash: " + reason + " (0x" + String(storeErr, HEX) + ").", cmdId, "FAILED", 0);
     setMessageHold(3000);
@@ -2316,6 +2347,7 @@ void executeRemoteDelete(int slotId, const String& studentName, const String& cm
     showOledStatus("REMOVED", studentName, "Slot #" + String(slotId) + " freed", "");
     beepNotice();
   } else {
+    showOledStatus("DELETE FAILED", studentName, "Slot #" + String(slotId), "Code: 0x" + String(p, HEX));
     sendCommandAck("DELETE", "FAILED", slotId, "Failed to erase slot (code 0x" + String(p, HEX) + ").", cmdId, "FAILED", 0);
     beepError();
   }
@@ -2567,7 +2599,11 @@ void scanAndSubmitFingerprint() {
   bool capturedAny = false;
 
   for (int attempt = 0; attempt < 3; attempt++) {
-    if (attempt > 0) delay(75);
+    if (attempt > 0) {
+      delay(40);
+      renderRoboEyes(FACE_SCANNING, "Reading Finger...", millis());
+      delay(35);
+    }
     uint8_t p = finger.getImage();
     if (p == FINGERPRINT_OK) {
       if (finger.image2Tz() == FINGERPRINT_OK) {
@@ -2685,10 +2721,10 @@ void scanAndSubmitFingerprint() {
 
   if (status == "OK") {
     if (eventType == "ENTRY") {
-      drawCuteFace(FACE_EXCITED, "IN: " + studentName.substring(0, 17));
+      drawCuteFace(FACE_EXCITED, "IN: " + studentName);
       beepEntry();
     } else {
-      drawCuteFace(FACE_WINK, "OUT: " + studentName.substring(0, 16));
+      drawCuteFace(FACE_WINK, "OUT: " + studentName);
       beepExit();
     }
     setMessageHold(3000);
@@ -3137,6 +3173,7 @@ void initServoTrayHardware() {
 
 void drawTrayMotionOled(int pct) {
   if (!oledReady) return;
+  messageHoldIsFace = false;
   lastDrawnX = 999;
   const char* title = "MOVING TRAY";
   if (trayState == TRAY_ST_EXTENDING || trayState == TRAY_ST_NUDGING_OPEN) title = "EXTENDING TRAY";
@@ -3145,15 +3182,15 @@ void drawTrayMotionOled(int pct) {
 
   int clamped = constrain(pct, 0, 100);
   display.clearDisplay();
-  display.fillRect(0, 0, SCREEN_WIDTH, 14, SSD1306_WHITE);
+  display.fillRect(0, 0, SCREEN_WIDTH, 15, SSD1306_WHITE);
   display.setTextColor(SSD1306_BLACK);
   display.setTextSize(1);
-  display.setCursor(4, 3);
-  display.print(title);
+  display.setCursor(4, 4);
+  display.print(fitOledText(title, 20));
 
   display.setTextColor(SSD1306_WHITE);
   display.setCursor(2, 18);
-  display.print(trayActiveSubtitle.substring(0, 21));
+  display.print(fitOledText(trayActiveSubtitle, 21));
 
   display.setCursor(2, 31);
   display.print(trayModeToStr(trayCfg.mode));
@@ -3441,7 +3478,11 @@ void completeTrayMotion(TrayState finalState, bool ok, const String& ackMsg) {
 
   if (!ok) {
     setTrayFaultReason(ackMsg.c_str());
-    showOledStatus("TRAY FAULT!", ackMsg.substring(0, 20), "Check switch/jam", "Tap Home in App");
+    String oledReason = ackMsg;
+    if (ackMsg.indexOf("Both switches") >= 0) oledReason = "Both switches ON";
+    else if (ackMsg.indexOf("OPEN switch") >= 0) oledReason = "OPEN switch timeout";
+    else if (ackMsg.indexOf("CLOSED switch") >= 0) oledReason = "CLOSED sw timeout";
+    showOledStatus("TRAY FAULT!", oledReason, "Check switch/jam", "Tap Home in App");
     setMessageHold(3200);
   } else {
     clearMessageHold();

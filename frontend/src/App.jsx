@@ -170,9 +170,9 @@ const Layout = () => {
       }`}
     >
       {/* Background Glow Design Elements */}
-      <div className="fixed inset-0 pointer-events-none glow-bg z-0" />
-      <div className="fixed -top-48 -left-48 w-[600px] h-[600px] rounded-full bg-primary-600/10 blur-[180px] pointer-events-none z-0 animate-pulse" style={{ animationDuration: '8s' }} />
-      <div className="fixed -bottom-48 -right-48 w-[600px] h-[600px] rounded-full bg-indigo-600/10 blur-[180px] pointer-events-none z-0 animate-pulse" style={{ animationDuration: '8s' }} />
+      <div className="fixed inset-0 pointer-events-none glow-bg z-0" aria-hidden="true" />
+      <div className="fixed -top-48 -left-48 w-[600px] h-[600px] rounded-full bg-orb-primary pointer-events-none z-0" aria-hidden="true" />
+      <div className="fixed -bottom-48 -right-48 w-[600px] h-[600px] rounded-full bg-orb-secondary pointer-events-none z-0" aria-hidden="true" />
 
       {/* Sidebar navigation */}
       <Sidebar isOpen={sidebarOpen} setIsOpen={setSidebarOpen} />

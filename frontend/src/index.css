@@ -61,6 +61,7 @@ html.light {
     min-height: 100%;
     width: 100%;
     -webkit-text-size-adjust: 100%;
+    transition: background-color 280ms cubic-bezier(0.16, 1, 0.3, 1), color 220ms ease;
   }
 
   body {
@@ -69,6 +70,7 @@ html.light {
     width: 100%;
     overflow-x: hidden;
     -webkit-overflow-scrolling: touch;
+    transition: background-color 280ms cubic-bezier(0.16, 1, 0.3, 1), color 220ms ease;
   }
 
   #root {
@@ -89,6 +91,7 @@ html.light {
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
   border: 1px solid rgba(255, 255, 255, 0.08);
+  transition: background 280ms ease, border-color 240ms ease, box-shadow 260ms ease;
 }
 
 .glass-card {
@@ -97,6 +100,7 @@ html.light {
   -webkit-backdrop-filter: blur(12px);
   border: 1px solid rgba(255, 255, 255, 0.06);
   box-shadow: 0 8px 32px 0 rgba(0, 0, 0, 0.35);
+  transition: background 280ms ease, border-color 240ms ease, box-shadow 260ms ease;
 }
 
 .glass-card-hover {
@@ -105,13 +109,23 @@ html.light {
   -webkit-backdrop-filter: blur(12px);
   border: 1px solid rgba(255, 255, 255, 0.07);
   box-shadow: 0 8px 32px 0 rgba(0, 0, 0, 0.3);
-  transition: all 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+  transition: transform 0.25s cubic-bezier(0.16, 1, 0.3, 1), border-color 0.25s ease, box-shadow 0.25s ease, background 0.25s ease;
 }
 
 .glass-card-hover:hover {
   transform: translateY(-3px);
   border-color: rgb(var(--color-primary-500) / 0.3);
   box-shadow: 0 14px 40px -10px rgb(var(--color-primary-500) / 0.2);
+}
+
+.glass-card-hover:active {
+  transform: scale(0.99);
+}
+
+@media (hover: none) {
+  .glass-card-hover:hover {
+    transform: none;
+  }
 }
 
 /* Glow Effects */
@@ -186,13 +200,15 @@ html.light {
 
 /* Animations */
 @keyframes glowPulse {
-  0%, 100% { opacity: 0.15; transform: scale(1); }
-  50% { opacity: 0.35; transform: scale(1.05); }
+  0%, 100% { opacity: 0.45; transform: scale(0.98); }
+  50% { opacity: 0.9; transform: scale(1.06); }
 }
 
 .glow-bg {
-  background: radial-gradient(circle at 50% 50%, rgb(var(--color-primary-500) / 0.15), transparent 50%);
-  animation: glowPulse 8s infinite alternate ease-in-out;
+  background: radial-gradient(circle at 50% 45%, rgb(var(--color-primary-500) / 0.16) 0%, rgb(var(--color-primary-600) / 0.05) 36%, transparent 64%);
+  animation: glowPulse 10s infinite alternate ease-in-out;
+  will-change: transform, opacity;
+  transition: background 360ms ease, opacity 300ms ease, filter 300ms ease;
 }
 
 /* EduStride Chat Wallpaper */
@@ -267,8 +283,8 @@ html.light {
 .bg-grid-pattern {
   background-size: 32px 32px;
   background-image: 
-    linear-gradient(to right, rgba(255, 255, 255, 0.02) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(255, 255, 255, 0.02) 1px, transparent 1px);
+    linear-gradient(to right, rgba(255, 255, 255, 0.028) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.028) 1px, transparent 1px);
 }
 
 /* Luxury Premium Preloader Animations */
@@ -283,8 +299,8 @@ html.light {
 }
 
 @keyframes pulseGlow {
-  0%, 100% { transform: scale(0.97); opacity: 0.7; filter: drop-shadow(0 0 20px rgb(var(--color-primary-500) / 0.35)); }
-  50% { transform: scale(1.03); opacity: 1; filter: drop-shadow(0 0 40px rgb(var(--color-primary-500) / 0.75)); }
+  0%, 100% { transform: scale(0.97); opacity: 0.72; }
+  50% { transform: scale(1.03); opacity: 1; }
 }
 
 .animate-hairline-spin {
@@ -373,12 +389,12 @@ html.light .glass-card-hover:hover {
 /* Canvas Grid & Chat Wallpaper */
 html.light .bg-grid-pattern {
   background-image:
-    linear-gradient(to right, rgba(15, 23, 42, 0.035) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(15, 23, 42, 0.035) 1px, transparent 1px);
+    linear-gradient(to right, rgba(15, 23, 42, 0.045) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(15, 23, 42, 0.045) 1px, transparent 1px);
 }
 
 html.light .glow-bg {
-  background: radial-gradient(circle at 50% 40%, rgb(var(--color-primary-500) / 0.08), transparent 55%);
+  background: radial-gradient(circle at 50% 38%, rgb(var(--color-primary-400) / 0.22) 0%, rgb(var(--color-primary-200) / 0.12) 38%, transparent 64%);
 }
 
 html.light .edustride-chat-bg {
@@ -510,16 +526,17 @@ html.light .placeholder-slate-400::placeholder {
 html.light .text-primary-400,
 html.light .text-primary-300,
 html.light .text-primary-200 {
-  color: rgb(var(--color-primary-600));
+  color: rgb(var(--color-primary-700));
 }
 
 html.light .hover\:text-primary-300:hover,
 html.light .hover\:text-primary-400:hover,
 html.light .group:hover .group-hover\:text-primary-300,
 html.light .group:hover .group-hover\:text-primary-400 {
-  color: rgb(var(--color-primary-600));
+  color: rgb(var(--color-primary-700));
 }
 
+html.light .text-emerald-500,
 html.light .text-emerald-400,
 html.light .text-emerald-300,
 html.light .text-emerald-200,
@@ -527,6 +544,7 @@ html.light .text-emerald-450 {
   color: #047857;
 }
 
+html.light .text-amber-500,
 html.light .text-amber-400,
 html.light .text-amber-300,
 html.light .text-amber-200,
@@ -534,6 +552,7 @@ html.light .text-amber-455 {
   color: #b45309;
 }
 
+html.light .text-rose-500,
 html.light .text-rose-400,
 html.light .text-rose-300,
 html.light .text-rose-200,
@@ -566,6 +585,23 @@ html.light .text-cyan-200 {
 html.light .text-purple-400,
 html.light .text-violet-400 {
   color: #6d28d9;
+}
+
+/* Glow Effects in Light Mode */
+html.light .glow-indigo {
+  box-shadow: 0 8px 22px -6px rgb(var(--color-primary-600) / 0.24), 0 2px 6px rgba(15, 23, 42, 0.05);
+}
+
+html.light .glow-emerald {
+  box-shadow: 0 8px 22px -6px rgba(5, 150, 105, 0.24), 0 2px 6px rgba(15, 23, 42, 0.05);
+}
+
+html.light .glow-rose {
+  box-shadow: 0 8px 22px -6px rgba(225, 29, 72, 0.22), 0 2px 6px rgba(15, 23, 42, 0.05);
+}
+
+html.light .glow-amber {
+  box-shadow: 0 8px 22px -6px rgba(217, 119, 6, 0.22), 0 2px 6px rgba(15, 23, 42, 0.05);
 }
 
 /* Badge Glow Pills in Light Mode */
@@ -673,6 +709,7 @@ html.light .bg-blue-600,
 html.light .bg-purple-600,
 html.light .from-primary-600,
 html.light .from-primary-650,
+html.light .from-emerald-700,
 html.light .from-emerald-600,
 html.light .from-rose-600,
 html.light .from-indigo-600,
@@ -700,6 +737,8 @@ html.light .bg-blue-600 .text-white,
 html.light .bg-purple-600 .text-white,
 html.light .from-primary-600 .text-white,
 html.light .from-primary-650 .text-white,
+html.light .from-emerald-700 .text-white,
+html.light .from-emerald-700 .text-white\/95,
 html.light .from-emerald-600 .text-white,
 html.light .from-rose-600 .text-white,
 html.light .from-indigo-600 .text-white,
@@ -724,6 +763,7 @@ html.light .bg-blue-600.text-white,
 html.light .bg-purple-600.text-white,
 html.light .from-primary-600.text-white,
 html.light .from-primary-650.text-white,
+html.light .from-emerald-700.text-white,
 html.light .from-emerald-600.text-white,
 html.light .from-rose-600.text-white,
 html.light .from-indigo-600.text-white,
@@ -738,6 +778,10 @@ html.light .hover\:bg-cyan-600:hover {
 }
 
 /* Sent Chat Bubble & Solid Primary Container Readability in Light Mode */
+html.light .bg-primary-600 .text-amber-200 {
+  color: #fde68a;
+}
+
 html.light .bg-primary-600 .text-primary-200,
 html.light .from-primary-600 .text-primary-200,
 html.light .from-primary-600 .text-primary-100,
@@ -763,6 +807,154 @@ html.light ::-webkit-scrollbar-thumb {
 
 html.light ::-webkit-scrollbar-thumb:hover {
   background: rgb(var(--color-primary-500) / 0.5);
+}
+
+/* ==========================================================================
+   EXISTING BACKGROUND GLOW ANIMATIONS (Theme-Aware Dark & Light Calibration)
+   GPU-composited (transform + opacity only) for smooth 60fps rendering.
+   ========================================================================== */
+
+@keyframes orbFloatPrimary {
+  0% { transform: translate3d(0, 0, 0) scale(1); opacity: 0.78; }
+  100% { transform: translate3d(36px, 24px, 0) scale(1.09); opacity: 1; }
+}
+
+@keyframes orbFloatSecondary {
+  0% { transform: translate3d(0, 0, 0) scale(1.04); opacity: 0.72; }
+  100% { transform: translate3d(-38px, -26px, 0) scale(0.95); opacity: 1; }
+}
+
+@keyframes orbBreathCenter {
+  0% { transform: translate3d(-50%, -50%, 0) scale(0.94); opacity: 0.65; }
+  100% { transform: translate3d(-50%, -50%, 0) scale(1.08); opacity: 1; }
+}
+
+@keyframes orbFloatPrimaryMobile {
+  0% { transform: translate3d(0, 0, 0) scale(1); opacity: 0.78; }
+  100% { transform: translate3d(18px, 14px, 0) scale(1.06); opacity: 1; }
+}
+
+@keyframes orbFloatSecondaryMobile {
+  0% { transform: translate3d(0, 0, 0) scale(1.03); opacity: 0.72; }
+  100% { transform: translate3d(-18px, -14px, 0) scale(0.96); opacity: 1; }
+}
+
+.bg-orb-primary {
+  background: radial-gradient(circle, rgb(var(--color-primary-500) / 0.22) 0%, rgb(var(--color-primary-600) / 0.08) 45%, transparent 72%);
+  filter: blur(88px);
+  animation: orbFloatPrimary 14s ease-in-out infinite alternate;
+  will-change: transform, opacity;
+  transition: background 360ms ease, opacity 300ms ease, filter 300ms ease;
+}
+
+.bg-orb-secondary {
+  background: radial-gradient(circle, rgba(99, 102, 241, 0.19) 0%, rgba(56, 189, 248, 0.07) 46%, transparent 72%);
+  filter: blur(96px);
+  animation: orbFloatSecondary 18s ease-in-out infinite alternate;
+  will-change: transform, opacity;
+  transition: background 360ms ease, opacity 300ms ease, filter 300ms ease;
+}
+
+.bg-orb-center {
+  transform: translate3d(-50%, -50%, 0);
+  background: radial-gradient(circle, rgb(var(--color-primary-500) / 0.15) 0%, rgb(var(--color-primary-600) / 0.05) 44%, transparent 70%);
+  filter: blur(76px);
+  animation: orbBreathCenter 12s ease-in-out infinite alternate;
+  will-change: transform, opacity;
+  transition: background 360ms ease, opacity 300ms ease, filter 300ms ease;
+}
+
+/* Light Mode — soft luminous pastel glows balanced for porcelain canvas */
+html.light .bg-orb-primary {
+  background: radial-gradient(circle, rgb(var(--color-primary-400) / 0.30) 0%, rgb(var(--color-primary-200) / 0.20) 46%, transparent 74%);
+  filter: blur(92px);
+}
+
+html.light .bg-orb-secondary {
+  background: radial-gradient(circle, rgba(99, 102, 241, 0.20) 0%, rgba(125, 211, 252, 0.20) 46%, transparent 74%);
+  filter: blur(96px);
+}
+
+html.light .bg-orb-center {
+  background: radial-gradient(circle, rgb(var(--color-primary-400) / 0.22) 0%, rgb(var(--color-primary-200) / 0.12) 45%, transparent 72%);
+  filter: blur(80px);
+}
+
+html.light .animate-pulse-glow {
+  opacity: 0.92;
+}
+
+/* Light-mode calibration for existing status ping/pulse/wave indicators */
+html.light .animate-ping.bg-emerald-400 {
+  background-color: #10b981;
+}
+
+html.light .animate-ping.bg-primary-500\/10 {
+  background-color: rgb(var(--color-primary-500) / 0.22);
+}
+
+html.light .animate-pulse.bg-primary-500\/20 {
+  background-color: rgb(var(--color-primary-500) / 0.26);
+}
+
+html.light .animate-ping.border-primary-400\/35 {
+  border-color: rgb(var(--color-primary-600) / 0.52);
+}
+
+html.light .animate-pulse.bg-rose-400 {
+  background-color: #e11d48;
+}
+
+html.light .animate-wave {
+  filter: saturate(1.12);
+}
+
+/* Mobile-responsive existing glow orbs for balanced framing and 60fps performance */
+@media (max-width: 640px) {
+  .bg-orb-primary {
+    filter: blur(64px);
+    animation-name: orbFloatPrimaryMobile;
+  }
+
+  .bg-orb-secondary {
+    filter: blur(68px);
+    animation-name: orbFloatSecondaryMobile;
+  }
+
+  .bg-orb-center {
+    filter: blur(58px);
+  }
+}
+
+/* Accessibility: respect user's reduced-motion preference */
+@media (prefers-reduced-motion: reduce) {
+  html,
+  body,
+  .glass-panel,
+  .glass-card,
+  .glass-card-hover {
+    transition: none !important;
+  }
+
+  .glow-bg,
+  .bg-orb-primary,
+  .bg-orb-secondary,
+  .bg-orb-center,
+  .animate-pulse-glow,
+  .animate-hairline-spin,
+  .animate-shimmer-travel,
+  .animate-wave,
+  .animate-fadeIn,
+  .animate-scaleUp,
+  .animate-slideUp,
+  .animate-slideLeft,
+  .animate-slideRight {
+    animation: none !important;
+  }
+
+  .bg-orb-center {
+    transform: translate3d(-50%, -50%, 0);
+  }
 }
 
 

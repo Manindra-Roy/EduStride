@@ -1164,7 +1164,7 @@ const BiometricGatePanel = () => {
                         activeDevice.device_power_on === false
                           ? 'bg-dark-900/90 text-slate-400 border border-dark-800 shadow-none cursor-not-allowed'
                           : activeDevice.sensing_enabled
-                            ? 'bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white shadow-emerald-600/25 border border-emerald-400/30'
+                            ? 'bg-gradient-to-r from-emerald-700 to-teal-700 hover:from-emerald-600 hover:to-teal-600 text-white shadow-emerald-700/25 border border-emerald-400/30'
                             : 'bg-gradient-to-r from-rose-600 to-pink-600 hover:from-rose-500 hover:to-pink-500 text-white shadow-rose-600/25 border border-rose-400/30'
                       }`}
                     >
@@ -1181,7 +1181,7 @@ const BiometricGatePanel = () => {
                                 ? 'Scanner Active'
                                 : 'Scanner Paused'}
                         </span>
-                        <span className={`block text-[10px] font-medium ${activeDevice.device_power_on === false ? 'text-slate-400' : 'text-white/80'}`}>
+                        <span className={`block text-[10px] font-medium ${activeDevice.device_power_on === false ? 'text-slate-400' : 'text-white/95'}`}>
                           {activeDevice.device_power_on === false
                             ? 'Wake device first'
                             : activeDevice.sensing_enabled

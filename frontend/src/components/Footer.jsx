@@ -12,7 +12,7 @@ const Footer = ({ className = "" }) => {
       <div className="flex items-center gap-2">
         <span className="w-1.5 h-1.5 rounded-full bg-primary-500 animate-pulse-slow" />
         <span className="font-semibold text-slate-350 font-outfit tracking-wide">© {new Date().getFullYear()} {brandName}</span>
-        <span className="text-slate-600">|</span>
+        <span className="text-slate-500" aria-hidden="true">|</span>
         <span className="text-slate-500">All rights reserved.</span>
       </div>
       <div className="flex items-center gap-1.5">

@@ -493,9 +493,9 @@ const PlatformAdmin = () => {
                       </div>
                       <div className="flex items-center gap-2 mt-1 text-[11px]">
                         <span className="font-mono font-bold text-primary-400">{inst.code}</span>
-                        <span className="text-slate-600">•</span>
+                        <span className="text-slate-500" aria-hidden="true">•</span>
                         <span className="text-slate-400 font-semibold">{inst.plan} Plan</span>
-                        <span className="text-slate-600">•</span>
+                        <span className="text-slate-500" aria-hidden="true">•</span>
                         <span className="text-slate-500 capitalize">{inst.settings?.fee_billing_mode || 'prepaid'}</span>
                       </div>
                     </div>

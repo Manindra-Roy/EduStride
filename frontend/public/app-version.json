@@ -1,10 +1,10 @@
 {
-  "versionName": "4.0.1",
-  "versionCode": 21,
-  "apkFilename": "EduStride-v4.0.1.apk",
-  "downloadUrl": "https://edustride.in/EduStride-v4.0.1.apk",
+  "versionName": "4.0.2",
+  "versionCode": 22,
+  "apkFilename": "EduStride-v4.0.2.apk",
+  "downloadUrl": "https://edustride.in/EduStride-v4.0.2.apk",
   "fallbackDownloadUrl": "https://api.edustride.in/api/system/download-apk",
-  "releaseNotes": "Multi-tenant hardening release fixing 30 audited bugs across Backend, Web, and Android: tenant-scoped biometric scan_id, quick-swipe attendance fix, postpaid promotion arrears fix, cross-tenant cache/Room/call cleanup on campus switch, PlatformAdmin Edit/Delete/Refresh/Settings UI, and edge-to-edge layout fixes.",
+  "releaseNotes": "EduStride v4.0.2: Light/Dark theme contrast & responsive animations across Web & Android, feathered vault/ID card sheen, gliding theme toggle, and ESP32 OLED UI/UX fixes.",
   "forceUpdate": false,
   "minSupportedVersionCode": 1
 }

@@ -1871,9 +1871,13 @@ const ClassChat = ({ setAppSidebarOpen }) => {
                                   }}
                                   title={`Reacted by: ${userNames.join(', ')}`}
                                   className={`flex items-center gap-1 px-1.5 py-0.5 rounded-lg text-[9px] border transition cursor-pointer active:scale-90 ${
-                                    didIReact 
-                                      ? 'bg-primary-500/20 border-primary-550/40 text-primary-300 font-extrabold shadow-sm' 
-                                      : 'bg-dark-950/40 border-dark-800 text-slate-400 hover:text-white'
+                                    isMe
+                                      ? (didIReact
+                                          ? 'bg-white/25 border-white/45 text-white font-extrabold shadow-sm'
+                                          : 'bg-black/25 border-white/25 text-white hover:bg-black/35')
+                                      : (didIReact
+                                          ? 'bg-primary-500/20 border-primary-550/40 text-primary-300 font-extrabold shadow-sm'
+                                          : 'bg-dark-950/40 border-dark-800 text-slate-400 hover:text-white')
                                   }`}
                                 >
                                   <span>{emoji}</span>

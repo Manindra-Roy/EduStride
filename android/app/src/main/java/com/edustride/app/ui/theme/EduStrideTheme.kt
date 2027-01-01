@@ -1,10 +1,14 @@
 package com.edustride.app.ui.theme
 
 import android.app.Activity
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -195,7 +199,7 @@ fun buildEduColors(isDark: Boolean, accent: AccentSpec): EduExtendedColors {
             textPrimary = Color(0xFF0F172A),
             textSecondary = Color(0xFF334155),
             textMuted = Color(0xFF64748B),
-            accent = accent.primary600,
+            accent = if (accent.key == "amber") Color(0xFFB45309) else accent.primary600,
             accentDeep = accent.primary600,
             accentSoft = accent.containerLight,
             success = Color(0xFF047857),
@@ -209,8 +213,8 @@ fun buildEduColors(isDark: Boolean, accent: AccentSpec): EduExtendedColors {
             chatBg = Color(0xFFEAEEF6),
             chatDot = Color(0xFFD5DFEE),
             incomingBubble = Color(0xFFFFFFFF),
-            shimmerBase = Color(0xFFE3EAF5),
-            shimmerHighlight = Color(0xFFF4F8FE),
+            shimmerBase = Color(0xFFE2EAF6),
+            shimmerHighlight = Color(0xFFFFFFFF),
             heroGradient = Brush.linearGradient(
                 colors = listOf(
                     accent.containerLight.copy(alpha = 0.72f),
@@ -244,7 +248,26 @@ fun EduStrideTheme(
     content: @Composable () -> Unit
 ) {
     val accent = accentByKey(accentKey)
-    val eduColors = buildEduColors(darkTheme, accent)
+    val baseColors = buildEduColors(darkTheme, accent)
+    val themeColorSpec = tween<Color>(durationMillis = 260, easing = FastOutSlowInEasing)
+
+    val animatedCanvas by animateColorAsState(baseColors.canvas, themeColorSpec, label = "themeCanvas")
+    val animatedSurface by animateColorAsState(baseColors.surface, themeColorSpec, label = "themeSurface")
+    val animatedSurfaceElevated by animateColorAsState(baseColors.surfaceElevated, themeColorSpec, label = "themeSurfaceElevated")
+    val animatedSurfaceMuted by animateColorAsState(baseColors.surfaceMuted, themeColorSpec, label = "themeSurfaceMuted")
+    val animatedNavSurface by animateColorAsState(baseColors.navSurface, themeColorSpec, label = "themeNavSurface")
+    val animatedTextPrimary by animateColorAsState(baseColors.textPrimary, themeColorSpec, label = "themeTextPrimary")
+    val animatedTextSecondary by animateColorAsState(baseColors.textSecondary, themeColorSpec, label = "themeTextSecondary")
+
+    val eduColors = baseColors.copy(
+        canvas = animatedCanvas,
+        surface = animatedSurface,
+        surfaceElevated = animatedSurfaceElevated,
+        surfaceMuted = animatedSurfaceMuted,
+        navSurface = animatedNavSurface,
+        textPrimary = animatedTextPrimary,
+        textSecondary = animatedTextSecondary
+    )
 
     val colorScheme = if (darkTheme) {
         darkColorScheme(
@@ -297,8 +320,8 @@ fun EduStrideTheme(
         SideEffect {
             val window = (view.context as? Activity)?.window
             if (window != null) {
-                window.statusBarColor = eduColors.navSurface.toArgb()
-                window.navigationBarColor = eduColors.navSurface.toArgb()
+                window.statusBarColor = baseColors.navSurface.toArgb()
+                window.navigationBarColor = baseColors.navSurface.toArgb()
                 val insets = WindowCompat.getInsetsController(window, view)
                 insets.isAppearanceLightStatusBars = !darkTheme
                 insets.isAppearanceLightNavigationBars = !darkTheme

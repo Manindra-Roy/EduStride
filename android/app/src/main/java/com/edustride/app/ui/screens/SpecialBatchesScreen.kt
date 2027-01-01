@@ -121,8 +121,9 @@ fun SpecialBatchesScreen(
         // Global KPIs
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                val handoutCount = batches.sumOf { it.extraLessons.size }
                 KpiCard("Batches", batches.size.toString(), "${batches.count { it.status.equals("Active", true) }} active", Icons.Default.Bolt, c.accent, Modifier.weight(1f))
-                KpiCard("Enrolled", batches.sumOf { it.students.size }.toString(), "${batches.sumOf { it.extraLessons.size }} handouts", Icons.Default.Groups, c.success, Modifier.weight(1f))
+                KpiCard("Enrolled", batches.sumOf { it.students.size }.toString(), "$handoutCount ${if (handoutCount == 1) "handout" else "handouts"}", Icons.Default.Groups, c.success, Modifier.weight(1f))
             }
         }
 

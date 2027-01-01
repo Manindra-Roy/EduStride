@@ -78,7 +78,7 @@ const Preloader = ({ loading, onFinished }) => {
       }`}
     >
       {/* Soft Ambient Center Glow */}
-      <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[500px] h-[500px] bg-primary-600/[0.12] rounded-full blur-[160px] pointer-events-none animate-pulse-glow" />
+      <div className="absolute top-1/2 left-1/2 w-[460px] h-[460px] sm:w-[520px] sm:h-[520px] rounded-full bg-orb-center pointer-events-none" aria-hidden="true" />
 
       {/* Cinematic Centerpiece */}
       <div className="relative z-10 flex flex-col items-center max-w-sm w-full px-6 text-center">
@@ -119,7 +119,7 @@ const Preloader = ({ loading, onFinished }) => {
       </div>
 
       {/* Micro Specs Footer */}
-      <div className="absolute bottom-7 text-[10px] font-mono text-slate-600 tracking-widest uppercase z-10 select-none flex items-center gap-3">
+      <div className="absolute bottom-7 text-[10px] font-mono text-slate-500 tracking-widest uppercase z-10 select-none flex items-center gap-3">
         <span>EduStride Core</span>
         <span>•</span>
         <span>SSL Encrypted</span>

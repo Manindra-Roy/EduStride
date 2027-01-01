@@ -406,10 +406,10 @@ const Dashboard = () => {
               <img 
                 src={resolveAssetUrl(user.profile_pic)} 
                 alt="Profile" 
-                className="w-16 h-16 rounded-2xl object-cover border-2 border-primary-500/25 shadow-md shadow-primary-500/5"
+                className="w-16 h-16 shrink-0 rounded-2xl object-cover border-2 border-primary-500/25 shadow-md shadow-primary-500/5"
               />
             ) : (
-              <div className="w-16 h-16 rounded-2xl bg-gradient-to-tr from-primary-600 to-indigo-400 flex items-center justify-center font-bold text-white text-2xl shadow-md">
+              <div className="w-16 h-16 shrink-0 rounded-2xl bg-gradient-to-tr from-primary-600 to-indigo-400 flex items-center justify-center font-bold text-white text-2xl shadow-md">
                 {(user?.email?.[0] || 'U').toUpperCase()}
               </div>
             )}
@@ -1110,10 +1110,10 @@ const Dashboard = () => {
             <img 
               src={resolveAssetUrl(user.profile_pic)} 
               alt="Profile" 
-              className="w-16 h-16 rounded-2xl object-cover border-2 border-primary-500/25 shadow-md shadow-primary-500/5"
+              className="w-16 h-16 shrink-0 rounded-2xl object-cover border-2 border-primary-500/25 shadow-md shadow-primary-500/5"
             />
           ) : (
-            <div className="w-16 h-16 rounded-2xl bg-gradient-to-tr from-primary-600 to-indigo-400 flex items-center justify-center font-bold text-white text-2xl shadow-md">
+            <div className="w-16 h-16 shrink-0 rounded-2xl bg-gradient-to-tr from-primary-600 to-indigo-400 flex items-center justify-center font-bold text-white text-2xl shadow-md">
               {(user?.email?.[0] || 'U').toUpperCase()}
             </div>
           )}

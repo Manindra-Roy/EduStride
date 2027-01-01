@@ -76,6 +76,18 @@ fun LoginScreen(
         animationSpec = infiniteRepeatable(tween(2400, easing = FastOutSlowInEasing), RepeatMode.Reverse),
         label = "glowAlpha"
     )
+    val bgDriftA by pulse.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(12000, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+        label = "bgDriftA"
+    )
+    val bgDriftB by pulse.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(15500, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+        label = "bgDriftB"
+    )
 
     fun submit(codeOverride: String? = null) {
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -110,31 +122,61 @@ fun LoginScreen(
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
-        // Ambient radial mesh glow background
+        // Ambient radial mesh glow background (existing 2-circle glow, smoothly drifting)
         Canvas(modifier = Modifier.fillMaxSize()) {
-            if (size.width <= 0f || size.height <= 0f) return@Canvas
+            val w = size.width
+            val h = size.height
+            if (w <= 0f || h <= 0f) return@Canvas
+            val topCenter = Offset(w * (0.46f + 0.08f * bgDriftA), h * (0.16f + 0.04f * bgDriftA))
+            val topRadius = w * (0.82f + 0.06f * bgDriftA)
             drawCircle(
                 brush = Brush.radialGradient(
-                    colors = listOf(c.accentSpec.primary500.copy(alpha = if (c.isDark) 0.16f else 0.12f), Color.Transparent),
-                    center = Offset(size.width * 0.5f, size.height * 0.18f),
-                    radius = size.width * 0.85f
+                    colorStops = if (c.isDark) {
+                        arrayOf(
+                            0f to c.accentSpec.primary500.copy(alpha = 0.18f),
+                            0.5f to c.accentSpec.primary500.copy(alpha = 0.06f),
+                            1f to Color.Transparent
+                        )
+                    } else {
+                        arrayOf(
+                            0f to c.accentSpec.primary400.copy(alpha = 0.24f),
+                            0.5f to c.accentSpec.primary400.copy(alpha = 0.09f),
+                            1f to Color.Transparent
+                        )
+                    },
+                    center = topCenter,
+                    radius = topRadius
                 ),
-                radius = size.width * 0.85f,
-                center = Offset(size.width * 0.5f, size.height * 0.18f)
+                radius = topRadius,
+                center = topCenter
             )
+            val bottomCenter = Offset(w * (0.88f - 0.10f * bgDriftB), h * (0.86f - 0.05f * bgDriftB))
+            val bottomRadius = w * (0.66f + 0.06f * bgDriftB)
             drawCircle(
                 brush = Brush.radialGradient(
-                    colors = listOf(Color(0xFF10B981).copy(alpha = if (c.isDark) 0.09f else 0.07f), Color.Transparent),
-                    center = Offset(size.width * 0.88f, size.height * 0.85f),
-                    radius = size.width * 0.65f
+                    colorStops = if (c.isDark) {
+                        arrayOf(
+                            0f to Color(0xFF10B981).copy(alpha = 0.11f),
+                            0.5f to Color(0xFF10B981).copy(alpha = 0.04f),
+                            1f to Color.Transparent
+                        )
+                    } else {
+                        arrayOf(
+                            0f to Color(0xFF10B981).copy(alpha = 0.13f),
+                            0.5f to Color(0xFF10B981).copy(alpha = 0.05f),
+                            1f to Color.Transparent
+                        )
+                    },
+                    center = bottomCenter,
+                    radius = bottomRadius
                 ),
-                radius = size.width * 0.65f,
-                center = Offset(size.width * 0.88f, size.height * 0.85f)
+                radius = bottomRadius,
+                center = bottomCenter
             )
         }
         OrbitalConstellationCanvas(
             accentColor = c.accent,
-            ringAlpha = if (c.isDark) 0.14f else 0.10f
+            ringAlpha = if (c.isDark) 0.15f else 0.16f
         )
 
         Column(
